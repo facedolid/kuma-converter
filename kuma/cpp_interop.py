@@ -1274,6 +1274,30 @@ class CppParser(InitializerSupport, Parser):
         return Node('cpp_if_native', start, header,
                     extra={'body': body, 'else': otherwise})
 
+    def _grouped_print_argument(self, start: Token) -> bool:
+        # At a stock top-level Kuma print, an explicit .. inside the spaced
+        # group disambiguates it from a native parenthesized function call.
+        header = self.stock_ac_header_line
+        opening = self.position
+        closing = self.native_bodies.pairs.get(opening)
+        if (header is None or start.line <= header or self.depth or closing is None
+                or start.text in self.macro_names or start.text in self.object_macro_names
+                or not super()._grouped_print_argument(start, allow_cpp=True)):
+            return False
+        i = opening + 1
+        while i < closing:
+            token = self.tokens[i]
+            if token.text == '..':
+                if self._stock_output_arithmetic_config is None:
+                    return True
+                from .compile_config import stock_cpp_flags
+                filename, database, flags = self._stock_output_arithmetic_config
+                return stock_cpp_flags(flags) and stock_collection_preprocessing(self, filename, database)
+            if token.text in {'(', '[', '{'} and i in self.native_bodies.pairs:
+                i = self.native_bodies.pairs[i]
+            i += 1
+        return False
+
     def parenthesized_println_slice(self) -> Node | None:
         """Lower explicit slice arguments without taking ownership of C++ calls.
 
@@ -1984,7 +2008,8 @@ class CppParser(InitializerSupport, Parser):
             if global_name:
                 self.identifier()
             qualified = global_name
-            while self.accept('::'):
+            while self.current.text == '::' and self.tokens[self.position + 1].kind == 'IDENT':
+                self.take()
                 self.identifier()
                 qualified = True
             if self.current.text == '<':
@@ -3520,6 +3545,9 @@ class CppEmitter:
             c, a, b = (self.expr(c, native=native) for c in node.children)
             return f'({c} ? {a} : {b})'
         if kind == 'index':
+            if 'kuma_boolean_tuple_index' in node.extra:
+                slot = node.extra['kuma_boolean_tuple_index']
+                return f'::kuma_rt::tuple_alias<{slot}>({self.expr(node.children[0])})'
             if 'kuma_lazy_tuple_index' in node.extra:
                 subscript = node.extra['kuma_lazy_tuple_index']
                 receiver, index = (self.expr(child, native=native) for child in node.children)
@@ -3566,7 +3594,9 @@ class CppEmitter:
                 if predicate:
                     return f'[&](const auto& {arg}) {{ {checked} }}'
                 return self.callback([(arg, None)], checked, False)
-            if node.extra.get('kuma_map_filter_arrow') and node.extra.get('expression') and len(params) == 1 and params[0][1] is None:
+            boolean_alias = node.extra.get('kuma_boolean_tuple_alias')
+            if ((boolean_alias or node.extra.get('kuma_map_filter_arrow')) and node.extra.get('expression')
+                    and len(params) == 1 and params[0][1] is None):
                 name = params[0][0]
                 body = node.children[0]
 
@@ -3578,6 +3608,10 @@ class CppEmitter:
                             and not expr.extra.get('pointer') and children[0].kind == 'name'
                             and children[0].value == name):
                         return Node(expr.kind, expr.token, expr.value, children, {**expr.extra, 'kuma_tuple_alias': True})
+                    if (boolean_alias and expr.kind == 'index' and children[0].kind == 'name'
+                            and children[0].value == name and tuple_get_literal(children[1]) in (0, 1)):
+                        return Node(expr.kind, expr.token, expr.value, children,
+                                    {**expr.extra, 'kuma_boolean_tuple_index': tuple_get_literal(children[1])})
                     if any(a is not b for a, b in zip(children, expr.children)):
                         return Node(expr.kind, expr.token, expr.value, children, expr.extra)
                     return expr
@@ -4050,7 +4084,8 @@ class CppEmitter:
                                    emit_mixed_integer_mask_method, emit_mixed_sequence_method,
                                    emit_mixed_string_pad, emit_string_strip, emit_mixed_vector_assign_method,
                                    emit_mixed_between, emit_mixed_count_if, emit_mixed_find_idx,
-                                   emit_mixed_key_vector, emit_mixed_lcp_array_bytes, emit_mixed_find_subgrid)
+                                   emit_mixed_key_vector, emit_mixed_lcp_array_bytes, emit_mixed_find_subgrid,
+                                   emit_mixed_split_fold)
             extension_members = (_SCALAR_CONVERSION_METHODS | _STRING_PAD_METHODS | _STRING_TRANSFORM_METHODS.keys()
                                    | _SEQUENCE_ARITHMETIC_METHODS | _INTEGER_MASK_METHODS
                                    | _STRING_STRIP_METHODS.keys()
@@ -4061,6 +4096,8 @@ class CppEmitter:
                                    | _WINDOW_EXTREMA_METHODS | _ORDERED_SUBSEQUENCE_METHODS | _PREDICATE_INDEX_METHODS | {'argsort', 'prefix_lis_query'}
                                    | {'get', 'contains', 'to_str', 'in_range', 'range_sum', 'combination_indices', 'combinations', 'next_greater_indices', 'next_smaller_indices', 'sum_by', 'group_by', 'count_by', 'sum_by_key', 'unique_stable', 'unique_by', 'partition_vec', 'pairwise', 'chunks'})
             extension_members = extension_members | {'windows', 'at_wrap', 'count', 'expand_at', 'find_subgrid'}
+            extension_members |= {'fold_left', 'fold_right', 'fold_left_first', 'fold_right_last',
+                                  'fold_left_with_iter', 'fold_left_first_with_iter'}
 
             def windows_index(child):
                 if child.kind != 'index':
@@ -4087,6 +4124,9 @@ class CppEmitter:
                 if predicate.extra.get('param_pattern'):
                     children = [children[0], Node(predicate.kind, predicate.token, predicate.value,
                                                   predicate.children, {**predicate.extra, 'kuma_row_predicate_arrow': True})]
+                elif value in ('all', 'any', 'every', 'some') and predicate.kind == 'lambda':
+                    children = [children[0], Node(predicate.kind, predicate.token, predicate.value,
+                                                  predicate.children, {**predicate.extra, 'kuma_boolean_tuple_alias': True})]
             if (value in ('map', 'filter') and len(children) == 2 and children[1].kind == 'lambda'
                     and not node.extra.get('pointer') and not node.extra.get('types') and not kw):
                 key = children[1]
@@ -4186,6 +4226,21 @@ class CppEmitter:
                 literal_flags = str(integer_literal).lower() + (', true' if string_literal else '')
                 return (f'::kuma_rt::cpp_reduce_tuple_arrow<{reduce_tuple_arity}, {member}, '
                         f'{literal_flags}>({args[0]}, {args[1]}, {args[2]})')
+            seeded_fold = value in ('fold_left', 'fold_right', 'fold_left_with_iter')
+            if (not native and kind == 'method' and (seeded_fold or value in (
+                    'fold_left_first', 'fold_right_last', 'fold_left_first_with_iter'))
+                    and len(children) == (3 if seeded_fold else 2)
+                    and not kw and not any(node.extra.get(k) for k in ('pointer', 'types'))
+                    and (not seeded_fold or children[1].kind != 'array'
+                         and not (children[1].kind == 'cpp_expr' and children[1].value.lstrip().startswith('{')))
+                    and children[-1].kind == 'lambda' and not children[-1].extra.get('param_pattern')
+                    and len(children[-1].extra['params']) >= 3
+                    and all(annotation is None for _, annotation in children[-1].extra['params'])
+                    and not any(t.kind == 'CPP_DIRECTIVE' and re.match(
+                        rf'(?:#|%:)[ \t]*define[ \t]+{value}\b',
+                        re.sub(r'\\[ \t]*\r?\n', '', t.text)) for t in self.source_tokens)):
+                return emit_mixed_split_fold(value, len(children[-1].extra['params']) - 1, args[0], args[-1], self.fresh,
+                                            seed_expr=args[1] if seeded_fold else None, type_probe=self.type_probe)
             # Forwarding an unproven native callback or a braced argument can
             # change deduction. Only an inline or locally proved Kuma arrow
             # opts into projected extrema fallback.
@@ -6206,6 +6261,129 @@ def stock_cpp_identifier(name):
             and '__' not in name and not re.match(r'_[A-Z]|kuma_gen_', name))
 
 
+def mark_mixed_stride_slices(nodes, parser, filename, compile_commands, editor_flags, *, source_parser=None):
+    """Disambiguate named slice bounds backed by local integral Kuma bindings."""
+    from .compile_config import stock_cpp_flags
+
+    source_parser = source_parser or parser
+    tokens = parser.tokens
+    source_tokens = source_parser.tokens
+    if not re.search(r'\[\s*[A-Za-z_]\w*\s*::\s*[A-Za-z_]\w*\s*\]', parser.source):
+        return
+    if (not stock_cpp_flags(editor_flags)
+            or re.search(r'(?m)^[ \t]*%:|\\[ \t]*(?:\r\n|[\r\n])', source_parser.source)
+            or any(t.kind == 'CPP_DIRECTIVE' and not re.fullmatch(
+                r'#[ \t]*include[ \t]+(?:"(?:ac|ac_io|kuma)\.hpp"|<(?:vector|string|bits/stdc\+\+\.h)>)[ \t]*',
+                t.text.strip()) for t in source_tokens)
+            or any(t.kind == 'IDENT' and t.text in {
+                'namespace', 'class', 'struct', 'union', 'enum', 'using', 'typedef', 'import', 'module',
+                'kuma_rt', 'ac_detail', 'atcoder', 'std',
+            } and not (t.text == 'std' and source_tokens[pos + 1].text == '::')
+                for pos, t in enumerate(source_tokens[:-1]))
+            or not stock_collection_preprocessing(source_parser, filename, compile_commands)):
+        return
+    # Keep the origin of input() unambiguous even when a native statement
+    # elsewhere in the file could introduce a different overload or macro.
+    safe_input = all(pos and source_tokens[pos - 1].text == ':='
+                     for pos, t in enumerate(source_tokens) if t.kind == 'IDENT' and t.text == 'input')
+    vector_type = _mixed_scalar_vector_proof()
+    integers = {(), ('i32',), ('int',), ('i64',), ('ll',), ('long long',)}
+
+    def name(node):
+        return node.value if node.kind == 'name' and node.value == node.token.text else None
+
+    def integer(node, scalars):
+        if node.kind == 'unary' and node.value in ('+', '-'):
+            return integer(node.children[0], scalars)
+        return name(node) in scalars or (node.kind == 'literal' and _integer_number_token(node.token))
+
+    def integer_range(node, scalars):
+        return (node.kind == 'binary' and node.value == '..'
+                and all(integer(part, scalars) for part in node.children))
+
+    def sequence(node, names):
+        while node.kind == 'slice':
+            node = node.children[0]
+        return (name(node) in names
+                or node.kind == 'literal' and node.extra.get('type') == 'string'
+                or node.kind == 'array' and vector_type(node, {}) is not None)
+
+    def expr(node, scalars, sequences):
+        if node.kind.startswith('cpp_') or node.kind in {'lambda', 'comprehension'}:
+            return
+        for child in node.children:
+            expr(child, scalars, sequences)
+        if (node.kind == 'method' and node.value == 'map' and len(node.children) == 2
+                and not any(node.extra.get(key) for key in ('types', 'kwargs', 'pointer'))
+                and integer_range(node.children[0], scalars)):
+            arrow = node.children[1]
+            params = arrow.extra.get('params', ())
+            if (arrow.kind == 'lambda' and arrow.extra.get('expression') and not arrow.extra.get('param_pattern')
+                    and len(params) == 1 and params[0][1] is None and stock_cpp_identifier(params[0][0])):
+                bound = params[0][0]
+                expr(arrow.children[0], scalars | {bound}, sequences - {bound})
+        if node.kind == 'index':
+            receiver, index = node.children
+            pos = parser.native_token_indices.get(node.token)
+            if (sequence(receiver, sequences) and index.kind == 'name' and pos is not None
+                    and pos + 4 < len(tokens)):
+                left, colon, right, end = tokens[pos + 1:pos + 5]
+                if (index.token == left and colon.text == '::' and end.text == ']'
+                        and left.kind == right.kind == 'IDENT'
+                        and left.text in scalars and right.text in scalars):
+                    node.kind = 'slice'
+                    node.children = [receiver, Node('name', left, left.text), Node('name', right, right.text)]
+                    node.extra = {'present': [True, False, True], 'kuma_named_stride_slice': True}
+
+    def block(statements, scalars=(), sequences=()):
+        scalars, sequences = set(scalars), set(sequences)
+        for stmt in statements:
+            if stmt.kind == 'cpp_directive':
+                continue
+            if stmt.kind.startswith('cpp_') or stmt.kind == 'try':
+                scalars.clear()
+                sequences.clear()
+                continue
+            for child in stmt.children:
+                expr(child, scalars, sequences)
+            if stmt.kind == 'declare':
+                names = set(stmt.value)
+                if (not all(stock_cpp_identifier(n) for n in names) or stmt.extra.get('type')
+                        or len(stmt.children) != 1):
+                    scalars.difference_update(names)
+                    sequences.difference_update(names)
+                    continue
+                value = stmt.children[0]
+                reader = (safe_input and value.kind == 'call' and value.value == value.token.text == 'input'
+                          and not value.extra.get('kwargs'))
+                types = tuple(value.extra.get('types') or ()) if reader else ()
+                is_integer = integer(value, scalars) or reader and not value.children and types in integers
+                is_sequence = (sequence(value, sequences)
+                               or reader and (not value.children and types in {('str',), ('string',)}
+                                              or len(value.children) == 1 and vector_type(value, {}) is not None))
+                scalars.difference_update(names)
+                sequences.difference_update(names)
+                if is_integer:
+                    scalars.update(names)
+                if is_sequence and len(names) == 1:
+                    sequences.update(names)
+            for body, bound in mixed_matrix_control_blocks(stmt, parser) or ():
+                integers_in_body = scalars - bound
+                if stmt.kind == 'for' and len(bound) == 1 and stmt.extra['pattern'].kind == 'bind_name':
+                    iterable = stmt.children[0]
+                    if integer_range(iterable, scalars) and all(stock_cpp_identifier(n) for n in bound):
+                        integers_in_body.update(bound)
+                if stmt.kind == 'rep' and stock_cpp_identifier(stmt.value):
+                    integers_in_body.update(bound)
+                block(body, integers_in_body, sequences - bound)
+
+    if not parser.has_native_main and not any(n.kind == 'main_entry' for n in nodes):
+        block(nodes)
+    for node in nodes:
+        if node.kind in {'main_entry', 'cpp_main', 'function'}:
+            block(node.extra.get('body', ()))
+
+
 def stock_literal_queue_binding(nodes, parser, filename, compile_commands=None, *, editor_flags=()):
     return _stock_literal_pop_adaptor_binding(nodes, parser, filename, compile_commands,
                                               editor_flags=editor_flags, constructor='queue', peek='front')
@@ -6493,17 +6671,25 @@ def stock_adjacent_empty_set_binding(nodes, parser, filename, compile_commands=N
     if id(call) not in adjacent_empty_set_initializers(body[:2]):
         return None
     method = initial.children[0]
-    digit = method.children[1].token
+    operand = method.children[1]
+    negative = operand.kind == 'unary' and operand.value == '-'
+    digit = operand.children[0].token if negative else operand.token
+    # The unmodified mixed C++ literal must itself fit signed long long
+    # before unary minus; pure Kuma has separate lowering for INT64_MIN.
+    if negative and int(digit.text) >= 2**63:
+        return None
+    arg_tokens = ['-', digit.text] if negative else [digit.text]
+    width = 3 + len(arg_tokens)
     tokens = parser.tokens
     ci, mi = (parser.native_token_indices.get(node.token, -1) for node in (call, method))
     if (ci < 2 or mi < 2 or tokens[ci - 2] != declaration.token
             or [t.text for t in tokens[ci - 1:ci + 3]] != [':=', 'set', '(', ')']
             or tokens[mi - 2] != initial.token or initial.token.text != name
-            or [t.text for t in tokens[mi - 1:mi + 4]] != ['.', 'insert', '(', digit.text, ')']
+            or [t.text for t in tokens[mi - 1:mi + width]] != ['.', 'insert', '(', *arg_tokens, ')']
             or any(t.line != declaration.token.line for t in tokens[ci - 2:ci + 3])
-            or any(t.line != initial.token.line for t in tokens[mi - 2:mi + 4])
+            or any(t.line != initial.token.line for t in tokens[mi - 2:mi + width])
             or tokens[ci + 3].kind not in ('NEWLINE', 'EOF')
-            or tokens[mi + 4].kind not in ('NEWLINE', 'EOF')):
+            or tokens[mi + width].kind not in ('NEWLINE', 'EOF')):
         return None
 
     def no_options(node):
@@ -6832,8 +7018,9 @@ def enable_stock_array_spread(parser, filename, compile_commands, editor_flags=(
 def stock_count_split_indices(nodes, parser, filename, compile_commands, *, allow_digit=False):
     """Sites proved by the stock indexed count rule; digits are only a diagnostic hypothesis."""
     header, tokens = parser.stock_ac_header_line, parser.tokens
-    if (header is None or parser.has_native_main or not any(t.text == 'split' for t in tokens)
-            or not any(t.text == 'count' for t in tokens)
+    formatted = any(t.kind == 'STRING' and 'split' in t.text and 'count' in t.text for t in tokens)
+    if (header is None or parser.has_native_main or (not formatted and
+            not all(any(t.text == name for t in tokens) for name in ('split', 'count')))
             or re.search(r'\\[ \t\f\v]*(?:\r\n|[\r\n])', parser.source)
             or any(t.kind == 'CPP_DIRECTIVE' and not re.fullmatch(
                 r'#[ \t]*include[ \t]+(?:<bits/stdc\+\+\.h>|"ac(?:_io)?\.hpp")[ \t]*', t.text) for t in tokens)
@@ -6864,10 +7051,14 @@ def stock_count_split_indices(nodes, parser, filename, compile_commands, *, allo
                 and re.fullmatch(r"'[\x20-\x26\x28-\x5b\x5d-\x7e]'", expr.token.text))
 
     def checked_index(statement):
-        if (statement.kind not in ('declare', 'exprstmt') or len(statement.children) != 1
+        if (statement.kind not in ('declare', 'exprstmt', 'write') or len(statement.children) != 1
                 or statement.extra.get('type') or statement.token.indent):
             return None
         count = statement.children[0]
+        if statement.kind == 'write' and count.kind == 'interpolated':
+            if len(count.children) != 1 or any(count.extra.get('specs', ())):
+                return None
+            count = count.children[0]
         if statement.kind == 'exprstmt':
             if (count.kind != 'call' or count.value != count.token.text or count.value not in ('print', 'write')
                     or len(count.children) != 1 or count.extra.get('types') or count.extra.get('kwargs')):
@@ -6886,7 +7077,7 @@ def stock_count_split_indices(nodes, parser, filename, compile_commands, *, allo
             return None
         owner, separator = split.children
         if owner.kind == 'name' and owner.value == owner.token.text == name and ordinary_character(separator):
-            return index, needle.token if digit else None
+            return index, needle.token if digit else None, count.token
         return None
 
     if not stock_cpp_identifier(name):
@@ -6905,7 +7096,7 @@ def stock_count_split_indices(nodes, parser, filename, compile_commands, *, allo
 
 
 def mark_stock_count_split_index(nodes, parser, filename, compile_commands):
-    for index, _ in stock_count_split_indices(nodes, parser, filename, compile_commands):
+    for index, _, _ in stock_count_split_indices(nodes, parser, filename, compile_commands):
         index.extra['kuma_count_split_index'] = True
 
 
@@ -6957,18 +7148,20 @@ def mark_stock_counted_string_sum_size(nodes, parser, filename, compile_commands
     call.extra['kuma_stock_sum_size'] = True
 
 
-def mark_mixed_stock_dict_rows(nodes, parser, filename, compile_commands=None):
-    """Lower only an unambiguous stock dict/map literal in a direct Kuma binding."""
+def mark_mixed_stock_dict_rows(nodes, parser, filename, compile_commands=None, *, source_parser=None):
+    """Lower a proved stock dictionary constructor and record its inferred type."""
     from .compiler import Compiler, Symbol
 
-    header, tokens = parser.stock_ac_header_line, parser.tokens
+    source_parser = source_parser or parser
+    header, tokens = source_parser.stock_ac_header_line, parser.tokens
+    source_tokens = source_parser.tokens
     if (header is None or not any(token.text in ('dict', 'map') for token in tokens)
-            or re.search(r'\\[ \t]*\n', parser.source)):
+            or re.search(r'\\[ \t]*\n', source_parser.source)):
         return
     if any(token.kind == 'IDENT' and token.text in {
             'import', 'module', 'using', 'typedef', 'class', 'struct', 'union', 'enum',
             'namespace', 'operator', 'kuma_rt', 'ac_detail',
-    } for token in tokens):
+    } for token in source_tokens):
         return
 
     def scalar(value):
@@ -7009,6 +7202,23 @@ def mark_mixed_stock_dict_rows(nodes, parser, filename, compile_commands=None):
         except (KumaError, RecursionError):
             return None
 
+    def preceding_rows(block, index, argument):
+        # Walk back only through independent stock scalar bindings. Stop at
+        # any statement that might change, hide, alias or hand out the rows.
+        for pos in range(index - 1, max(-1, index - 33), -1):
+            prev = block[pos]
+            if prev.kind != 'declare' or prev.extra.get('type') or len(prev.children) != 1:
+                return None
+            if argument.value in prev.value:
+                return named_rows(prev, argument)
+            value = prev.children[0]
+            stock_read = (value.kind == 'call' and value.value == value.token.text == 'input'
+                          and not value.children and not value.extra.get('kwargs')
+                          and value.extra.get('types', []) in ([], ['i32'], ['i64'], ['f64'], ['char'], ['string']))
+            if not scalar(value) and not stock_read:
+                return None
+        return None
+
     blocks = [node.extra['body'] for node in nodes if node.kind == 'main_entry']
     if not blocks and not parser.has_native_main:
         blocks = [nodes]
@@ -7042,24 +7252,23 @@ def mark_mixed_stock_dict_rows(nodes, parser, filename, compile_commands=None):
             if row_literal(rows) and (rows.children or info):
                 sites[call.token] = (call, types, None)
             elif rows.kind == 'name' and rows.value == rows.token.text:
-                previous = block[index - 1] if index else None
-                proved = named_rows(previous, rows)
+                proved = preceding_rows(block, index, rows)
                 if proved:
                     sites[call.token] = (call, types, proved)
 
     if not sites:
         return
-    shadowed = {token.text for i, token in enumerate(tokens)
+    shadowed = {token.text for i, token in enumerate(source_tokens)
                 if token.kind == 'IDENT' and token.text in ('dict', 'map')
                 and token not in sites and token not in typed_sites and token not in map_pipeline_calls
-                and (i == 0 or tokens[i - 1].text not in ('::', '.', '->'))}
+                and (i == 0 or source_tokens[i - 1].text not in ('::', '.', '->'))}
     typed_stock = not any(
         token.kind == 'IDENT' and (
-            token.text == 'template' or token.text == 'std' and tokens[i + 1].text != '::'
+            token.text == 'template' or token.text == 'std' and source_tokens[i + 1].text != '::'
             or token.text in ('ll', 'i32', 'i64', 'f64', 'string', 'str')
-            and (i == 0 or tokens[i - 1].text not in ('<', ',', '::')) and tokens[i + 1].text != '<')
-        for i, token in enumerate(tokens[:-1]))
-    if not stock_collection_preprocessing(parser, filename, compile_commands):
+            and (i == 0 or source_tokens[i - 1].text not in ('<', ',', '::')) and source_tokens[i + 1].text != '<')
+        for i, token in enumerate(source_tokens[:-1]))
+    if not stock_collection_preprocessing(source_parser, filename, compile_commands):
         return
     for call, types, named_type in sites.values():
         if call.token.text in shadowed or (types or named_type is not None) and not typed_stock:
@@ -7079,7 +7288,9 @@ def mark_mixed_stock_dict_rows(nodes, parser, filename, compile_commands=None):
         try:
             # Use the pure checker/emitter for inference, ordering and finite
             # floating-point key validation, not a parallel conversion rule.
-            call.extra['kuma_stock_dict_rows'] = checker.expr(checked).code
+            result = checker.expr(checked)
+            call.extra['kuma_stock_dict_rows'] = result.code
+            call.extra['kuma_stock_dict_rows_type'] = result.type
         except KumaError:
             if types:
                 raise  # The proved typed literal has the pure diagnostic and source location.
@@ -9257,6 +9468,7 @@ def transpile_cpp(source: str, filename: str, *, emitter=None,
     mark_mixed_to_f64(nodes, parser)
     mark_mixed_vector_index_calls(nodes, parser)
     mark_mixed_range_edit_views(nodes, parser)
+    mark_mixed_stride_slices(nodes, parser, filename, compile_commands, editor_flags)
     mark_optional_collection_calls(nodes,
                                   masked_members=_cpp_stmt_masked_members(parser.tokens))
     emitter = emitter or CppEmitter(filename)

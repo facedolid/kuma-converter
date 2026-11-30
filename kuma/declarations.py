@@ -10,7 +10,12 @@ def allows_adjacent_empty_sets(source, mode='auto'):
 
 
 def adjacent_empty_set_initializers(nodes):
-    """Prove the sole initializing insert without altering AST source locations."""
+    """Keep the stock mixed-set proof on its existing integer-only path."""
+    return (node_id for node_id, _ in adjacent_empty_collection_initializers(nodes, 'set'))
+
+
+def adjacent_empty_collection_initializers(nodes, family, *, pure_set=False):
+    """Prove the initializing mutation without changing source locations."""
     from .model import Node
 
     def mentions(value, name):
@@ -32,43 +37,97 @@ def adjacent_empty_set_initializers(nodes):
     def direct_name(expr, name):
         return expr.kind == 'name' and expr.value == name
 
-    def read_only(statement, name):
+    def read_only(statement, name, key_type=None):
         expr = expression(statement)
         if not expr or expr.kind != 'call' or expr.value != 'print' or expr.extra.get('kwargs'):
             return False
+        observers = ('size', 'empty', 'front', 'back') if family in ('list', 'deque') else ('size', 'empty')
+        lookups = ('at', 'contains') if family == 'dict' else ('contains', 'count')
         def safe(arg):
             if not mentions(arg, name) or direct_name(arg, name):
                 return True
+            if (key_type is not None and arg.kind == 'method' and arg.value in lookups
+                    and len(arg.children) == 2 and direct_name(arg.children[0], name)):
+                return (not any(arg.extra.get(key) for key in ('types', 'kwargs', 'pointer'))
+                        and literal_type(arg.children[1], dict_literal=family == "dict" or pure_set) == key_type)
             if len(arg.children) != 1 or not direct_name(arg.children[0], name):
                 return False
             return (not arg.extra.get('kwargs') and not arg.extra.get('types')
                     and ((arg.kind == 'call' and arg.value == 'len')
-                         or (arg.kind == 'method' and arg.value in ('size', 'empty')
+                         or (arg.kind == 'method' and arg.value in observers
                              and not arg.extra.get('pointer'))))
         return all(safe(arg) for arg in expr.children)
+
+    def literal_type(arg, *, dict_literal=False):
+        if dict_literal and arg.kind == 'literal' and arg.extra.get('type') in ('char', 'string'):
+            return arg.extra['type']
+        negative = arg.kind == 'unary' and arg.value == '-'
+        literal = arg.children[0] if negative else arg
+        digits = literal.token.text
+        limit = 2**63 if negative else 2**63 - 1
+        if (literal.kind == 'literal' and literal.extra.get('type') == 'i64'
+                and re.fullmatch(r'0|[1-9][0-9]{0,18}', digits) and int(digits) <= limit):
+            return 'i64'
+        return None
+
+    def dict_write_types(statement, name):
+        if statement.kind != 'assign' or statement.value != '=' or len(statement.children) != 2:
+            return None
+        target, value = statement.children
+        if (target.kind != 'index' or len(target.children) != 2
+                or not direct_name(target.children[0], name)):
+            return None
+        types = tuple(literal_type(arg, dict_literal=True) for arg in (target.children[1], value))
+        return types if None not in types else None
+
+    def sequence_push_types(statement, name):
+        call = expression(statement)
+        if (not call or call.kind != 'method' or call.value not in ('push_back', 'push_front')
+                or len(call.children) != 2 or not direct_name(call.children[0], name)
+                or any(call.extra.get(key) for key in ('types', 'kwargs', 'pointer'))):
+            return None
+        if literal_type(call.children[1], dict_literal=True) == 'string':
+            return ('string',)
+        return None
+
+    def set_insert_types(statement, name):
+        insert = expression(statement)
+        if (not insert or insert.kind != 'method' or insert.value != 'insert'
+                or len(insert.children) != 2 or not direct_name(insert.children[0], name)
+                or any(insert.extra.get(key) for key in ('kwargs', 'types', 'pointer'))):
+            return None
+        type_ = literal_type(insert.children[1], dict_literal=pure_set)
+        return (type_,) if type_ in ('i64', 'string') else None
 
     for i, (decl, following) in enumerate(zip(nodes, nodes[1:])):
         if (decl.kind != 'declare' or decl.extra.get('type') or len(decl.value) != 1
                 or len(decl.children) != 1 or following.token.line != decl.token.line + 1):
             continue
         init = decl.children[0]
-        if (init.kind != 'call' or init.value != 'set' or init.children
+        if (init.kind != 'call' or init.value != family or init.children
                 or init.extra.get('types') or init.extra.get('kwargs')):
             continue
         name = decl.value[0]
-        insert = expression(following)
-        if (not insert or insert.kind != 'method' or insert.value != 'insert'
-                or len(insert.children) != 2 or insert.extra.get('kwargs')
-                or insert.extra.get('types') or insert.extra.get('pointer')):
+        if family == 'dict':
+            types = dict_write_types(following, name)
+            if types is None:
+                continue
+        elif family in ('list', 'deque'):
+            types = sequence_push_types(following, name)
+            if types is None:
+                continue
+        else:
+            types = set_insert_types(following, name)
+            if types is None:
+                continue
+        key_type = types[0] if family == 'dict' or (family == 'set' and pure_set) else None
+        if any(mentions(rest, name) and not read_only(rest, name, key_type)
+               and not (family == 'dict' and dict_write_types(rest, name) == types)
+               and not (family in ('list', 'deque') and sequence_push_types(rest, name) == types)
+               and not (family == 'set' and pure_set and set_insert_types(rest, name) == types)
+               for rest in nodes[i + 2:]):
             continue
-        recv, arg = insert.children
-        digits = arg.token.text
-        if (not direct_name(recv, name) or arg.kind != 'literal' or arg.extra.get('type') != 'i64'
-                or not re.fullmatch(r'0|[1-9][0-9]{0,18}', digits) or int(digits) >= 2**63):
-            continue
-        if any(mentions(rest, name) and not read_only(rest, name) for rest in nodes[i + 2:]):
-            continue
-        yield id(init)
+        yield id(init), types
 
 
 class DeclarationSupport:
@@ -101,7 +160,14 @@ class DeclarationSupport:
                     self.fail('main: があるとき、他のトップレベルの実行文は書けません', node)
         # Only straight-line entry blocks participate; no nested or named function inference.
         entry_nodes = entries[0].extra['body'] if entries else nodes
-        self.adjacent_empty_sets = set(adjacent_empty_set_initializers(entry_nodes)) if self.infer_adjacent_sets else set()
+        self.adjacent_empty_sets = (dict(adjacent_empty_collection_initializers(entry_nodes, 'set', pure_set=True))
+                                    if self.infer_adjacent_sets else {})
+        self.adjacent_empty_dicts = (dict(adjacent_empty_collection_initializers(entry_nodes, 'dict'))
+                                     if self.infer_adjacent_sets else {})
+        self.adjacent_string_sequences = {
+            node_id for family in ('list', 'deque')
+            for node_id, _ in adjacent_empty_collection_initializers(entry_nodes, family)
+        } if self.infer_adjacent_sets else set()
         self.top_definitions = {id(node) for node in nodes if node.kind in ('function', 'record', 'main_entry')}
         for node in nodes:
             if node.kind != 'record':
@@ -198,11 +264,11 @@ class DeclarationSupport:
         return self.ordered(values, target, lambda ns: target.cpp() + '{' + ', '.join(ns) + '}')
 
     def member(self, node):
-        from .compiler import (Value, GRAPH_VALUE, GRAPH_VALUE_FIELDS, GRAPH_RESULT_ACCESSORS, MATRIX_RESULT_TYPES,
+        from .compiler import (Value, graph_value_fields, GRAPH_RESULT_ACCESSORS, MATRIX_RESULT_TYPES,
                                graph_result_fields, matrix_result_fields)
         owner = self.expr(node.children[0])
-        if owner.type == GRAPH_VALUE:
-            field = GRAPH_VALUE_FIELDS.get(node.value)
+        if owner.type.name == "graph":
+            field = graph_value_fields(owner.type).get(node.value)
             if field is not None and not node.extra.get("pointer"):
                 method = "size" if node.value == "n" else node.value
                 return Value(f"({owner.code}).{method}()", field)

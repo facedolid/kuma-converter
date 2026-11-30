@@ -646,7 +646,8 @@ class Parser:
                                                   "sliding_window_aggregation", "sparse_table", "subset_sum_counter", "comb",
                                                   "weighted_union_find", "interval_set", "k_smallest_sum", "max_flow", "min_cost_flow",
                                                   "gauss_jordan_result", "shaped_gauss_jordan_result", "linear_system_result",
-                                                  "minimum_spanning_forest"}
+                                                  "minimum_spanning_forest", "graph", "shortest_path_result",
+                                                  "bellman_ford_result", "tree_diameter_result", "lowest_common_ancestor"}
                     and self.current.text == "<")):
             self.expect("<")
             arguments = self.type_arguments_after_open()
@@ -749,10 +750,10 @@ class Parser:
         self.close_type_arguments()
         return arguments
 
-    def _grouped_print_argument(self, start: Token) -> bool:
+    def _grouped_print_argument(self, start: Token, *, allow_cpp=False) -> bool:
         # A spaced group with a postfix is an argument, not the call to print.
         opening = self.current
-        if (self.cpp or start.text != "print" or opening.line != start.line
+        if ((self.cpp and not allow_cpp) or start.text != "print" or opening.line != start.line
                 or opening.column <= start.column + len(start.text)):
             return False
         closers = {"(": ")", "[": "]", "{": "}"}
@@ -1010,7 +1011,7 @@ class Parser:
                 return Node("call", token, token.text, arguments, {"types": [identifier], "kwargs": keywords})
             checked_typed = (not self.cpp and token.text in {
                 "lazy_segment_tree", "divisor_sum", "sum_sq", "sum_cu", "nCr", "nPr", "nHr", "comb",
-                "weighted_union_find", "interval_set", "k_smallest_sum", "max_flow", "min_cost_flow", "kruskal",
+                "weighted_union_find", "interval_set", "k_smallest_sum", "max_flow", "min_cost_flow", "kruskal", "graph", "read_weighted_graph", "read_weighted_tree",
                 "make_segtree", "make_min_segtree", "make_max_segtree",
                 "make_sum_segtree", "make_gcd_segtree", "make_and_segtree", "make_or_segtree", "make_xor_segtree",
                 "inclusion_exclusion_sum",

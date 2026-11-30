@@ -89,6 +89,16 @@ class Type:
         if self.name.startswith("record:"):
             return "kuma_gen_type_" + self.name.removeprefix("record:")
         if self.name in scalar:
+            if self.name == "lowest_common_ancestor" and self.args:
+                return "::ac_graph_detail::CheckedRealLowestCommonAncestor<::ac_detail::algorithm::ExactBinary64Sum>"
+            if self.name == "tree_diameter_result" and self.args:
+                return "::TreeDiameterResult<double>"
+            if self.name == "graph" and self.args:
+                return "::ac_graph_detail::CheckedGraphAs<double>"
+            if self.name == "bellman_ford_result" and self.args:
+                return "::ac_graph_detail::CheckedRealBellmanFord<::ac_detail::algorithm::ExactBinary64Sum>"
+            if self.name == "shortest_path_result" and self.args:
+                return "::ac_graph_detail::CheckedShortestPathAs<double>"
             if self.name == "minimum_spanning_forest" and self.args:
                 return f"::MinimumSpanningForest<{self.args[0].cpp()}>"
             if self.name == "weighted_union_find" and self.args:
@@ -299,6 +309,8 @@ FUNCTIONAL_GRAPH_TYPES = {name: Type(name) for name in
 MINIMUM_SPANNING_FOREST = Type("minimum_spanning_forest")
 NEGATIVE_SHORTEST_PATHS = {name: Type(f"{name}_result") for name in ("bellman_ford", "floyd_warshall")}
 SHORTEST_PATH_RESULT = Type("shortest_path_result")
+REAL_SHORTEST_PATH_RESULT = Type("shortest_path_result", (F64,))
+REAL_BELLMAN_FORD_RESULT = Type("bellman_ford_result", (F64,))
 NONNEGATIVE_SHORTEST_PATHS = dict.fromkeys(("bfs", "dijkstra", "zero_one_bfs"), SHORTEST_PATH_RESULT)
 GRAPH_SHORTEST_PATHS = NEGATIVE_SHORTEST_PATHS | NONNEGATIVE_SHORTEST_PATHS
 TREE_QUERY_TYPES = {name: Type(name) for name in ("tree_info", "lowest_common_ancestor")} | {
@@ -307,14 +319,25 @@ EULER_TRAIL_RESULT = Type("euler_trail_result")
 GRAPH_CYCLE_RESULT = Type("graph_cycle_result")
 LOW_LINK_RESULT = Type("low_link_result")
 GRAPH_VALUE = Type("graph")
+REAL_GRAPH_VALUE = Type("graph", (F64,))
 GRAPH_EDGE = Type("tuple", (I32, I32, I64, I32))
 COMPONENT_RESULTS = {name: Type(f"{name}_result") for name in
                      ("connected_components", "strongly_connected_components")}
 GRAPH_VALUE_FIELDS = {"n": I32, "directed": BOOL, "edges": Type("vec", (GRAPH_EDGE,)),
                       "adj": Type("vec", (Type("vec", (GRAPH_EDGE,)),))}
+
+
+def graph_value_fields(type_: Type) -> dict[str, Type]:
+    if type_ == REAL_GRAPH_VALUE:
+        edges = Type("vec", (Type("tuple", (I32, I32, F64, I32)),))
+        return GRAPH_VALUE_FIELDS | {"edges": edges, "adj": Type("vec", (edges,))}
+    return GRAPH_VALUE_FIELDS
+
+
 DISTANCE_VECTOR = Type("vec", (Type("pair", (BOOL, I64)),))
 GRAPH_RESULT_FIELDS = {
     "shortest_path_result": {"dist": DISTANCE_VECTOR, **dict.fromkeys(("parent", "parent_edge"), Type("vec", (I32,)))},
+    "grid_bfs_result": {"dist": DISTANCE_VECTOR, **dict.fromkeys(("parent", "parent_edge"), Type("vec", (I32,)))},
     "bellman_ford_result": {"dist": DISTANCE_VECTOR, "negative": Type("vec", (BOOL,)),
                             **dict.fromkeys(("parent", "parent_edge"), Type("vec", (I32,)))},
     "floyd_warshall_result": {"dist": Type("vec", (DISTANCE_VECTOR,))},
@@ -336,6 +359,7 @@ GRAPH_RESULT_FIELDS = {
 }
 GRAPH_RESULT_ACCESSORS = {
     "shortest_path_result": {"dist": "distances", "parent": "parents", "parent_edge": "parent_edges"},
+    "grid_bfs_result": {"dist": "distance_snapshot", "parent": "parent", "parent_edge": "parent_edge"},
     "bellman_ford_result": {"dist": "distances", "parent": "parents", "parent_edge": "parent_edges",
                             "negative": "negative_vertices"},
     "floyd_warshall_result": {"dist": "distances"},
@@ -345,8 +369,14 @@ GRAPH_RESULT_ACCESSORS = {
 
 def graph_result_fields(type_: Type) -> dict[str, Type]:
     fields = GRAPH_RESULT_FIELDS.get(type_.name, {})
+    if type_ in (REAL_SHORTEST_PATH_RESULT, REAL_BELLMAN_FORD_RESULT):
+        return fields | {"dist": Type("vec", (Type("pair", (BOOL, F64)),))}
     if type_.name == "minimum_spanning_forest" and type_.args:
         return fields | {"cost": type_.args[0]}
+    if type_.name == "tree_diameter_result" and type_.args:
+        return fields | {"distance": F64}
+    if type_.name == "lowest_common_ancestor" and type_.args:
+        return fields | {"root_distance": Type("vec", (F64,))}
     return fields
 
 TWO_SAT = Type("two_sat")
@@ -473,6 +503,7 @@ NUMBER_FORMULAS = frozenset({"arith_sum", "geom_sum", "sum_sq", "sum_cu", "exten
 PRIME_GROUP_CALLS = frozenset({"multiplicative_order_prime", "primitive_root_prime"})
 DIVISOR_CALLS = frozenset({"divisors", "divisor_count", "divisor_sum", "euler_phi"})
 DAG_ANALYSIS_CALLS = frozenset({"condensation_graph", "grundy_dag"})
+GRAPH_OPTIONAL_QUERIES = frozenset({"bipartite_coloring", "topological_sort"})
 GRID_CONVERSIONS = frozenset({"grid_id", "grid_rc", "graph_from_grid", "grid_passable", "grid_from_graph"})
 RECTANGLE_CALLS = frozenset({"for_rect", "fill_rect", "any_rect", "all_rect", "count_rect",
                              "in_grid", "out_grid", "grid_bounds_if"})
@@ -540,6 +571,7 @@ BUILTINS = {
     *GRAPH_CONVERSIONS,
     "is_tree",
     *DAG_ANALYSIS_CALLS,
+    *GRAPH_OPTIONAL_QUERIES,
     *GRID_CONVERSIONS,
     *INPUT_ALIASES,
     *OUTPUT_ALIASES,
@@ -804,8 +836,8 @@ def parse_type(text: str, token: Token, *, records=None, allow_owned_heaps=False
             return AHO_CORASICK
         if not args and name in FUNCTIONAL_GRAPH_TYPES:
             return FUNCTIONAL_GRAPH_TYPES[name]
-        if not args and name == GRAPH_VALUE.name:
-            return GRAPH_VALUE
+        if name == GRAPH_VALUE.name and args in ([], [I64], [F64]):
+            return REAL_GRAPH_VALUE if args == [F64] else GRAPH_VALUE
         if not args and name == "grid_bounds_result":
             return Type(name)
         if not args and Type(name) in COMPONENT_RESULTS.values():
@@ -815,9 +847,17 @@ def parse_type(text: str, token: Token, *, records=None, allow_owned_heaps=False
                 return MINIMUM_SPANNING_FOREST
             if args in ([I32], [F64]):
                 return Type(name, tuple(args))
-        if not args and name in ("shortest_path_result", "grid_bfs_result", "bellman_ford_result", "floyd_warshall_result"):
+        if name == "shortest_path_result" and args in ([], [I64], [F64]):
+            return REAL_SHORTEST_PATH_RESULT if args == [F64] else SHORTEST_PATH_RESULT
+        if name == "bellman_ford_result" and args in ([], [I64], [F64]):
+            return REAL_BELLMAN_FORD_RESULT if args == [F64] else NEGATIVE_SHORTEST_PATHS["bellman_ford"]
+        if not args and name in ("grid_bfs_result", "floyd_warshall_result"):
             return Type(name)
-        if not args and name in ("tree_info", "lowest_common_ancestor", "tree_diameter_result",
+        if name == "tree_diameter_result" and args in ([], [I64], [F64]):
+            return Type(name, (F64,)) if args == [F64] else Type(name)
+        if name == "lowest_common_ancestor" and args in ([], [I64], [F64]):
+            return Type(name, (F64,)) if args == [F64] else Type(name)
+        if not args and name in ("tree_info",
                                  EULER_TRAIL_RESULT.name, GRAPH_CYCLE_RESULT.name, LOW_LINK_RESULT.name):
             return Type(name)
         if not args and name == "dfs_result":
@@ -1234,17 +1274,62 @@ def emit_mixed_between(recv_expr, lo_expr, hi_expr, fresh, *, string_literals, t
             f"std::forward<decltype({sl})>({sl}), std::forward<decltype({sh})>({sh})); }}())")
 
 
-def split_callback_pattern(arrow: Node, *, leading=0) -> Node:
+def emit_mixed_split_fold(method, arity, recv_expr, arrow_expr, fresh, *, seed_expr=None, type_probe=False):
+    recv, seed, arrow = (fresh(label) for label in ("fold_recv", "fold_seed", "fold_fn"))
+    rt, st, ft = (fresh(label) for label in ("fold_r", "fold_s", "fold_f"))
+    fwd_r = f"std::forward<{rt}>({recv})"
+    fwd_s = f"std::forward<{st}>({seed})"
+    fwd_f = f"std::forward<{ft}>({arrow})"
+    seeded = seed_expr is not None
+    native_args = f"{fwd_s}, {fwd_f}" if seeded else fwd_f
+    native = f"({fwd_r}).{method}({native_args})"
+    right = method in ("fold_right", "fold_right_last")
+    indexed = method.endswith("_with_iter")
+    seed_type = f"std::remove_cvref_t<{st}>" if seeded else "::kuma_rt::cpp_view_value_t<Row>"
+    seed_init = fwd_s if seeded else ""
+    acc = "std::forward<decltype(acc)>(acc)"
+    params = "const Row& row, auto&& acc" if right else "auto&& acc, const Row& row"
+    callback = f"parts..., {acc}" if right else f"{acc}, parts..."
+    inputs = "const Row&, Seed" if right else "Seed, const Row&"
+    owned_map = "::kuma_rt::is_std_map<Container> || " if arity == 2 else ""
+    body = (
+        f"using Container = std::remove_cvref_t<{rt}>; "
+        f"if constexpr (requires {{ {native}; }}) return {native}; "
+        f"else if constexpr (({owned_map}::kuma_rt::is_plain_vector<Container>) && "
+        f"!std::is_volatile_v<std::remove_reference_t<{rt}>>) {{ "
+        f"using Row = typename Container::value_type; "
+        f"if constexpr (::kuma_rt::arrow_tuple_arity<{arity}, Row>() && "
+        f"(::kuma_rt::is_std_map<Container> || ::kuma_rt::CppViewOwns<Row>::value)) {{ "
+        f"using Seed = {seed_type}; "
+        f"auto apply = [&{arrow}]({params}) {{ return std::apply([&](const auto&... parts) {{ "
+        f"return std::invoke({arrow}, {callback}); }}, row); }}; "
+        f"using Result = std::invoke_result_t<decltype(apply)&, {inputs}>; "
+        f"return ::kuma_rt::sequence_fold<{str(right).lower()}, {str(seeded).lower()}, {str(indexed).lower()}, Row, Result>"
+        f"({recv}, std::optional<Seed>{{{seed_init}}}, apply); }} else return {native}; }} else return {native};")
+    if not seeded:
+        return _emit_mixed_ordered_pair(fresh, recv_expr, arrow_expr, recv, arrow, rt, ft, body,
+                                        type_probe=type_probe)
+    if type_probe:
+        return (f"([]<class {rt}, class {st}, class {ft}>({rt}&& {recv}, {st}&& {seed}, {ft}&& {arrow}) "
+                f"-> decltype(auto) {{ {body} }})({recv_expr}, {seed_expr}, {arrow_expr})")
+    return (f"(([]<class {rt}>({rt}&& {recv}) {{ "
+            f"return [&{recv}]<class {st}>({st}&& {seed}) {{ "
+            f"return [&{recv}, &{seed}]<class {ft}>({ft}&& {arrow}) -> decltype(auto) {{ {body} }}; "
+            f"}}; }}({recv_expr}))({seed_expr}))({arrow_expr})")
+
+
+def split_callback_pattern(arrow: Node, *, leading=0, trailing=0) -> Node:
     """Turn direct, untyped callback parameters into a single row pattern."""
     if arrow.kind != "lambda" or arrow.extra.get("param_pattern"):
         return arrow
     params = arrow.extra["params"]
-    if len(params) < leading + 2 or any(annotation is not None for _, annotation in params):
+    if len(params) < leading + trailing + 2 or any(annotation is not None for _, annotation in params):
         return arrow
+    end = len(params) - trailing
     pattern = Node("bind_tuple", arrow.token, children=[
-        Node("bind_name", arrow.token, name) for name, _ in params[leading:]])
+        Node("bind_name", arrow.token, name) for name, _ in params[leading:end]])
     return Node(arrow.kind, arrow.token, arrow.value, arrow.children,
-                {**arrow.extra, "params": [*params[:leading], ("", None)],
+                {**arrow.extra, "params": [*params[:leading], ("", None), *params[end:]],
                  "param_pattern": pattern, "param_pattern_index": leading})
 
 
@@ -1460,6 +1545,8 @@ class Compiler(DeclarationSupport):
         self.uses_tree = False
         self.uses_split_io = False
         self.uses_wavelet = False
+        self.uses_exact_sum = False
+        self.uses_k_smallest = False
         self.uses_advanced = False
         self.observing = False
         self.scopes: list[dict[str, Symbol]] = [{}]
@@ -1482,6 +1569,8 @@ class Compiler(DeclarationSupport):
         if type_.name != LAZY_SEGMENT_TREE and self.has_type(type_, LAZY_SEGMENT_TREE):
             raise KumaError("lazy_segment_tree を別の型の要素にはできません", token)
         def validate_heap_type(current):
+            if current == REAL_BELLMAN_FORD_RESULT or current.name == "lowest_common_ancestor" and current.args:
+                self.uses_exact_sum = True
             if current.name in EXTRA_ASSOCIATIVE_TYPES:
                 self.check_extra_associative_key(current.name, current.args[0], Node("type", token))
             if current.name == "setpq" and not self.ordered_owned_type_supported(current.args[0]):
@@ -1513,7 +1602,7 @@ class Compiler(DeclarationSupport):
         if any(self.has_type(type_, name) for name in ("union_find", "segment_tree")):
             self.uses_tree = True
         if self.has_type(type_, K_SMALLEST_SUM.name):
-            self.uses_algo = True
+            self.uses_k_smallest = True
         if any(self.has_type(type_, name) for name in IMOS_TYPES):
             self.uses_algo = True
         if self.has_type(type_, DP_OPTIONS.name):
@@ -1983,7 +2072,17 @@ class Compiler(DeclarationSupport):
                 expectations = list(expected.args)
                 if len(expectations) != len(node.children):
                     self.fail("タプルの要素数が代入先と一致しません", node)
-            values = [self.expr(n, expectations[i] if expectations else None) for i, n in enumerate(node.children)]
+            infer_empty_rows = kind == "array" and not expectations
+            values = [
+                None if infer_empty_rows and n.kind == "array" and not n.children
+                else self.expr(n, expectations[i] if expectations else None)
+                for i, n in enumerate(node.children)
+            ]
+            if None in values:
+                row = self.common_type([v.type for v in values if v is not None], node)
+                if row.name != "vec":
+                    self.fail("空の行を含む配列には、型が一致する他の配列要素が必要です", node)
+                values = [v if v is not None else Value(f"{row.cpp()}{{}}", row) for v in values]
             for value in values:
                 self.owned(value, node)
             if kind == "array":
@@ -2024,7 +2123,7 @@ class Compiler(DeclarationSupport):
             sequence = self.expr(node.children[0])
             if sequence.type.name in ("coordinate_compressor", "graph"):
                 receiver = Node("resolved_value", node.children[0].token, sequence)
-                method = "adjacent" if sequence.type == GRAPH_VALUE else "value"
+                method = "adjacent" if sequence.type.name == "graph" else "value"
                 return self.call(Node("method", node.token, method, [receiver, node.children[1]]), expected)
             with self.protect(sequence.origins):
                 index = self.expr(node.children[1])
@@ -2226,7 +2325,7 @@ class Compiler(DeclarationSupport):
         def use(name: str, at: Node, local: set[str], *, callee=False) -> None:
             if callee and name in ("vec", "vector") and name not in available:
                 return
-            if name in local or (callee and (name in BUILTINS or name in self.records) and not ((name == LAZY_SEGMENT_TREE or name in ORDERED_SUBSEQUENCES or name in SET_ALGEBRA or name in EXACT_DP_CALLS or name in FUNCTIONAL_GRAPH_TYPES or name in GRAPH_SHORTEST_PATHS or name in TREE_QUERY_TYPES or name in MATRIX_CALLS or name in AXIS_REDUCTIONS or name in INTEGER_FOLDS or name in CORE_ALGORITHM_CALLS or name in MODULAR_CALLS or name in ("recurrence", "between", "all_equal", "any_equal", "product") or name in COLLECT_CALLS or name in RANDOM_SEQUENCE_CALLS or name in REORDER_CALLS or name in MATCH_UPDATE_CALLS or name in TEXT_CALLS or name in FILL_CALLS or name in NUMBER_HELPER_CALLS or name in ADJACENT_CALLS or name in RANGE_EXTREMA_CALLS or name in UNARY_PREDICATE_CALLS or name == "all_unique" or name == "fill_range" or name in STATISTIC_CALLS or name in NESTED_REDUCTION_CALLS or name in PAIR_ITERATION_CALLS or name in SUBSET_ALGORITHM_CALLS or name in PREDICATE_INDEX_CALLS or name in VALUE_INDEX_CALLS or name in SEGMENT_FACTORIES or name in BOUND_QUERY_CALLS or name in ORDER_QUERY_CALLS or name in SEQUENCE_SEARCH_CALLS or name in SIEVE_CALLS or name in PRIME_ROOT_CALLS or name in NUMBER_FORMULAS or name in PRIME_GROUP_CALLS or name in DAG_ANALYSIS_CALLS or name in GRID_CONVERSIONS or name in RECTANGLE_CALLS or name in GRID_COPY_CALLS or name == "grid_bfs" or name in COMPONENT_RESULTS or name in GRAPH_CONVERSIONS or name in GRAPH_IO_CALLS or name in INPUT_ALIASES or name in OUTPUT_ALIASES or name in RECURSION_FACTORIES or name in OPTIONAL_CALLS or name in SET_PRIORITY_CALLS or name in FIXED_ARRAY_CALLS or name in ("list", "matrix") or name in EXTRA_ASSOCIATIVE_CALLS or name in END_TAKE_CALLS or name in DIVISOR_CALLS or name in STRING_ALGORITHM_CALLS or name in PAIR_COUNT_CALLS or name in QUEUE_STACK or name in BYTE_STRING_METHODS or name in _NUMERIC_BOUNDARIES or name in PROJECTED_EXTREMA or name in ("deque", "count_by", "sum_by_key", "sorted_by", "pairwise", "chunks", "windows", "prefix_scan", "partition_vec", "group_by", "unique_stable", "max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "segment_tree", "disjoint_sparse_table", "sparse_table", "sliding_window_aggregation", "dfs", "dfs_forest", "union_find", "weighted_union_find", "dynamic_bitset", "find_idx", "rfind_idx", "compress", "run_length_encode", "run_length_decode", "gcd", "desc", "lcm", "sort_unique", "is_prime", "divisors", "prime_factorize", "is_unique", "mex", "ceil_div", "floor_div", "pow_mod", "inv_mod", "floor_sum", "convolution_mod", "crt", "convolution998", "convolution_ll", "positions", "has_common", "strongly_connected_component_groups", "strongly_connected_component_ids", "connected_component_ids", "bipartite_colors", "topological_order", "grid_bfs_dist", "zero_one_bfs_dist", *SEQUENCE_REORDER_CALLS, "sliding_window_min", "sliding_window_max", "next_greater_indices", "next_smaller_indices", "kruskal", "euler_trail", "find_cycle", "low_link", "is_tree", "min_k_span", "argsort", "sort_by_value", "swap_key_value", "merge_intervals", "suffix_array", "lcp_array", "z_algorithm")) and name in available)):
+            if name in local or (callee and (name in BUILTINS or name in self.records) and not ((name == LAZY_SEGMENT_TREE or name in ORDERED_SUBSEQUENCES or name in SET_ALGEBRA or name in EXACT_DP_CALLS or name in FUNCTIONAL_GRAPH_TYPES or name in GRAPH_SHORTEST_PATHS or name in TREE_QUERY_TYPES or name in MATRIX_CALLS or name in AXIS_REDUCTIONS or name in INTEGER_FOLDS or name in CORE_ALGORITHM_CALLS or name in MODULAR_CALLS or name in ("recurrence", "between", "all_equal", "any_equal", "product") or name in COLLECT_CALLS or name in RANDOM_SEQUENCE_CALLS or name in REORDER_CALLS or name in MATCH_UPDATE_CALLS or name in TEXT_CALLS or name in FILL_CALLS or name in NUMBER_HELPER_CALLS or name in ADJACENT_CALLS or name in RANGE_EXTREMA_CALLS or name in UNARY_PREDICATE_CALLS or name == "all_unique" or name == "fill_range" or name in STATISTIC_CALLS or name in NESTED_REDUCTION_CALLS or name in PAIR_ITERATION_CALLS or name in SUBSET_ALGORITHM_CALLS or name in PREDICATE_INDEX_CALLS or name in VALUE_INDEX_CALLS or name in SEGMENT_FACTORIES or name in BOUND_QUERY_CALLS or name in ORDER_QUERY_CALLS or name in SEQUENCE_SEARCH_CALLS or name in SIEVE_CALLS or name in PRIME_ROOT_CALLS or name in NUMBER_FORMULAS or name in PRIME_GROUP_CALLS or name in DAG_ANALYSIS_CALLS or name in GRAPH_OPTIONAL_QUERIES or name in GRID_CONVERSIONS or name in RECTANGLE_CALLS or name in GRID_COPY_CALLS or name == "grid_bfs" or name in COMPONENT_RESULTS or name in GRAPH_CONVERSIONS or name in GRAPH_IO_CALLS or name in INPUT_ALIASES or name in OUTPUT_ALIASES or name in RECURSION_FACTORIES or name in OPTIONAL_CALLS or name in SET_PRIORITY_CALLS or name in FIXED_ARRAY_CALLS or name in ("list", "matrix") or name in EXTRA_ASSOCIATIVE_CALLS or name in END_TAKE_CALLS or name in DIVISOR_CALLS or name in STRING_ALGORITHM_CALLS or name in PAIR_COUNT_CALLS or name in QUEUE_STACK or name in BYTE_STRING_METHODS or name in _NUMERIC_BOUNDARIES or name in PROJECTED_EXTREMA or name in ("deque", "count_by", "sum_by_key", "sorted_by", "pairwise", "chunks", "windows", "prefix_scan", "partition_vec", "group_by", "unique_stable", "max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "segment_tree", "disjoint_sparse_table", "sparse_table", "sliding_window_aggregation", "dfs", "dfs_forest", "union_find", "weighted_union_find", "dynamic_bitset", "find_idx", "rfind_idx", "compress", "run_length_encode", "run_length_decode", "gcd", "desc", "lcm", "sort_unique", "is_prime", "divisors", "prime_factorize", "is_unique", "mex", "ceil_div", "floor_div", "pow_mod", "inv_mod", "floor_sum", "convolution_mod", "crt", "convolution998", "convolution_ll", "positions", "has_common", "strongly_connected_component_groups", "strongly_connected_component_ids", "connected_component_ids", "bipartite_colors", "topological_order", "grid_bfs_dist", "zero_one_bfs_dist", *SEQUENCE_REORDER_CALLS, "sliding_window_min", "sliding_window_max", "next_greater_indices", "next_smaller_indices", "kruskal", "euler_trail", "find_cycle", "low_link", "is_tree", "min_k_span", "argsort", "sort_by_value", "swap_key_value", "merge_intervals", "suffix_array", "lcp_array", "z_algorithm")) and name in available)):
                 return
             if name not in available:
                 if not callee and name in GRID_DIRECTION_CONSTANTS:
@@ -2536,8 +2635,10 @@ class Compiler(DeclarationSupport):
         arity = 1 if name == "set" else 2
         if kwargs or types and len(types) != arity:
             self.fail("コンテナ型の型引数・引数を確認してください", node)
-        if not types and name == "set" and id(node) in getattr(self, "adjacent_empty_sets", ()):
-            types = [I64]
+        if not types and name == "set":
+            types = [self.parse_type(tp, node.token) for tp in getattr(self, "adjacent_empty_sets", {}).get(id(node), ())]
+        if not types and node.value == "dict":
+            types = [self.parse_type(tp, node.token) for tp in getattr(self, "adjacent_empty_dicts", {}).get(id(node), ())]
         if not types and expected and expected.name == name:
             types = list(expected.args)
         expectations = ([Type("vec", tuple(types))] if name == "set" and types else
@@ -2572,6 +2673,8 @@ class Compiler(DeclarationSupport):
         if not types or VOID in types:
             self.fail("空コンテナには set<i64>() / dict<string,i64>() などの型が必要です", node)
         result = Type(name, tuple(types))
+        if name == "pair" and all(value.type in NUMBER and value.constant is not None for value in values):
+            return Value(f"{result.cpp()}{{{', '.join(value.code for value in values)}}}", result)
         if name == "set" and values:
             if self.nested_vector_float_key(types[0]):
                 key = self.fresh("set_key")
@@ -2994,6 +3097,26 @@ class Compiler(DeclarationSupport):
                                 snapshot=string_append)
         ret = "" if result == VOID else "return "
         return Value(f"([&]() {{ auto&& {recv} = {receiver.code}; {ret}{tail.code}; }}())", result)
+
+    def graph_adjacency_operand(self, node: Node, *, empty_default=None) -> Value:
+        def empty(row):
+            return row.kind == "array" and not row.children
+
+        if node.kind != "array" or not any(empty(row) for row in node.children):
+            return self.expr(node, empty_default if node.kind == "array" and not node.children else None)
+        if all(empty(row) for row in node.children):
+            return self.expr(node, empty_default)
+        rows = [None if empty(row) else self.expr(row) for row in node.children]
+        known = [row for row in rows if row is not None]
+        for row in known:
+            self.owned(row, node)
+        row_type = self.common_type([row.type for row in known], node)
+        if row_type.name != "vec":
+            self.fail("隣接リストの各行は配列にしてください", node)
+        graph = Type("vec", (row_type,))
+        # Braced C++ initializers finish each owning row before evaluating the next.
+        entries = ", ".join("{}" if row is None else row.code for row in rows)
+        return Value(f"{graph.cpp()}{{{entries}}}", graph)
 
     def common_type(self, types: list[Type], node: Node) -> Type:
         if not types:
@@ -4642,6 +4765,8 @@ class Compiler(DeclarationSupport):
                 if hint is None and expected and expected.name == "list":
                     hint = expected.args[0]
                 if not args:
+                    if hint is None and id(node) in getattr(self, "adjacent_string_sequences", ()):
+                        hint = STRING
                     result = Type("list", (hint or I64,))
                     self.owned(Value("", result), node)
                     return Value(f"{result.cpp()}{{}}", result)
@@ -4747,10 +4872,13 @@ class Compiler(DeclarationSupport):
                 row.kind == "array" and not row.children for row in args[0].children)
             empty_type = Type("vec", (Type("vec", (I64,)),)) if literal_empty else None
             graph = self.expr(args[0], empty_type)
-            graph_value = graph.type == GRAPH_VALUE
-            if not graph_value and graph.type not in tuple(
-                    Type("vec", (Type("vec", (item,)),)) for item in INTEGER):
-                self.fail("rerooting の木には graph または整数の二次元隣接リストを渡してください", args[0])
+            graph_value = graph.type in (GRAPH_VALUE, REAL_GRAPH_VALUE)
+            row = graph.type.args[0] if graph.type.name == "vec" else VOID
+            edge = row.args[0] if row.name == "vec" else VOID
+            weighted = (edge.name in ("pair", "tuple") and len(edge.args) == 2
+                        and edge.args[0] in INTEGER and edge.args[1] in (*INTEGER, F64))
+            if not graph_value and edge not in INTEGER and not weighted:
+                self.fail("rerooting の木には graph または行き先が整数の隣接リストを渡してください", args[0])
             with self.protect(graph.origins):
                 identity = self.expr(args[1])
                 state = identity.type
@@ -4762,8 +4890,9 @@ class Compiler(DeclarationSupport):
                     callback = self.expr(arg)
                     if callback.function is None:
                         self.fail(f"rerooting の {label} には関数を渡してください", arg)
-                    if label == "lift" and graph_value and len(callback.function.node.extra["params"]) == 5:
-                        types = [state, I32, I32, I64, I32]
+                    if label == "lift" and (graph_value or weighted) and len(callback.function.node.extra["params"]) == 5:
+                        real = graph.type == REAL_GRAPH_VALUE or weighted and edge.args[1] == F64
+                        types = [state, I32, I32, F64 if real else I64, I32]
                     code, result = self.lower_function(callback.function, types, observe=True)
                     if result != state:
                         self.fail(f"rerooting の {label} は単位元と同じ型 {state} を返してください", arg)
@@ -4794,11 +4923,21 @@ class Compiler(DeclarationSupport):
                          f"{', '.join(callbacks)}, {root_name}); }}())",
                          Type("vec", (state,)))
         if (node.kind == "call" and name in GRAPH_READ_CALLS
-                and (name != "read_weighted_graph" or expected == GRAPH_VALUE or "as_graph" in kwargs)):
+                and (name != "read_weighted_graph" or expected in (GRAPH_VALUE, REAL_GRAPH_VALUE)
+                     or "as_graph" in kwargs or node.extra.get("types"))):
             if self.observing:
                 self.fail("照会中にグラフの入力はできません", node)
             tree = name.endswith("_tree")
             weighted = name.startswith("read_weighted")
+            types = node.extra.get("types", ())
+            graph_type = REAL_GRAPH_VALUE if weighted and expected == REAL_GRAPH_VALUE else GRAPH_VALUE
+            if types:
+                if not weighted or len(types) != 1:
+                    self.fail(f"{name}<T> の重み型は i64 または f64 にしてください", node)
+                weight = self.parse_type(types[0], node.token)
+                if weight not in (I64, F64):
+                    self.fail(f"{name}<T> の重み型は i64 または f64 にしてください", node)
+                graph_type = REAL_GRAPH_VALUE if weight == F64 else GRAPH_VALUE
             required = 1 if tree else 2
             optional = ("index_base",) if tree else ("directed", "index_base")
             positional = dict(zip(optional, args[required:]))
@@ -4807,7 +4946,7 @@ class Compiler(DeclarationSupport):
             if graph_switch is not None and (graph_switch.kind != "literal" or graph_switch.value != "true"):
                 self.fail("グラフ値を読む指定は as_graph=true と書いてください", graph_switch)
             if (not required <= len(args) <= required + len(optional) or set(keywords) - set(optional)
-                    or set(keywords) & set(positional) or node.extra.get("types")):
+                    or set(keywords) & set(positional)):
                 self.fail(f"{name} の頂点数・辺数・オプションを確認してください", node)
             options = positional | keywords
             values = [self.expr(arg) for arg in (*args[:required], *options.values())]
@@ -4822,14 +4961,15 @@ class Compiler(DeclarationSupport):
                 directed = supplied.get("directed", "false")
                 base = supplied.get("index_base", "1LL")
                 count = "std::max(0, vertices - 1)" if tree else f"kuma_rt::dimension({names[1]})"
-                cost = "kuma_rt::read<long long>()" if weighted else "1LL"
+                cost_type = "double" if graph_type == REAL_GRAPH_VALUE else "long long"
+                cost = f"kuma_rt::read<{cost_type}>()" if weighted else "1LL"
                 return (f"([&]() {{ const int vertices = kuma_rt::dimension({names[0]}); "
-                        f"const int count = {count}; {GRAPH_VALUE.cpp()} graph(vertices, {directed}); "
+                        f"const int count = {count}; {graph_type.cpp()} graph(vertices, {directed}); "
                         "for (int id = 0; id < count; ++id) { "
                         "const auto from = kuma_rt::read<long long>(); const auto to = kuma_rt::read<long long>(); "
                         f"const auto cost = {cost}; ::ac_graph_detail::checked_add_edge_with_base("
                         f"graph, from, to, cost, id, {base}, {quote(name)}); }} return graph; }}())")
-            result = self.ordered(values, GRAPH_VALUE, read_graph_value, snapshot=True)
+            result = self.ordered(values, graph_type, read_graph_value, snapshot=True)
             result.code = self.input_guard(result.code, node)
             return result
         if (node.kind == "call" and (name in GRAPH_CONVERSIONS or name == "write_graph")
@@ -4845,20 +4985,29 @@ class Compiler(DeclarationSupport):
                 "write_graph": ("index_base", "with_cost"),
             }[name]
             positional = dict(zip(optional, args[required:]))
+            types = node.extra.get("types", ())
+            graph_type = GRAPH_VALUE
+            if name == "graph" and len(types) == 1:
+                weight = self.parse_type(types[0], node.token)
+                if weight not in (I64, F64):
+                    self.fail("graph の重み型は i64 または f64 にしてください", node)
+                graph_type = REAL_GRAPH_VALUE if weight == F64 else GRAPH_VALUE
             if (not required <= len(args) <= required + len(optional) or set(kwargs) - set(optional)
-                    or set(kwargs) & set(positional) or node.extra.get("types") or node.extra.get("pointer")):
+                    or set(kwargs) & set(positional) or (types and (name != "graph" or len(types) != 1))
+                    or node.extra.get("pointer")):
                 self.fail(f"{name} の入力とオプションを確認してください", node)
             values = []
             origins = frozenset()
             for index, arg in enumerate(args[:required]):
                 hint = None
-                if arg.kind == "array":
-                    if name == "graph_from_edges" and index == 1 and not arg.children:
-                        hint = Type("vec", (Type("tuple", (I64, I64, I64)),))
-                    elif name == "to_graph" and all(row.kind == "array" and not row.children for row in arg.children):
-                        hint = Type("vec", (Type("vec", (I64,)),))
+                if arg.kind == "array" and name == "graph_from_edges" and index == 1 and not arg.children:
+                    hint = Type("vec", (Type("tuple", (I64, I64, I64)),))
                 with self.protect(origins):
-                    value = self.expr(arg, hint)
+                    if name == "to_graph":
+                        empty_adjacency = Type("vec", (Type("vec", (I64,)),))
+                        value = self.graph_adjacency_operand(arg, empty_default=empty_adjacency)
+                    else:
+                        value = self.expr(arg, hint)
                 if name in ("graph", "graph_from_edges") and index == 0:
                     if value.type not in INTEGER:
                         self.fail(f"{name} の頂点数は整数にしてください", arg)
@@ -4866,14 +5015,21 @@ class Compiler(DeclarationSupport):
                 elif name == "graph_from_edges":
                     item = value.type.args[0] if value.type.name == "vec" else VOID
                     if (item.name not in ("pair", "tuple") or len(item.args) not in (2, 3, 4)
-                            or any(part not in INTEGER for part in item.args)):
-                        self.fail("辺は整数の組 (u, v[, cost[, id]]) の配列にしてください", arg)
+                            or any(part not in INTEGER for part in (*item.args[:2], *item.args[3:]))
+                            or (len(item.args) >= 3 and item.args[2] not in NUMBER)):
+                        self.fail("辺は (u, v[, cost[, id]]) の配列にし、端点とIDは整数にしてください", arg)
+                    if len(item.args) >= 3 and item.args[2] == F64:
+                        graph_type = REAL_GRAPH_VALUE
                 elif name == "to_graph":
                     row = value.type.args[0] if value.type.name == "vec" else VOID
                     item = row.args[0] if row.name == "vec" else VOID
                     if item not in INTEGER and (item.name not in ("pair", "tuple") or len(item.args) != 2
-                                                or any(part not in INTEGER for part in item.args)):
+                                                or item.args[0] not in INTEGER or item.args[1] not in NUMBER):
                         self.fail("to_graph には整数または (行き先, 重み) の隣接リストを渡してください", arg)
+                    if item.name in ("pair", "tuple") and item.args[1] == F64:
+                        graph_type = REAL_GRAPH_VALUE
+                elif value.type == REAL_GRAPH_VALUE:
+                    graph_type = value.type
                 elif value.type != GRAPH_VALUE:
                     self.fail(f"{name} の入力は graph にしてください", arg)
                 values.append(value)
@@ -4890,8 +5046,9 @@ class Compiler(DeclarationSupport):
                     if value.type not in INTEGER:
                         self.fail("index_base は整数にしてください", arg)
                     values.append(Value(f"static_cast<long long>({value.code})", I64))
-            result = (VOID if writing else GRAPH_VALUE if constructor else Type("vec", (Type("vec", (I32,)),))
-                      if name == "to_adjacency_list" else Type("vec", (Type("tuple", (I64, I64, I64)),)))
+            weight = F64 if graph_type == REAL_GRAPH_VALUE else I64
+            result = (VOID if writing else graph_type if constructor else Type("vec", (Type("vec", (I32,)),))
+                      if name == "to_adjacency_list" else Type("vec", (Type("tuple", (I64, I64, weight)),)))
             def convert(names):
                 supplied = dict(zip(options, names[required:]))
                 arguments = names[:required]
@@ -4902,13 +5059,15 @@ class Compiler(DeclarationSupport):
                     arguments.append(supplied.get(key, defaults[key]))
                 if writing:
                     arguments.insert(0, "std::cout")
-                routine = GRAPH_VALUE.cpp() if name == "graph" else f"::ac_graph_detail::checked_{name}"
+                routine = graph_type.cpp() if name == "graph" else f"::ac_graph_detail::checked_{name}"
+                if name in ("graph_from_edges", "to_graph") and graph_type == REAL_GRAPH_VALUE:
+                    routine += "<double>"
                 return f"{routine}({', '.join(arguments)})"
             self.uses_graph = True
             return self.ordered(values, result, convert, borrow=True)
         if node.kind == "method" and name in ("size", "empty", "adjacent", "add_edge", "reversed"):
             receiver = self.expr(args[0])
-            if receiver.type == GRAPH_VALUE:
+            if receiver.type.name == "graph":
                 counts = {"size": (0,), "empty": (0,), "adjacent": (1,), "add_edge": (2, 3, 4), "reversed": (0,)}
                 if len(args) - 1 not in counts[name] or kwargs or node.extra.get("types") or node.extra.get("pointer"):
                     self.fail(f"graph の {name} の引数を確認してください", node)
@@ -4916,31 +5075,74 @@ class Compiler(DeclarationSupport):
                     self.writable(receiver, node)
                 with self.protect(receiver.origins):
                     values = [self.expr(arg) for arg in args[1:]]
-                if any(value.type not in INTEGER for value in values):
-                    self.fail(f"graph の {name} には整数を渡してください", node)
-                snapshots = [Value(f"static_cast<long long>({value.code})", I64) for value in values]
-                result = {"adjacent": Type("vec", (GRAPH_EDGE,)), "empty": BOOL, "reversed": GRAPH_VALUE}.get(name, I32)
+                snapshots = []
+                for i, value in enumerate(values):
+                    real_cost = receiver.type == REAL_GRAPH_VALUE and name == "add_edge" and i == 2
+                    if value.type not in (NUMBER if real_cost else INTEGER):
+                        self.fail(f"{receiver.type} の {name} の引数型を確認してください", node)
+                    cast = F64 if real_cost else I64
+                    snapshots.append(Value(f"static_cast<{cast.cpp()}>({value.code})", cast))
+                result = {"adjacent": graph_value_fields(receiver.type)["edges"],
+                          "empty": BOOL, "reversed": receiver.type}.get(name, I32)
                 return self.ordered([receiver, *snapshots], result,
                                     lambda ns: f"{ns[0]}.{name}({', '.join(ns[1:])})", borrow=True)
         if node.kind in ("call", "method") and name == "is_tree" and len(args) == 1:
             if kwargs or node.extra.get("types") or node.extra.get("pointer"):
                 self.fail("is_tree(g) と書いてください", node)
-            empty = args[0].kind == "array" and all(
-                row.kind == "array" and not row.children for row in args[0].children)
-            default = Type("vec", (Type("vec", (I64,)),))
-            adjacency = self.expr(args[0], default if empty else None)
-            if adjacency.type == GRAPH_VALUE:
+            hint = None
+            if args[0].kind == "array":
+                first = next((row.children[0] for row in args[0].children if row.kind == "array" and row.children), None)
+                empty_rows = any(row.kind == "array" and not row.children for row in args[0].children)
+                if first is None or empty_rows:
+                    edge_type = self.expr(first).type if first is not None else I64
+                    hint = Type("vec", (Type("vec", (edge_type,)),))
+            adjacency = self.expr(args[0], hint)
+            if adjacency.type in (GRAPH_VALUE, REAL_GRAPH_VALUE):
+                self.uses_graph = True
                 return Value(f"::is_tree(({adjacency.code}).native())", BOOL)
             row = adjacency.type.args[0] if adjacency.type.name == "vec" else VOID
             entry = row.args[0] if row.name == "vec" else VOID
+            real = (entry.name in ("pair", "tuple") and len(entry.args) == 2
+                    and entry.args[0] in INTEGER and entry.args[1] == F64)
+            if real:
+                self.uses_graph = True
+                return Value(f"::ac_graph_detail::checked_is_tree_real({adjacency.code})", BOOL)
             if entry not in INTEGER and (entry.name not in ("pair", "tuple") or len(entry.args) != 2
                                          or any(part not in INTEGER for part in entry.args)):
                 self.fail("is_tree には整数型の二次元隣接リストを渡してください", args[0])
             self.uses_graph = True
             return Value(f"::ac_graph_detail::checked_is_tree({adjacency.code})", BOOL)
+        if node.kind == "call" and name in ("kruskal", "low_link", "find_cycle", "euler_trail"):
+            symbol = next((scope[name] for scope in reversed(self.scopes) if name in scope), None)
+            if symbol is not None:
+                if not symbol.function:
+                    self.fail(name + " は関数として呼び出せません", node)
+                if kwargs or node.extra.get("types"):
+                    self.fail("アロー関数は位置引数だけに対応しています", node)
+                return self.invoke(Value(symbol.code, FUNCTION, function=symbol.function), args, node)
         if node.kind in ("call", "method") and name in ("kruskal", "low_link", "find_cycle", "euler_trail") and args:
-            graph_value = self.expr(args[0])
-            if graph_value.type == GRAPH_VALUE:
+            hint = None
+            if name in ("kruskal", "low_link", "find_cycle", "euler_trail") and args[0].kind == "array":
+                first = next((row.children[0] for row in args[0].children if row.kind == "array" and row.children), None)
+                empty_rows = any(row.kind == "array" and not row.children for row in args[0].children)
+                if first is None or empty_rows:
+                    edge_type = self.expr(first).type if first is not None else I64
+                    hint = Type("vec", (Type("vec", (edge_type,)),))
+            graph_value = self.expr(args[0], hint)
+            if name == "kruskal" and graph_value.type == REAL_GRAPH_VALUE:
+                if len(args) != 1 or kwargs or node.extra.get("types") or node.extra.get("pointer"):
+                    self.fail("kruskal(g) と書いてください", node)
+                self.uses_graph = self.uses_exact_sum = True
+                g = self.fresh("kruskal_graph")
+                return Value(
+                    f"([&]() {{ const auto& {g} = {graph_value.code}; "
+                    f'if ({g}.directed()) throw std::invalid_argument("kruskal: expected an undirected graph"); '
+                    f"return ::ac_graph_detail::kruskal_edges_with_sum({g}.size(), {g}.native().edges, "
+                    "::ac_detail::algorithm::ExactBinary64Sum{}, [](const auto& total) { "
+                    'return total.value("kruskal: total weight does not fit in f64"); }); }())',
+                    Type(MINIMUM_SPANNING_FOREST.name, (F64,)))
+            owned = graph_value.type in (GRAPH_VALUE, REAL_GRAPH_VALUE)
+            if owned:
                 if name == "euler_trail":
                     if (len(args) not in (1, 2) or set(kwargs) - {"start"} or (len(args) == 2 and kwargs)
                             or node.extra.get("types") or node.extra.get("pointer")):
@@ -4960,6 +5162,94 @@ class Compiler(DeclarationSupport):
                           "find_cycle": GRAPH_CYCLE_RESULT}[name]
                 self.uses_graph = True
                 return Value(f"::ac_graph_detail::checked_{name}({graph_value.code})", result)
+            if name == "kruskal" and len(args) == 1:
+                row = graph_value.type.args[0] if graph_value.type.name == "vec" else VOID
+                edge = row.args[0] if row.name == "vec" else VOID
+                types = node.extra.get("types", [])
+                if kwargs or len(types) > 1 or node.extra.get("pointer"):
+                    self.fail("kruskal の隣接リストと型引数を確認してください", node)
+                source_weight = edge.args[1] if edge.name in ("pair", "tuple") and len(edge.args) == 2 else None
+                weight = self.parse_type(types[0], node.token) if types else None
+                if weight is None and expected and expected.name == MINIMUM_SPANNING_FOREST.name:
+                    weight = expected.args[0] if expected.args else I64
+                weight = weight or (F64 if source_weight == F64 else I64)
+                if (weight not in NUMBER or (edge not in INTEGER and
+                        (source_weight not in NUMBER or edge.args[0] not in INTEGER
+                         or (source_weight == F64) != (weight == F64)))):
+                    self.fail("kruskal の隣接リストには整数の行き先と結果の型に合う重みを使ってください", args[0])
+                self.uses_graph = True
+                result = MINIMUM_SPANNING_FOREST if weight == I64 else Type(MINIMUM_SPANNING_FOREST.name, (weight,))
+                routine = f"::ac_graph_detail::checked_kruskal_adjacency<{weight.cpp()}>"
+                if weight == F64:
+                    self.uses_exact_sum = True
+                    routine = "::ac_graph_detail::checked_kruskal_adjacency<double, ::ac_detail::algorithm::ExactBinary64Sum>"
+                return self.ordered([graph_value], result, lambda ns: f"{routine}({ns[0]})", borrow=True)
+            if name == "low_link" and len(args) == 1:
+                row = graph_value.type.args[0] if graph_value.type.name == "vec" else VOID
+                edge = row.args[0] if row.name == "vec" else VOID
+                real = (edge.name in ("pair", "tuple") and len(edge.args) == 2
+                        and edge.args[0] in INTEGER and edge.args[1] == F64)
+                if (kwargs or node.extra.get("types") or node.extra.get("pointer")
+                        or (not real and edge not in INTEGER and (edge.name not in ("pair", "tuple") or len(edge.args) != 2
+                                                     or any(part not in INTEGER for part in edge.args)))):
+                    self.fail("low_link の隣接リストには整数の行き先と整数または実数の重みを使ってください", args[0])
+                self.uses_graph = True
+                if real:
+                    return self.ordered([graph_value], LOW_LINK_RESULT, lambda ns:
+                        f'::ac_graph_detail::checked_low_link(static_cast<long long>({ns[0]}.size()), '
+                        f'::ac_graph_detail::checked_undirected_edges<double>({ns[0]}, "low_link"))', borrow=True)
+                return self.ordered([graph_value], LOW_LINK_RESULT, lambda ns:
+                    f"::ac_graph_detail::checked_low_link(::ac_graph_detail::checked_to_graph({ns[0]}, false))",
+                    borrow=True)
+            if name == "find_cycle" and graph_value.type.name == "vec":
+                if (len(args) not in (1, 2) or set(kwargs) - {"directed"} or (len(args) == 2 and kwargs)
+                        or node.extra.get("types") or node.extra.get("pointer")):
+                    self.fail("find_cycle(g[, directed]) と書いてください", node)
+                row = graph_value.type.args[0]
+                edge = row.args[0] if row.name == "vec" else VOID
+                weighted = (edge.name in ("pair", "tuple") and len(edge.args) == 2
+                            and edge.args[0] in INTEGER and edge.args[1] in NUMBER)
+                if edge not in INTEGER and not weighted:
+                    self.fail("find_cycle の隣接リストには整数の行き先と整数または実数の重みを使ってください", args[0])
+                directed_arg = args[1] if len(args) == 2 else kwargs.get("directed")
+                with self.protect(graph_value.origins):
+                    directed = self.expr(directed_arg) if directed_arg is not None else Value("false", BOOL)
+                if directed.type != BOOL:
+                    self.fail("directed は bool にしてください", node)
+                cost = F64 if weighted and edge.args[1] == F64 else I64
+                self.uses_graph = True
+                return self.ordered([graph_value, directed], GRAPH_CYCLE_RESULT, lambda ns:
+                    f"::ac_graph_detail::checked_find_cycle_adjacency<{cost.cpp()}>({ns[0]}, {ns[1]})", borrow=True)
+            if name == "euler_trail" and graph_value.type.name == "vec":
+                if (len(args) not in (1, 2) or set(kwargs) - {"directed", "start"}
+                        or len(args) == 2 and "start" in kwargs
+                        or node.extra.get("types") or node.extra.get("pointer")):
+                    self.fail("euler_trail(g[, start][, directed=bool]) と書いてください", node)
+                row = graph_value.type.args[0]
+                edge = row.args[0] if row.name == "vec" else VOID
+                weighted = (edge.name in ("pair", "tuple") and len(edge.args) == 2
+                            and edge.args[0] in INTEGER and edge.args[1] in NUMBER)
+                if edge not in INTEGER and not weighted:
+                    self.fail("euler_trail の隣接リストには整数の行き先と整数または実数の重みを使ってください", args[0])
+                options = ({"start": args[1]} if len(args) == 2 else {}) | kwargs
+                values = [graph_value]
+                for key, arg in options.items():
+                    with self.protect(graph_value.origins):
+                        value = self.expr(arg)
+                    if key == "directed" and value.type != BOOL:
+                        self.fail("directed は bool にしてください", arg)
+                    if key == "start" and value.type not in INTEGER:
+                        self.fail("euler_trail の始点は整数にしてください", arg)
+                    target = BOOL if key == "directed" else I64
+                    values.append(Value(f"static_cast<{target.cpp()}>({value.code})", target))
+                cost = F64 if weighted and edge.args[1] == F64 else I64
+                self.uses_graph = True
+                def adjacency_trail(ns):
+                    supplied = dict(zip(options, ns[1:]))
+                    directed = supplied.get("directed", "false")
+                    start = supplied.get("start", "-1LL")
+                    return f"::ac_graph_detail::checked_euler_trail_adjacency<{cost.cpp()}>({ns[0]}, {directed}, {start})"
+                return self.ordered(values, EULER_TRAIL_RESULT, adjacency_trail, borrow=True)
         if node.kind == "call" and name in ("euler_trail", "find_cycle", "low_link", "is_tree"):
             euler = name == "euler_trail"
             low_link = name == "low_link"
@@ -4976,10 +5266,11 @@ class Compiler(DeclarationSupport):
             default = Type("vec", (Type("pair", (I64, I64)),))
             edges = self.expr(args[1], default if empty else None)
             item = edges.type.args[0] if edges.type.name == "vec" else VOID
-            lengths = (2, 3) if tree else (2,)
-            if item.name not in ("pair", "tuple") or len(item.args) not in lengths or any(part not in INTEGER for part in item.args):
-                edge_hint = "(u, v[, cost])" if tree else "(u, v)"
-                self.fail(f"{name} の辺には整数の組 {edge_hint} の配列を渡してください", args[1])
+            real_edges = len(item.args) >= 3 and item.args[2] == F64
+            if (item.name not in ("pair", "tuple") or len(item.args) not in (2, 3, 4)
+                    or any(part not in INTEGER and not (i == 2 and real_edges)
+                           for i, part in enumerate(item.args))):
+                self.fail(f"{name} の辺は (u, v[, cost[, id]]) と書き、端点とIDは整数、重みは数値にしてください", args[1])
             operands = [Value(f"static_cast<long long>({count.code})", I64), edges]
             with self.protect(edges.origins):
                 for key, expression in kwargs.items():
@@ -4996,6 +5287,13 @@ class Compiler(DeclarationSupport):
             def invoke(names):
                 options = dict(zip(kwargs, names[2:]))
                 arguments = names[:2]
+                if real_edges:
+                    directed = options.get("directed", "false")
+                    graph = f"::ac_graph_detail::checked_graph_from_edges<double>({', '.join(arguments)}, {directed}, 0LL)"
+                    if tree:
+                        return f"::is_tree(({graph}).native())"
+                    start = ", " + options.get("start", "-1LL") if euler else ""
+                    return f"::ac_graph_detail::checked_{name}({graph}{start})"
                 if not low_link:
                     arguments.append(options.get("directed", "false"))
                 if euler:
@@ -5018,12 +5316,33 @@ class Compiler(DeclarationSupport):
             tree = self.expr(args[0], default if empty else None)
             row = tree.type.args[0] if tree.type.name == "vec" else VOID
             entry = row.args[0] if row.name == "vec" else VOID
-            if tree.type != GRAPH_VALUE and entry not in INTEGER and (
+            real_adjacency = (entry.name in ("pair", "tuple") and len(entry.args) == 2
+                              and entry.args[0] in INTEGER and entry.args[1] == F64)
+            if diameter and (tree.type == REAL_GRAPH_VALUE or real_adjacency):
+                self.uses_graph = True
+                graph = (f"::ac_graph_detail::checked_to_graph<double>({tree.code}, false)"
+                         if real_adjacency else tree.code)
+                local = self.fresh("diameter_tree")
+                return Value(
+                    f"([&]() {{ const auto& {local} = {graph}; "
+                    f'const auto& native = ::ac_graph_detail::checked_native_tree({local}, 0, "tree_diameter"); '
+                    "for (const auto& edge : native.edges) if (edge.cost < 0) "
+                    'throw std::invalid_argument("tree_diameter: negative edge weight"); '
+                    "auto result = ::tree_diameter(native); if (!std::isfinite(result.distance)) "
+                    'throw std::overflow_error("tree_diameter: distance does not fit in f64"); return result; }())',
+                    Type("tree_diameter_result", (F64,)))
+            real_lca = name == "lowest_common_ancestor" and (tree.type == REAL_GRAPH_VALUE or real_adjacency)
+            owned_tree = tree.type == GRAPH_VALUE or (tree.type == REAL_GRAPH_VALUE and name in
+                                                     ("lowest_common_ancestor", "tree_info"))
+            if not (owned_tree or real_adjacency) and entry not in INTEGER and (
                     entry.name not in ("pair", "tuple") or len(entry.args) != 2
                     or any(part not in INTEGER for part in entry.args)):
-                self.fail(f"{name} の木には graph または整数型の隣接リストを渡してください", args[0])
+                self.fail(f"{name} の木には graph または行き先が整数の隣接リストを渡してください", args[0])
             self.uses_graph = True
             result = TREE_QUERY_TYPES[name]
+            if real_lca:
+                self.uses_exact_sum = True
+                result = Type(name, (F64,))
             if diameter:
                 return Value(f"::ac_graph_detail::checked_tree_diameter({tree.code})", result)
             root_arg = args[1] if len(args) == 2 else kwargs.get("root")
@@ -5032,11 +5351,14 @@ class Compiler(DeclarationSupport):
             if root.type not in INTEGER:
                 self.fail(f"{name} の根は整数にしてください", node)
             target = "::ac_graph_detail::checked_tree_info" if name == "tree_info" else result.cpp()
+            if real_adjacency:
+                return self.ordered([tree, root], result, lambda ns:
+                    f"{target}(::ac_graph_detail::checked_to_graph<double>({ns[0]}, false), {ns[1]})", borrow=True)
             return self.ordered([tree, root], result, lambda ns: f"{target}({ns[0]}, {ns[1]})", borrow=True)
         if node.kind == "method" and name in ("size", "depth", "root_distance", "query", "kth_ancestor",
                                                 "distance_cost", "distance_edges"):
             receiver = self.expr(args[0])
-            if receiver.type == TREE_QUERY_TYPES["lowest_common_ancestor"]:
+            if receiver.type.name == "lowest_common_ancestor":
                 arity = 0 if name == "size" else 1 if name in ("depth", "root_distance") else 2
                 if len(args) != arity + 1 or kwargs or node.extra.get("types") or node.extra.get("pointer"):
                     self.fail(f"lowest_common_ancestor の {name} の引数を確認してください", node)
@@ -5045,40 +5367,50 @@ class Compiler(DeclarationSupport):
                 if any(value.type not in INTEGER for value in values):
                     self.fail(f"{name} の頂点・移動回数は整数にしてください", node)
                 snapshots = [Value(f"static_cast<long long>({value.code})", I64) for value in values]
-                result = I64 if name in ("root_distance", "distance_cost") else I32
+                result = (F64 if receiver.type.args else I64) if name in ("root_distance", "distance_cost") else I32
                 return self.ordered([receiver, *snapshots], result,
                                     lambda ns: f"{ns[0]}.{name}({', '.join(ns[1:])})", borrow=True)
-        if node.kind == "call" and name in NEGATIVE_SHORTEST_PATHS:
+        if node.kind in ("call", "method") and name in NEGATIVE_SHORTEST_PATHS:
             if len(args) != (2 if name == "bellman_ford" else 1) or kwargs or node.extra.get("types"):
                 self.fail(f"{name} のグラフと始点を確認してください", node)
             empty = args[0].kind == "array" and all(
                 row.kind == "array" and not row.children for row in args[0].children)
             default = Type("vec", (Type("vec", (Type("pair", (I32, I64)),)),))
-            adjacency = self.expr(args[0], default if empty else None)
+            adjacency = (self.graph_adjacency_operand(args[0], empty_default=default) if name == "bellman_ford"
+                         else self.expr(args[0], default if empty else None))
             row = adjacency.type.args[0] if adjacency.type.name == "vec" else VOID
             edge = row.args[0] if row.name == "vec" else VOID
-            graph_value = adjacency.type == GRAPH_VALUE
-            if not graph_value and (edge.name not in ("pair", "tuple") or len(edge.args) != 2
+            real_adjacency = (name == "bellman_ford" and edge.name in ("pair", "tuple")
+                              and len(edge.args) == 2 and edge.args[0] in INTEGER and edge.args[1] == F64)
+            real = name == "bellman_ford" and (adjacency.type == REAL_GRAPH_VALUE or real_adjacency)
+            graph_value = adjacency.type == GRAPH_VALUE or (real and not real_adjacency)
+            if not (graph_value or real_adjacency) and edge not in INTEGER and (edge.name not in ("pair", "tuple") or len(edge.args) != 2
                                     or any(part not in INTEGER for part in edge.args)):
-                self.fail(f"{name} には graph または整数の (行き先, 重み) の隣接リストを渡してください", args[0])
+                self.fail(f"{name} には graph または整数・整数2要素の組の隣接リストを渡してください", args[0])
             with self.protect(adjacency.origins):
                 sources = [self.expr(arg) for arg in args[1:]]
             if any(source.type not in INTEGER for source in sources):
                 self.fail("bellman_ford の始点は整数にしてください", node)
-            result = NEGATIVE_SHORTEST_PATHS[name]
+            result = REAL_BELLMAN_FORD_RESULT if real else NEGATIVE_SHORTEST_PATHS[name]
+            self.uses_exact_sum |= real
             self.uses_graph = True
             def build_paths(ns):
-                graph = f"{ns[0]}.native()" if graph_value else ns[0]
+                graph = ns[0]
+                if graph_value:
+                    graph = f"{graph}.native()"
+                elif real_adjacency or edge in INTEGER:
+                    cost = "<double>" if real_adjacency else ""
+                    graph = f"::ac_graph_detail::checked_to_graph{cost}({graph}, true).native()"
                 return f"{result.cpp()}({', '.join([graph, *ns[1:]])})"
             return self.ordered([adjacency, *sources], result, build_paths, borrow=True)
         if node.kind == "method" and name in ("size", "reachable", "negative", "well_defined", "distance",
                                                 "parent", "parent_edge", "path_to", "edge_path_to", "has_negative_cycle"):
             receiver = self.expr(args[0])
-            if receiver.type in GRAPH_SHORTEST_PATHS.values():
+            if receiver.type in (REAL_SHORTEST_PATH_RESULT, REAL_BELLMAN_FORD_RESULT) or receiver.type in GRAPH_SHORTEST_PATHS.values():
                 all_pairs = receiver.type == NEGATIVE_SHORTEST_PATHS["floyd_warshall"]
                 arity = 2 if all_pairs else 1
                 methods = {"size": 0, "reachable": arity, "distance": arity}
-                if receiver.type != SHORTEST_PATH_RESULT:
+                if receiver.type.name != SHORTEST_PATH_RESULT.name:
                     methods.update(negative=arity, well_defined=arity)
                 if all_pairs:
                     methods["has_negative_cycle"] = 0
@@ -5092,7 +5424,8 @@ class Compiler(DeclarationSupport):
                 if any(bound.type not in INTEGER for bound in bounds):
                     self.fail("最短路の頂点は整数にしてください", node)
                 snapshots = [Value(f"static_cast<long long>({bound.code})", I64) for bound in bounds]
-                result = {"distance": Type("pair", (BOOL, I64)), "path_to": Type("vec", (I32,)),
+                cost = F64 if receiver.type in (REAL_SHORTEST_PATH_RESULT, REAL_BELLMAN_FORD_RESULT) else I64
+                result = {"distance": Type("pair", (BOOL, cost)), "path_to": Type("vec", (I32,)),
                           "edge_path_to": Type("vec", (I32,)),
                           "size": I32, "parent": I32, "parent_edge": I32}.get(name, BOOL)
                 return self.ordered([receiver, *snapshots], result,
@@ -5112,17 +5445,18 @@ class Compiler(DeclarationSupport):
             with self.protect(vertices.origins):
                 edges = self.expr(args[1], default if empty else None)
             item = edges.type.args[0] if edges.type.name == "vec" else VOID
-            source_weight = item.args[2] if item.name in ("pair", "tuple") and len(item.args) == 3 else None
+            source_weight = item.args[2] if item.name in ("pair", "tuple") and len(item.args) >= 3 else None
             weight = weight or (F64 if source_weight == F64 else I64)
-            if (item.name not in ("pair", "tuple") or len(item.args) not in (2, 3)
+            if (item.name not in ("pair", "tuple") or len(item.args) not in (2, 3, 4)
                     or any(part not in INTEGER for part in item.args[:2]) or weight not in NUMBER
+                    or len(item.args) == 4 and item.args[3] not in INTEGER
                     or source_weight is not None and (source_weight not in NUMBER or (source_weight == F64) != (weight == F64))):
-                self.fail("kruskal の辺には整数の端点と、結果の型に合う重みを渡してください", args[1])
+                self.fail("kruskal の辺は (u, v[, cost[, id]]) と書き、端点とIDは整数、重みは結果型に合わせてください", args[1])
             self.uses_graph = True
             result = MINIMUM_SPANNING_FOREST if weight == I64 else Type(MINIMUM_SPANNING_FOREST.name, (weight,))
             routine = f"::ac_graph_detail::checked_kruskal<{weight.cpp()}>"
             if weight == F64:
-                self.uses_algo = True
+                self.uses_exact_sum = True
                 routine = "::ac_graph_detail::checked_kruskal<double, ::ac_detail::algorithm::ExactBinary64Sum>"
             count = Value(f"static_cast<long long>({vertices.code})", I64)
             return self.ordered([count, edges], result,
@@ -5176,22 +5510,30 @@ class Compiler(DeclarationSupport):
                                     lambda ns: (f"::ac_graph_detail::checked_functional_orbit_at({', '.join(ns)})"
                                                 if orbit else f"{ns[0]}.{name}({', '.join(ns[1:])})"), borrow=True)
         if node.kind in ("call", "method") and name == HEAVY_LIGHT.name:
-            if len(args) not in (1, 2) or kwargs or node.extra.get("types") or node.extra.get("pointer"):
+            if (len(args) not in (1, 2) or set(kwargs) - {"root"} or (len(args) == 2 and kwargs)
+                    or node.extra.get("types") or node.extra.get("pointer")):
                 self.fail("heavy_light(tree[, root]) と書いてください", node)
             literal_empty = args[0].kind == "array" and all(
                 row.kind == "array" and not row.children for row in args[0].children)
             empty_type = Type("vec", (Type("vec", (I64,)),)) if literal_empty else None
             graph = self.expr(args[0], empty_type)
-            if graph.type != GRAPH_VALUE and graph.type not in tuple(
-                    Type("vec", (Type("vec", (item,)),)) for item in INTEGER):
-                self.fail("heavy_light の木には graph または整数の二次元隣接リストを渡してください", args[0])
+            row = graph.type.args[0] if graph.type.name == "vec" else VOID
+            edge = row.args[0] if row.name == "vec" else VOID
+            weighted = (edge.name in ("pair", "tuple") and len(edge.args) == 2
+                        and edge.args[0] in INTEGER and edge.args[1] in (*INTEGER, F64))
+            if graph.type not in (GRAPH_VALUE, REAL_GRAPH_VALUE) and edge not in INTEGER and not weighted:
+                self.fail("heavy_light の木には graph または行き先が整数の隣接リストを渡してください", args[0])
+            root_arg = args[1] if len(args) == 2 else kwargs.get("root")
             with self.protect(graph.origins):
-                root = self.expr(args[1]) if len(args) == 2 else Value("0", I32)
+                root = self.expr(root_arg) if root_arg is not None else Value("0", I32)
             if root.type not in INTEGER:
-                self.fail("heavy_light の根は i32 または i64 にしてください", args[-1])
+                self.fail("heavy_light の根は i32 または i64 にしてください", root_arg)
             self.uses_graph = True
-            return self.ordered([graph, root], HEAVY_LIGHT, lambda ns:
-                                f"::ac_graph_detail::checked_heavy_light({ns[0]}, {ns[1]})", borrow=True)
+            def decompose(ns):
+                cost_type = "<double>" if weighted and edge.args[1] == F64 else ""
+                value = f"::ac_graph_detail::checked_to_graph{cost_type}({ns[0]}, false)" if weighted else ns[0]
+                return f"::ac_graph_detail::checked_heavy_light({value}, {ns[1]})"
+            return self.ordered([graph, root], HEAVY_LIGHT, decompose, borrow=True)
         if node.kind == "method" and name in ("position", "vertex_at", "subtree", "lca", "path"):
             receiver = self.expr(args[0])
             if receiver.type == HEAVY_LIGHT:
@@ -5546,7 +5888,7 @@ class Compiler(DeclarationSupport):
             count = self.expr(args[0])
             if count.type not in INTEGER:
                 self.fail("k_smallest_sum の k は整数にしてください", args[0])
-            self.uses_algo = True
+            self.uses_k_smallest = True
             return Value(f"{result.cpp()}({count.code})", result)
         if node.kind == "method" and name in ("insert", "erase_one", "size", "sum", "kth"):
             receiver = self.expr(args[0])
@@ -6245,13 +6587,13 @@ class Compiler(DeclarationSupport):
                                                       "weighted_union_find", "interval_set", "k_smallest_sum", "kruskal") or
                                              name in ("fenwick", "range_fenwick", "segment_tree", "disjoint_sparse_table", "sliding_window_aggregation", "sparse_table"))):
             self.fail("この呼び出しの明示型引数は未対応です", node)
-        if node.kind == "call" and (name not in BUILTINS or name in ORDERED_SUBSEQUENCES or name in SET_ALGEBRA or name in EXACT_DP_CALLS or name in FUNCTIONAL_GRAPH_TYPES or name in GRAPH_SHORTEST_PATHS or name in TREE_QUERY_TYPES or name in MATRIX_CALLS or name in AXIS_REDUCTIONS or name in INTEGER_FOLDS or name in CORE_ALGORITHM_CALLS or name in MODULAR_CALLS or name in ("recurrence", "between", "all_equal", "any_equal", "product") or name in COLLECT_CALLS or name in RANDOM_SEQUENCE_CALLS or name in REORDER_CALLS or name in MATCH_UPDATE_CALLS or name in TEXT_CALLS or name in FILL_CALLS or name in NUMBER_HELPER_CALLS or name in ADJACENT_CALLS or name in RANGE_EXTREMA_CALLS or name in UNARY_PREDICATE_CALLS or name == "all_unique" or name == "fill_range" or name in STATISTIC_CALLS or name in NESTED_REDUCTION_CALLS or name in PAIR_ITERATION_CALLS or name in SUBSET_ALGORITHM_CALLS or name in PREDICATE_INDEX_CALLS or name in VALUE_INDEX_CALLS or name in SEGMENT_FACTORIES or name in BOUND_QUERY_CALLS or name in ORDER_QUERY_CALLS or name in SEQUENCE_SEARCH_CALLS or name in SIEVE_CALLS or name in PRIME_ROOT_CALLS or name in NUMBER_FORMULAS or name in PRIME_GROUP_CALLS or name in DAG_ANALYSIS_CALLS or name in GRID_CONVERSIONS or name in RECTANGLE_CALLS or name in GRID_COPY_CALLS or name == "grid_bfs" or name in COMPONENT_RESULTS or name in GRAPH_CONVERSIONS or name in GRAPH_IO_CALLS or name in INPUT_ALIASES or name in OUTPUT_ALIASES or name in RECURSION_FACTORIES or name in OPTIONAL_CALLS or name in SET_PRIORITY_CALLS or name in FIXED_ARRAY_CALLS or name in ("list", "matrix") or name in EXTRA_ASSOCIATIVE_CALLS or name in END_TAKE_CALLS or name in DIVISOR_CALLS or name in STRING_ALGORITHM_CALLS or name in PAIR_COUNT_CALLS or name in BYTE_STRING_METHODS or name in _NUMERIC_BOUNDARIES or name in PROJECTED_EXTREMA or name in ("deque", "count_by", "sum_by_key", "sorted_by", "pairwise", "chunks", "windows", "prefix_scan", "partition_vec", "group_by", "unique_stable", "max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "segment_tree", "disjoint_sparse_table", "sparse_table", "sliding_window_aggregation", "dfs", "dfs_forest", "union_find", "weighted_union_find", "dynamic_bitset", "find_idx", "rfind_idx", "compress", "run_length_encode", "run_length_decode", "gcd", "desc", "lcm", "sort_unique", "is_prime", "divisors", "prime_factorize", "is_unique", "mex", "ceil_div", "floor_div", "pow_mod", "inv_mod", "floor_sum", "convolution_mod", "crt", "convolution998", "convolution_ll", "positions", "has_common", "strongly_connected_component_groups", "strongly_connected_component_ids", "connected_component_ids", "bipartite_colors", "topological_order", "grid_bfs_dist", "zero_one_bfs_dist", *SEQUENCE_REORDER_CALLS, "sliding_window_min", "sliding_window_max", "next_greater_indices", "next_smaller_indices", "kruskal", "euler_trail", "find_cycle", "low_link", "is_tree", "min_k_span", "argsort", "sort_by_value", "swap_key_value", "merge_intervals", "suffix_array", "lcp_array", "z_algorithm")):
+        if node.kind == "call" and (name not in BUILTINS or name in ORDERED_SUBSEQUENCES or name in SET_ALGEBRA or name in EXACT_DP_CALLS or name in FUNCTIONAL_GRAPH_TYPES or name in GRAPH_SHORTEST_PATHS or name in TREE_QUERY_TYPES or name in MATRIX_CALLS or name in AXIS_REDUCTIONS or name in INTEGER_FOLDS or name in CORE_ALGORITHM_CALLS or name in MODULAR_CALLS or name in ("recurrence", "between", "all_equal", "any_equal", "product") or name in COLLECT_CALLS or name in RANDOM_SEQUENCE_CALLS or name in REORDER_CALLS or name in MATCH_UPDATE_CALLS or name in TEXT_CALLS or name in FILL_CALLS or name in NUMBER_HELPER_CALLS or name in ADJACENT_CALLS or name in RANGE_EXTREMA_CALLS or name in UNARY_PREDICATE_CALLS or name == "all_unique" or name == "fill_range" or name in STATISTIC_CALLS or name in NESTED_REDUCTION_CALLS or name in PAIR_ITERATION_CALLS or name in SUBSET_ALGORITHM_CALLS or name in PREDICATE_INDEX_CALLS or name in VALUE_INDEX_CALLS or name in SEGMENT_FACTORIES or name in BOUND_QUERY_CALLS or name in ORDER_QUERY_CALLS or name in SEQUENCE_SEARCH_CALLS or name in SIEVE_CALLS or name in PRIME_ROOT_CALLS or name in NUMBER_FORMULAS or name in PRIME_GROUP_CALLS or name in DAG_ANALYSIS_CALLS or name in GRAPH_OPTIONAL_QUERIES or name in GRID_CONVERSIONS or name in RECTANGLE_CALLS or name in GRID_COPY_CALLS or name == "grid_bfs" or name in COMPONENT_RESULTS or name in GRAPH_CONVERSIONS or name in GRAPH_IO_CALLS or name in INPUT_ALIASES or name in OUTPUT_ALIASES or name in RECURSION_FACTORIES or name in OPTIONAL_CALLS or name in SET_PRIORITY_CALLS or name in FIXED_ARRAY_CALLS or name in ("list", "matrix") or name in EXTRA_ASSOCIATIVE_CALLS or name in END_TAKE_CALLS or name in DIVISOR_CALLS or name in STRING_ALGORITHM_CALLS or name in PAIR_COUNT_CALLS or name in BYTE_STRING_METHODS or name in _NUMERIC_BOUNDARIES or name in PROJECTED_EXTREMA or name in ("deque", "count_by", "sum_by_key", "sorted_by", "pairwise", "chunks", "windows", "prefix_scan", "partition_vec", "group_by", "unique_stable", "max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "segment_tree", "disjoint_sparse_table", "sparse_table", "sliding_window_aggregation", "dfs", "dfs_forest", "union_find", "weighted_union_find", "dynamic_bitset", "find_idx", "rfind_idx", "compress", "run_length_encode", "run_length_decode", "gcd", "desc", "lcm", "sort_unique", "is_prime", "divisors", "prime_factorize", "is_unique", "mex", "ceil_div", "floor_div", "pow_mod", "inv_mod", "floor_sum", "convolution_mod", "crt", "convolution998", "convolution_ll", "positions", "has_common", "strongly_connected_component_groups", "strongly_connected_component_ids", "connected_component_ids", "bipartite_colors", "topological_order", "grid_bfs_dist", "zero_one_bfs_dist", *SEQUENCE_REORDER_CALLS, "sliding_window_min", "sliding_window_max", "next_greater_indices", "next_smaller_indices", "kruskal", "euler_trail", "find_cycle", "low_link", "is_tree", "min_k_span", "argsort", "sort_by_value", "swap_key_value", "merge_intervals", "suffix_array", "lcp_array", "z_algorithm")):
             symbol = next((scope[name] for scope in reversed(self.scopes) if name in scope), None)
             if symbol and symbol.function:
                 if kwargs:
                     self.fail("アロー関数は位置引数だけに対応しています", node)
                 return self.invoke(Value(symbol.code, FUNCTION, function=symbol.function), args, node)
-            if symbol and (name in ORDERED_SUBSEQUENCES or name in SET_ALGEBRA or name in EXACT_DP_CALLS or name in FUNCTIONAL_GRAPH_TYPES or name in GRAPH_SHORTEST_PATHS or name in TREE_QUERY_TYPES or name in MATRIX_CALLS or name in AXIS_REDUCTIONS or name in INTEGER_FOLDS or name in CORE_ALGORITHM_CALLS or name in MODULAR_CALLS or name in ("recurrence", "between", "all_equal", "any_equal", "product") or name in COLLECT_CALLS or name in RANDOM_SEQUENCE_CALLS or name in REORDER_CALLS or name in MATCH_UPDATE_CALLS or name in TEXT_CALLS or name in FILL_CALLS or name in NUMBER_HELPER_CALLS or name in ADJACENT_CALLS or name in RANGE_EXTREMA_CALLS or name in UNARY_PREDICATE_CALLS or name == "all_unique" or name == "fill_range" or name in STATISTIC_CALLS or name in NESTED_REDUCTION_CALLS or name in PAIR_ITERATION_CALLS or name in SUBSET_ALGORITHM_CALLS or name in PREDICATE_INDEX_CALLS or name in VALUE_INDEX_CALLS or name in SEGMENT_FACTORIES or name in BOUND_QUERY_CALLS or name in ORDER_QUERY_CALLS or name in SEQUENCE_SEARCH_CALLS or name in SIEVE_CALLS or name in PRIME_ROOT_CALLS or name in NUMBER_FORMULAS or name in PRIME_GROUP_CALLS or name in DAG_ANALYSIS_CALLS or name in GRID_CONVERSIONS or name in RECTANGLE_CALLS or name in GRID_COPY_CALLS or name == "grid_bfs" or name in COMPONENT_RESULTS or name in GRAPH_CONVERSIONS or name in GRAPH_IO_CALLS or name in INPUT_ALIASES or name in OUTPUT_ALIASES or name in RECURSION_FACTORIES or name in OPTIONAL_CALLS or name in SET_PRIORITY_CALLS or name in FIXED_ARRAY_CALLS or name in ("list", "matrix") or name in EXTRA_ASSOCIATIVE_CALLS or name in END_TAKE_CALLS or name in DIVISOR_CALLS or name in STRING_ALGORITHM_CALLS or name in PAIR_COUNT_CALLS or name in BYTE_STRING_METHODS or name in _NUMERIC_BOUNDARIES or name in PROJECTED_EXTREMA or name in ("deque", "count_by", "sum_by_key", "sorted_by", "pairwise", "chunks", "windows", "prefix_scan", "partition_vec", "group_by", "unique_stable", "max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "segment_tree", "disjoint_sparse_table", "sparse_table", "sliding_window_aggregation", "dfs", "dfs_forest", "union_find", "weighted_union_find", "dynamic_bitset", "find_idx", "rfind_idx", "compress", "run_length_encode", "run_length_decode", "gcd", "desc", "lcm", "sort_unique", "is_prime", "divisors", "prime_factorize", "is_unique", "mex", "ceil_div", "floor_div", "pow_mod", "inv_mod", "floor_sum", "convolution_mod", "crt", "convolution998", "convolution_ll", "positions", "has_common", "strongly_connected_component_groups", "strongly_connected_component_ids", "connected_component_ids", "bipartite_colors", "topological_order", "grid_bfs_dist", "zero_one_bfs_dist", *SEQUENCE_REORDER_CALLS, "sliding_window_min", "sliding_window_max", "next_greater_indices", "next_smaller_indices", "kruskal", "euler_trail", "find_cycle", "low_link", "is_tree", "min_k_span", "argsort", "sort_by_value", "swap_key_value", "merge_intervals", "suffix_array", "lcp_array", "z_algorithm")):
+            if symbol and (name in ORDERED_SUBSEQUENCES or name in SET_ALGEBRA or name in EXACT_DP_CALLS or name in FUNCTIONAL_GRAPH_TYPES or name in GRAPH_SHORTEST_PATHS or name in TREE_QUERY_TYPES or name in MATRIX_CALLS or name in AXIS_REDUCTIONS or name in INTEGER_FOLDS or name in CORE_ALGORITHM_CALLS or name in MODULAR_CALLS or name in ("recurrence", "between", "all_equal", "any_equal", "product") or name in COLLECT_CALLS or name in RANDOM_SEQUENCE_CALLS or name in REORDER_CALLS or name in MATCH_UPDATE_CALLS or name in TEXT_CALLS or name in FILL_CALLS or name in NUMBER_HELPER_CALLS or name in ADJACENT_CALLS or name in RANGE_EXTREMA_CALLS or name in UNARY_PREDICATE_CALLS or name == "all_unique" or name == "fill_range" or name in STATISTIC_CALLS or name in NESTED_REDUCTION_CALLS or name in PAIR_ITERATION_CALLS or name in SUBSET_ALGORITHM_CALLS or name in PREDICATE_INDEX_CALLS or name in VALUE_INDEX_CALLS or name in SEGMENT_FACTORIES or name in BOUND_QUERY_CALLS or name in ORDER_QUERY_CALLS or name in SEQUENCE_SEARCH_CALLS or name in SIEVE_CALLS or name in PRIME_ROOT_CALLS or name in NUMBER_FORMULAS or name in PRIME_GROUP_CALLS or name in DAG_ANALYSIS_CALLS or name in GRAPH_OPTIONAL_QUERIES or name in GRID_CONVERSIONS or name in RECTANGLE_CALLS or name in GRID_COPY_CALLS or name == "grid_bfs" or name in COMPONENT_RESULTS or name in GRAPH_CONVERSIONS or name in GRAPH_IO_CALLS or name in INPUT_ALIASES or name in OUTPUT_ALIASES or name in RECURSION_FACTORIES or name in OPTIONAL_CALLS or name in SET_PRIORITY_CALLS or name in FIXED_ARRAY_CALLS or name in ("list", "matrix") or name in EXTRA_ASSOCIATIVE_CALLS or name in END_TAKE_CALLS or name in DIVISOR_CALLS or name in STRING_ALGORITHM_CALLS or name in PAIR_COUNT_CALLS or name in BYTE_STRING_METHODS or name in _NUMERIC_BOUNDARIES or name in PROJECTED_EXTREMA or name in ("deque", "count_by", "sum_by_key", "sorted_by", "pairwise", "chunks", "windows", "prefix_scan", "partition_vec", "group_by", "unique_stable", "max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "segment_tree", "disjoint_sparse_table", "sparse_table", "sliding_window_aggregation", "dfs", "dfs_forest", "union_find", "weighted_union_find", "dynamic_bitset", "find_idx", "rfind_idx", "compress", "run_length_encode", "run_length_decode", "gcd", "desc", "lcm", "sort_unique", "is_prime", "divisors", "prime_factorize", "is_unique", "mex", "ceil_div", "floor_div", "pow_mod", "inv_mod", "floor_sum", "convolution_mod", "crt", "convolution998", "convolution_ll", "positions", "has_common", "strongly_connected_component_groups", "strongly_connected_component_ids", "connected_component_ids", "bipartite_colors", "topological_order", "grid_bfs_dist", "zero_one_bfs_dist", *SEQUENCE_REORDER_CALLS, "sliding_window_min", "sliding_window_max", "next_greater_indices", "next_smaller_indices", "kruskal", "euler_trail", "find_cycle", "low_link", "is_tree", "min_k_span", "argsort", "sort_by_value", "swap_key_value", "merge_intervals", "suffix_array", "lcp_array", "z_algorithm")):
                 self.fail(name + " は関数として呼び出せません", node)
         if node.kind == "call" and name in NUMERIC_SEGMENT_FACTORIES:
             types = node.extra.get("types", [])
@@ -6596,7 +6938,9 @@ class Compiler(DeclarationSupport):
             if kwargs or node.extra.get("types") or len(args) > 1:
                 self.fail("deque() または deque(配列) と書いてください", node)
             if not args:
-                return Value("std::deque<long long>{}", Type("deque", (I64,)))
+                element = STRING if id(node) in getattr(self, "adjacent_string_sequences", ()) else I64
+                result = Type("deque", (element,))
+                return Value(f"{result.cpp()}{{}}", result)
             value = self.expr(args[0], Type("vec", (I64,)) if args[0].kind == "array" and not args[0].children else None)
             if value.type.name != "vec" or not self.ordered_owned_type_supported(value.type.args[0]):
                 self.fail("deque は対応する所有値の配列に使ってください", node)
@@ -7531,12 +7875,12 @@ class Compiler(DeclarationSupport):
         # Scan those boundary edges after Dijkstra instead of running a second BFS.
         if node.kind in ("call", "method") and name == "dijkstra_path":
             if len(args) != 3 or node.extra.get("types"):
-                self.fail("dijkstra_path(重み付き隣接リスト, 始点, 終点) と書いてください", node)
-            graph = self.expr(args[0])
+                self.fail("dijkstra_path(graph または重み付き隣接リスト, 始点, 終点) と書いてください", node)
+            graph = self.graph_adjacency_operand(args[0])
             row = graph.type.args[0] if graph.type.name == "vec" else VOID
             edge = row.args[0] if row.name == "vec" else VOID
-            if edge.name not in ("pair", "tuple") or len(edge.args) != 2 or any(part not in INTEGER for part in edge.args):
-                self.fail("dijkstra_path のグラフには整数2要素の組の隣接リストを使ってください", node)
+            if graph.type not in (GRAPH_VALUE, REAL_GRAPH_VALUE) and (edge.name not in ("pair", "tuple") or len(edge.args) != 2 or edge.args[0] not in INTEGER or edge.args[1] not in NUMBER):
+                self.fail("dijkstra_path には graph または数値重み付き隣接リストを渡してください", node)
             with self.protect(graph.origins):
                 source = self.expr(args[1])
                 target = self.expr(args[2])
@@ -7545,6 +7889,26 @@ class Compiler(DeclarationSupport):
             if source.type not in INTEGER:
                 self.fail("dijkstra_path の始点は整数にしてください", node)
             self.uses_graph = True
+            if graph.type == REAL_GRAPH_VALUE:
+                graph_ref = self.fresh("dijkstra_graph")
+                result = self.ordered([source, target], Type("vec", (I32,)),
+                    lambda ns: f"::ac_graph_detail::checked_real_dijkstra_query<true>({graph_ref}.native(), {', '.join(ns)})",
+                    snapshot=True)
+                return Value(f"([&]() {{ auto&& {graph_ref} = {graph.code}; return {result.code}; }}())", result.type)
+            if graph.type == GRAPH_VALUE:
+                graph_ref = self.fresh("dijkstra_graph")
+                def owned_path(ns):
+                    return (f"([&]() {{ const int t = ::ac_graph_detail::checked_distance_vertex("
+                            f"{ns[1]}, {graph_ref}.size(), \"dijkstra_path: invalid target\"); "
+                            f"return ::ac_graph_detail::checked_dijkstra({graph_ref}, {ns[0]}).path_to(t); }}())")
+                result = self.ordered([source, target], Type("vec", (I32,)), owned_path, snapshot=True)
+                return Value(f"([&]() {{ auto&& {graph_ref} = {graph.code}; return {result.code}; }}())", result.type)
+            if edge.args[1] == F64:
+                graph_ref = self.fresh("dijkstra_graph")
+                result = self.ordered([source, target], Type("vec", (I32,)),
+                                      lambda ns: f"::ac_graph_detail::checked_real_dijkstra_adjacency<true>({graph_ref}, {', '.join(ns)})",
+                                      snapshot=True)
+                return Value(f"([&]() {{ auto&& {graph_ref} = {graph.code}; return {result.code}; }}())", result.type)
             def dijkstra_code(ns):
                 return ("([&]() { "
                         f"const auto& input = {ns[0]}; auto source = {ns[1]}; auto target = {ns[2]}; "
@@ -7569,9 +7933,14 @@ class Compiler(DeclarationSupport):
         if node.kind in ("call", "method") and name == "bfs_path":
             if len(args) != 3 or node.extra.get("types"):
                 self.fail("bfs_path(隣接リスト, 始点, 終点) と書いてください", node)
-            graph = self.expr(args[0])
-            if graph.type.name != "vec" or graph.type.args[0].name != "vec" or graph.type.args[0].args[0] not in INTEGER:
-                self.fail("bfs_path のグラフは整数の2次元配列にしてください", node)
+            graph = self.graph_adjacency_operand(args[0], empty_default=Type("vec", (Type("vec", (I64,)),)))
+            row = graph.type.args[0] if graph.type.name == "vec" else VOID
+            edge = row.args[0] if row.name == "vec" else VOID
+            weighted = (edge.name in ("pair", "tuple") and len(edge.args) == 2
+                        and edge.args[0] in INTEGER and edge.args[1] in NUMBER)
+            checked = graph.type in (GRAPH_VALUE, REAL_GRAPH_VALUE) or weighted
+            if not checked and edge not in INTEGER:
+                self.fail("bfs_path には graph または行き先が整数の隣接リストを渡してください", node)
             with self.protect(graph.origins):
                 source = self.expr(args[1])
                 target = self.expr(args[2])
@@ -7580,6 +7949,16 @@ class Compiler(DeclarationSupport):
             if source.type not in INTEGER:
                 self.fail("bfs_path の始点は整数にしてください", node)
             self.uses_graph = True
+            if checked:
+                def checked_path(ns):
+                    cost = "<double>" if weighted and edge.args[1] == F64 else ""
+                    graph_value = f"::ac_graph_detail::checked_to_graph{cost}({ns[0]}, true)" if weighted else ns[0]
+                    return (f"([&]() {{ const auto& g = {graph_value}; "
+                            f'auto starts = ::ac_graph_detail::checked_path_sources({ns[1]}, g.size(), "bfs_path: invalid source"); '
+                            f'int target = ::ac_graph_detail::checked_distance_vertex({ns[2]}, g.size(), "bfs_path: invalid target"); '
+                            "return ::bfs(g.native(), starts).path_to(target); }())")
+                endpoints = [Value(f"static_cast<long long>({x.code})", I64) for x in (source, target)]
+                return self.ordered([graph, *endpoints], Type("vec", (I32,)), checked_path, borrow=True)
             def bfs_code(ns):
                 return ("([&]() { "
                         f"const auto& input = {ns[0]}; auto source = {ns[1]}; auto target = {ns[2]}; "
@@ -7599,17 +7978,38 @@ class Compiler(DeclarationSupport):
             return Value(f"([&]() {{ auto&& {graph_ref} = {graph.code}; return {result.code}; }}())", result.type)
         if node.kind in ("call", "method") and name == "dijkstra_dist":
             if len(args) != 2 or node.extra.get("types"):
-                self.fail("dijkstra_dist(重み付き隣接リスト, 始点) と書いてください", node)
-            graph = self.expr(args[0])
+                self.fail("dijkstra_dist(graph または重み付き隣接リスト, 始点) と書いてください", node)
+            graph = self.graph_adjacency_operand(args[0])
             row = graph.type.args[0] if graph.type.name == "vec" else VOID
             edge = row.args[0] if row.name == "vec" else VOID
-            if edge.name not in ("pair", "tuple") or len(edge.args) != 2 or any(part not in INTEGER for part in edge.args):
-                self.fail("dijkstra_dist のグラフには整数2要素の組の隣接リストを使ってください", node)
+            if graph.type not in (GRAPH_VALUE, REAL_GRAPH_VALUE) and (edge.name not in ("pair", "tuple") or len(edge.args) != 2 or edge.args[0] not in INTEGER or edge.args[1] not in NUMBER):
+                self.fail("dijkstra_dist には graph または数値重み付き隣接リストを渡してください", node)
             with self.protect(graph.origins):
                 source = self.expr(args[1])
             if source.type not in INTEGER:
                 self.fail("dijkstra_dist の始点は整数にしてください", node)
             self.uses_graph = True
+            if graph.type == REAL_GRAPH_VALUE:
+                graph_ref = self.fresh("dijkstra_graph")
+                result = self.ordered([source], Type("vec", (F64,)),
+                    lambda ns: f"::ac_graph_detail::checked_real_dijkstra_query<false>({graph_ref}.native(), {', '.join(ns)})",
+                    snapshot=True)
+                return Value(f"([&]() {{ auto&& {graph_ref} = {graph.code}; return {result.code}; }}())", result.type)
+            if graph.type == GRAPH_VALUE:
+                graph_ref = self.fresh("dijkstra_graph")
+                def owned_dist(ns):
+                    return (f"([&]() {{ const auto paths = ::ac_graph_detail::checked_dijkstra({graph_ref}, {ns[0]}); "
+                            "std::vector<long long> out; out.reserve(paths.size()); "
+                            "for (int v = 0; v < paths.size(); ++v) { auto [found, distance] = paths.distance(v); "
+                            "out.push_back(found ? distance : -1); } return out; }())")
+                result = self.ordered([source], Type("vec", (I64,)), owned_dist, snapshot=True)
+                return Value(f"([&]() {{ auto&& {graph_ref} = {graph.code}; return {result.code}; }}())", result.type)
+            if edge.args[1] == F64:
+                graph_ref = self.fresh("dijkstra_graph")
+                result = self.ordered([source], Type("vec", (F64,)),
+                                      lambda ns: f"::ac_graph_detail::checked_real_dijkstra_adjacency<false>({graph_ref}, {', '.join(ns)})",
+                                      snapshot=True)
+                return Value(f"([&]() {{ auto&& {graph_ref} = {graph.code}; return {result.code}; }}())", result.type)
             def dijkstra_code(ns):
                 return ("([&]() { "
                         f"const auto& input = {ns[0]}; auto source = {ns[1]}; "
@@ -7630,19 +8030,28 @@ class Compiler(DeclarationSupport):
                         "return result.dist; }())")
             return self.ordered([graph, source], Type("vec", (I64,)), dijkstra_code, borrow=True)
         if node.kind in ("call", "method") and name == "zero_one_bfs_dist":
-            if len(args) != 2 or node.extra.get("types"):
-                self.fail("zero_one_bfs_dist(重み付き隣接リスト, 始点) と書いてください", node)
-            graph = self.expr(args[0])
+            if len(args) != 2 or kwargs or node.extra.get("types") or node.extra.get("pointer"):
+                self.fail("zero_one_bfs_dist(グラフ, 始点) と書いてください", node)
+            graph = self.graph_adjacency_operand(args[0])
+            owned = graph.type in (GRAPH_VALUE, REAL_GRAPH_VALUE)
             row = graph.type.args[0] if graph.type.name == "vec" else VOID
             edge = row.args[0] if row.name == "vec" else VOID
-            if edge.name not in ("pair", "tuple") or len(edge.args) != 2 or any(part not in INTEGER for part in edge.args):
-                self.fail("zero_one_bfs_dist のグラフには整数2要素の組の隣接リストを使ってください", node)
+            if not owned and (edge.name not in ("pair", "tuple") or len(edge.args) != 2
+                              or edge.args[0] not in INTEGER or edge.args[1] not in NUMBER):
+                self.fail("zero_one_bfs_dist には graph または整数の行き先と数値の重みを持つ隣接リストを渡してください", node)
             with self.protect(graph.origins):
                 source = self.expr(args[1])
             if source.type not in INTEGER:
                 self.fail("zero_one_bfs_dist の始点は整数にしてください", node)
             self.uses_graph = True
             def zero_one_code(ns):
+                if owned:
+                    return ("([&]() { "
+                            f"const auto paths = ::ac_graph_detail::checked_zero_one_bfs({ns[0]}, {ns[1]}); "
+                            "std::vector<long long> result(paths.size()); "
+                            "for (int v = 0; v < paths.size(); ++v) { "
+                            "const auto [reached, distance] = paths.distance(v); result[v] = reached ? distance : -1; } "
+                            "return result; }())")
                 return ("([&]() { "
                         f"const auto& input = {ns[0]}; auto source = {ns[1]}; "
                         "if (input.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) "
@@ -7653,7 +8062,7 @@ class Compiler(DeclarationSupport):
                         "for (int v = 0; v < n; ++v) for (const auto& [to, cost] : input[v]) { "
                         "if (to < 0 || to >= n) throw std::out_of_range(\"zero_one_bfs_dist: invalid neighbor\"); "
                         "if (cost != 0 && cost != 1) throw std::invalid_argument(\"zero_one_bfs_dist: edge weight must be 0 or 1\"); "
-                        "graph.add_edge(v, to, cost); } "
+                        "graph.add_edge(v, to, static_cast<long long>(cost)); } "
                         "auto result = ::zero_one_bfs(graph, static_cast<int>(source)); "
                         "for (auto& d : result.dist) if (d == result.inf) d = -1; "
                         "return result.dist; }())")
@@ -7661,9 +8070,18 @@ class Compiler(DeclarationSupport):
         if node.kind in ("call", "method") and name in NONNEGATIVE_SHORTEST_PATHS:
             if len(args) != 2 or kwargs or node.extra.get("types") or node.extra.get("pointer"):
                 self.fail(f"{name}(g, source) と書いてください", node)
-            graph = self.expr(args[0])
-            if graph.type != GRAPH_VALUE:
-                self.fail(f"{name} には graph を渡してください", args[0])
+            empty_type = Type("vec", (Type("vec", (I64,)),))
+            graph = self.graph_adjacency_operand(args[0], empty_default=empty_type)
+            real = name == "dijkstra" and graph.type == REAL_GRAPH_VALUE
+            adjacency = graph.type not in (GRAPH_VALUE, REAL_GRAPH_VALUE)
+            real_adjacency = False
+            if adjacency:
+                row = graph.type.args[0] if graph.type.name == "vec" else VOID
+                edge = row.args[0] if row.name == "vec" else VOID
+                weighted = edge.name in ("pair", "tuple") and len(edge.args) == 2 and edge.args[0] in INTEGER
+                real_adjacency = weighted and edge.args[1] == F64
+                if edge not in INTEGER and not (weighted and (edge.args[1] in INTEGER or real_adjacency)):
+                    self.fail(f"{name} には graph または行き先が整数の隣接リストを渡してください", args[0])
             multiple = name != "zero_one_bfs"
             empty = args[1].kind == "array" and not args[1].children
             with self.protect(graph.origins):
@@ -7673,19 +8091,32 @@ class Compiler(DeclarationSupport):
                 expected_sources = "整数または整数の配列" if multiple else "整数"
                 self.fail(f"{name} の始点は{expected_sources}にしてください", args[1])
             self.uses_graph = True
-            return self.ordered([graph, sources], SHORTEST_PATH_RESULT,
-                                lambda ns: f"::ac_graph_detail::checked_{name}({ns[0]}, {ns[1]})", borrow=True)
+            def shortest_path(ns):
+                cost = "<double>" if real_adjacency else ""
+                value = f"::ac_graph_detail::checked_to_graph{cost}({ns[0]}, true)" if adjacency else ns[0]
+                return f"::ac_graph_detail::checked_{name}({value}, {ns[1]})"
+            result = REAL_SHORTEST_PATH_RESULT if real or (name == "dijkstra" and real_adjacency) else SHORTEST_PATH_RESULT
+            return self.ordered([graph, sources], result, shortest_path, borrow=True)
         if node.kind in ("call", "method") and name in ("strongly_connected_component_ids", "strongly_connected_component_groups"):
             if kwargs or len(args) != 1 or node.extra.get("types"):
                 self.fail(f"{name}(グラフ) と書いてください", node)
-            graph = self.expr(args[0])
+            graph = self.graph_adjacency_operand(args[0], empty_default=Type("vec", (Type("vec", (I64,)),)))
             field = "groups" if name == "strongly_connected_component_groups" else "id"
             row = Type("vec", (I32,))
             result = Type("vec", (row,)) if field == "groups" else row
-            if graph.type == GRAPH_VALUE:
+            if graph.type in (GRAPH_VALUE, REAL_GRAPH_VALUE):
                 self.uses_graph = True
                 return self.ordered([graph], result,
                                     lambda ns: f"::strongly_connected_components({ns[0]}.native()).{field}", borrow=True)
+            row_type = graph.type.args[0] if graph.type.name == "vec" else VOID
+            edge = row_type.args[0] if row_type.name == "vec" else VOID
+            if (edge.name in ("pair", "tuple") and len(edge.args) == 2
+                    and edge.args[0] in INTEGER and edge.args[1] in NUMBER):
+                self.uses_graph = True
+                cost = "<double>" if edge.args[1] == F64 else ""
+                return self.ordered([graph], result, lambda ns:
+                    f"::strongly_connected_components(::ac_graph_detail::checked_to_graph{cost}({ns[0]}, true).native()).{field}",
+                    borrow=True)
             if graph.type.name != "vec" or graph.type.args[0].name != "vec" or graph.type.args[0].args[0] not in INTEGER:
                 self.fail(f"{name} には graph または整数の2次元配列を渡してください", node)
             self.uses_graph = True
@@ -7707,13 +8138,21 @@ class Compiler(DeclarationSupport):
         if node.kind in ("call", "method") and name == "connected_component_ids":
             if kwargs or len(args) != 1 or node.extra.get("types"):
                 self.fail("connected_component_ids(グラフ) と書いてください", node)
-            graph = self.expr(args[0])
-            if graph.type == GRAPH_VALUE:
+            graph = self.graph_adjacency_operand(args[0], empty_default=Type("vec", (Type("vec", (I64,)),)))
+            if graph.type in (GRAPH_VALUE, REAL_GRAPH_VALUE):
                 self.uses_graph = True
                 return self.ordered([graph], Type("vec", (I32,)),
                                     lambda ns: f"::ac_graph_detail::checked_connected_component_ids({ns[0]})", borrow=True)
+            row = graph.type.args[0] if graph.type.name == "vec" else VOID
+            edge = row.args[0] if row.name == "vec" else VOID
+            if (edge.name in ("pair", "tuple") and len(edge.args) == 2
+                    and edge.args[0] in INTEGER and edge.args[1] in NUMBER):
+                self.uses_graph = True
+                cost = "<double>" if edge.args[1] == F64 else ""
+                return self.ordered([graph], Type("vec", (I32,)), lambda ns:
+                    f"::connected_components(::ac_graph_detail::checked_to_graph{cost}({ns[0]}, true).native()).id", borrow=True)
             if graph.type.name != "vec" or graph.type.args[0].name != "vec" or graph.type.args[0].args[0] not in INTEGER:
-                self.fail("connected_component_ids には graph または整数の2次元配列を渡してください", node)
+                self.fail("connected_component_ids には graph または行き先が整数の隣接リストを渡してください", node)
             self.uses_graph = True
             def component_code(ns):
                 return ("([&]() { "
@@ -7730,14 +8169,24 @@ class Compiler(DeclarationSupport):
         if node.kind in ("call", "method") and name == "bipartite_colors":
             if kwargs or len(args) != 1 or node.extra.get("types"):
                 self.fail("bipartite_colors(グラフ) と書いてください", node)
-            graph = self.expr(args[0])
+            graph = self.graph_adjacency_operand(args[0], empty_default=Type("vec", (Type("vec", (I64,)),)))
             result = Type("pair", (BOOL, Type("vec", (I32,))))
-            if graph.type == GRAPH_VALUE:
+            if graph.type in (GRAPH_VALUE, REAL_GRAPH_VALUE):
                 self.uses_graph = True
                 return self.ordered([graph], result,
                                     lambda ns: f"::ac_graph_detail::checked_bipartite_colors({ns[0]})", borrow=True)
+            row = graph.type.args[0] if graph.type.name == "vec" else VOID
+            edge = row.args[0] if row.name == "vec" else VOID
+            if (edge.name in ("pair", "tuple") and len(edge.args) == 2
+                    and edge.args[0] in INTEGER and edge.args[1] in NUMBER):
+                self.uses_graph = True
+                cost = "<double>" if edge.args[1] == F64 else ""
+                return self.ordered([graph], result, lambda ns:
+                    f"([&]() {{ auto found = ::bipartite_coloring(::ac_graph_detail::checked_to_graph{cost}({ns[0]}, true).native()); "
+                    "return std::pair<bool, std::vector<int>>{found.has_value(), found.value_or(std::vector<int>{})}; }())",
+                    borrow=True)
             if graph.type.name != "vec" or graph.type.args[0].name != "vec" or graph.type.args[0].args[0] not in INTEGER:
-                self.fail("bipartite_colors には graph または整数の2次元配列を渡してください", node)
+                self.fail("bipartite_colors には graph または行き先が整数の隣接リストを渡してください", node)
             self.uses_graph = True
             def color_code(ns):
                 return ("([&]() { "
@@ -7755,29 +8204,65 @@ class Compiler(DeclarationSupport):
         if node.kind in ("call", "method") and name in COMPONENT_RESULTS:
             if len(args) != 1 or kwargs or node.extra.get("types") or node.extra.get("pointer"):
                 self.fail(f"{name}(g) と書いてください", node)
-            graph = self.expr(args[0])
-            if graph.type != GRAPH_VALUE:
-                self.fail(f"{name} には graph を渡してください", args[0])
+            directed = name == "strongly_connected_components"
+            graph = self.graph_adjacency_operand(args[0], empty_default=Type("vec", (Type("vec", (I64,)),)))
+            cost = ""
+            adjacency = graph.type not in (GRAPH_VALUE, REAL_GRAPH_VALUE)
+            if adjacency:
+                row = graph.type.args[0] if graph.type.name == "vec" else VOID
+                edge = row.args[0] if row.name == "vec" else VOID
+                if edge not in INTEGER and (edge.name not in ("pair", "tuple") or len(edge.args) != 2
+                                            or edge.args[0] not in INTEGER
+                                            or edge.args[1] not in NUMBER):
+                    self.fail(f"{name} には graph または対応する隣接リストを渡してください", args[0])
+                if edge.name in ("pair", "tuple") and edge.args[1] == F64:
+                    cost = "<double>"
             result = COMPONENT_RESULTS[name]
             routine = result.cpp() if name == "strongly_connected_components" else "::ac_graph_detail::checked_connected_components"
             self.uses_graph = True
-            return self.ordered([graph], result, lambda ns: f"{routine}({ns[0]})", borrow=True)
+            def components(ns):
+                direction = "true" if directed else "false"
+                value = f"::ac_graph_detail::checked_to_graph{cost}({ns[0]}, {direction})" if adjacency else ns[0]
+                return f"{routine}({value})"
+            return self.ordered([graph], result, components, borrow=True)
+        if node.kind in ("call", "method") and name in GRAPH_OPTIONAL_QUERIES:
+            if len(args) != 1 or kwargs or node.extra.get("types") or node.extra.get("pointer"):
+                self.fail(f"{name}(g) と書いてください", node)
+            graph = self.graph_adjacency_operand(args[0], empty_default=Type("vec", (Type("vec", (I64,)),)))
+            result = Type("optional", (Type("vec", (I32,)),))
+            self.uses_graph = True
+            if graph.type in (GRAPH_VALUE, REAL_GRAPH_VALUE):
+                return Value(f"::ac_graph_detail::checked_{name}({graph.code})", result)
+            row = graph.type.args[0] if graph.type.name == "vec" else VOID
+            edge = row.args[0] if row.name == "vec" else VOID
+            weighted = (edge.name in ("pair", "tuple") and len(edge.args) == 2
+                        and edge.args[0] in INTEGER and edge.args[1] in NUMBER)
+            if edge not in INTEGER and not weighted:
+                self.fail(f"{name} には graph または対応する隣接リストを渡してください", args[0])
+            cost = "<double>" if weighted and edge.args[1] == F64 else ""
+            # As with the pair-returning aliases, preserve the input arcs.
+            # Bipartite input represents an undirected graph by both directions.
+            return self.ordered([graph], result, lambda ns:
+                f"::{name}(::ac_graph_detail::checked_to_graph{cost}({ns[0]}, true).native())",
+                borrow=True)
         if node.kind in ("call", "method") and name in DAG_ANALYSIS_CALLS:
             condensation = name == "condensation_graph"
             if len(args) not in ((1, 2) if condensation else (1,)) or kwargs or node.extra.get("types") or node.extra.get("pointer"):
                 signature = "g[, ids]" if condensation else "g"
                 self.fail(f"{name}({signature}) と書いてください", node)
-            default = Type("vec", (Type("vec", (I64,)),))
-            graph = self.expr(args[0], default if args[0].kind == "array" else None)
+            graph = self.graph_adjacency_operand(args[0], empty_default=Type("vec", (Type("vec", (I64,)),)))
             if condensation and graph.type == COMPONENT_RESULTS["strongly_connected_components"]:
                 if len(args) != 1:
                     self.fail("condensation_graph(成分結果) と書いてください", node)
                 self.uses_graph = True
                 return self.ordered([graph], GRAPH_VALUE, lambda ns: f"{ns[0]}.condensation_graph()", borrow=True)
-            graph_value = graph.type == GRAPH_VALUE
-            if not graph_value and (graph.type.name != "vec" or graph.type.args[0].name != "vec"
-                                    or graph.type.args[0].args[0] not in INTEGER):
-                self.fail(f"{name} には graph または整数の二次元隣接リストを渡してください", args[0])
+            graph_value = graph.type in (GRAPH_VALUE, REAL_GRAPH_VALUE)
+            row = graph.type.args[0] if graph.type.name == "vec" else VOID
+            edge = row.args[0] if row.name == "vec" else VOID
+            weighted = (edge.name in ("pair", "tuple") and len(edge.args) == 2
+                        and edge.args[0] in INTEGER and edge.args[1] in NUMBER)
+            if not graph_value and edge not in INTEGER and not weighted:
+                self.fail(f"{name} には graph または行き先が整数の隣接リストを渡してください", args[0])
             values = [graph]
             if len(args) == 2:
                 with self.protect(graph.origins):
@@ -7789,20 +8274,31 @@ class Compiler(DeclarationSupport):
             result = Type("vec", (row,)) if condensation else Type("pair", (BOOL, row))
             self.uses_graph = True
             def analyze_graph(ns):
-                input_graph = f"{ns[0]}.native()" if graph_value else ns[0]
+                cost = "<double>" if weighted and edge.args[1] == F64 else ""
+                input_graph = (f"{ns[0]}.native()" if graph_value else
+                               f"::ac_graph_detail::checked_to_graph{cost}({ns[0]}, true).native()" if weighted else ns[0])
                 return f"::ac_graph_detail::checked_{name}({', '.join([input_graph, *ns[1:]])})"
             return self.ordered(values, result, analyze_graph, borrow=True)
         if node.kind in ("call", "method") and name == "topological_order":
             if kwargs or len(args) != 1 or node.extra.get("types"):
                 self.fail("topological_order(グラフ) と書いてください", node)
-            graph = self.expr(args[0])
+            graph = self.graph_adjacency_operand(args[0], empty_default=Type("vec", (Type("vec", (I64,)),)))
             result = Type("pair", (BOOL, Type("vec", (I32,))))
-            if graph.type == GRAPH_VALUE:
+            if graph.type in (GRAPH_VALUE, REAL_GRAPH_VALUE):
                 self.uses_graph = True
                 return self.ordered([graph], result,
                                     lambda ns: f"::ac_graph_detail::checked_topological_order({ns[0]})", borrow=True)
+            row = graph.type.args[0] if graph.type.name == "vec" else VOID
+            edge = row.args[0] if row.name == "vec" else VOID
+            if (edge.name in ("pair", "tuple") and len(edge.args) == 2
+                    and edge.args[0] in INTEGER and edge.args[1] in NUMBER):
+                self.uses_graph = True
+                cost = "<double>" if edge.args[1] == F64 else ""
+                return self.ordered([graph], result, lambda ns:
+                    f"::ac_graph_detail::checked_topological_order(::ac_graph_detail::checked_to_graph{cost}({ns[0]}, true))",
+                    borrow=True)
             if graph.type.name != "vec" or graph.type.args[0].name != "vec" or graph.type.args[0].args[0] not in INTEGER:
-                self.fail("topological_order には graph または整数の2次元配列を渡してください", node)
+                self.fail("topological_order には graph または行き先が整数の隣接リストを渡してください", node)
             self.uses_graph = True
             def topo_code(ns):
                 return ("([&]() { "
@@ -8071,15 +8567,14 @@ class Compiler(DeclarationSupport):
         if node.kind in ("call", "method") and name in ("dfs", "dfs_forest"):
             if kwargs or node.extra.get("types") or node.extra.get("pointer") or len(args) != (2 if name == "dfs" else 1):
                 self.fail(f"{name} の引数を確認してください", node)
-            literal = args[0]
-            empty_rows = literal.kind == "array" and (
-                not literal.children or any(row.kind == "array" and not row.children for row in literal.children))
-            adjacency_type = Type("vec", (Type("vec", (I64,)),))
-            graph = self.expr(literal, adjacency_type if empty_rows else None)
-            graph_value = graph.type == GRAPH_VALUE
-            if not graph_value and (graph.type.name != "vec" or graph.type.args[0].name != "vec"
-                                    or graph.type.args[0].args[0] not in INTEGER):
-                self.fail(f"{name} には graph または整数の2次元配列を渡してください", node)
+            graph = self.graph_adjacency_operand(args[0], empty_default=Type("vec", (Type("vec", (I64,)),)))
+            graph_value = graph.type in (GRAPH_VALUE, REAL_GRAPH_VALUE)
+            row = graph.type.args[0] if graph.type.name == "vec" else VOID
+            edge = row.args[0] if row.name == "vec" else VOID
+            weighted = (edge.name in ("pair", "tuple") and len(edge.args) == 2
+                        and edge.args[0] in INTEGER and edge.args[1] in NUMBER)
+            if not graph_value and edge not in INTEGER and not weighted:
+                self.fail(f"{name} には graph または行き先が整数の隣接リストを渡してください", node)
             with self.protect(graph.origins):
                 if name == "dfs":
                     empty = args[1].kind == "array" and not args[1].children
@@ -8095,6 +8590,18 @@ class Compiler(DeclarationSupport):
             if graph_value:
                 return self.ordered(values, result,
                                     lambda ns: f"::ac_graph_detail::checked_{name}({', '.join(ns)})", borrow=True)
+            if weighted:
+                def weighted_dfs(ns):
+                    cost = "<double>" if edge.args[1] == F64 else ""
+                    starts = (f'auto starts = ::ac_graph_detail::checked_path_sources({ns[1]}, '
+                              f'static_cast<int>({ns[0]}.size()), "dfs: invalid source"); '
+                              if source is not None else "")
+                    call = "::dfs(converted.native(), starts)" if source is not None else "::dfs_forest(converted.native())"
+                    return (f'([&]() {{ if ({ns[0]}.size() > static_cast<std::size_t>(std::numeric_limits<int>::max() / 2)) '
+                            'throw std::out_of_range("dfs: too many vertices for timestamps"); '
+                            f'{starts}'
+                            f'auto converted = ::ac_graph_detail::checked_to_graph{cost}({ns[0]}, true); return {call}; }}())')
+                return self.ordered(values, result, weighted_dfs, borrow=True)
             def dfs_code(ns):
                 source_check = (f'auto starts = ::ac_graph_detail::checked_path_sources({ns[1]}, n, "dfs: invalid source"); '
                                 if source is not None else "")
@@ -8113,11 +8620,30 @@ class Compiler(DeclarationSupport):
         if node.kind in ("call", "method") and name == "bfs_dist":
             if len(args) != 2 or node.extra.get("types"):
                 self.fail("bfs_dist(隣接リスト, 始点) と書いてください", node)
-            graph = self.expr(args[0])
-            if graph.type.name != "vec" or graph.type.args[0].name != "vec" or graph.type.args[0].args[0] not in INTEGER:
-                self.fail("bfs_dist のグラフは整数の2次元配列にしてください", node)
+            graph = self.graph_adjacency_operand(args[0], empty_default=Type("vec", (Type("vec", (I64,)),)))
+            row = graph.type.args[0] if graph.type.name == "vec" else VOID
+            edge = row.args[0] if row.name == "vec" else VOID
+            weighted = (edge.name in ("pair", "tuple") and len(edge.args) == 2
+                        and edge.args[0] in INTEGER and edge.args[1] in NUMBER)
+            checked = graph.type in (GRAPH_VALUE, REAL_GRAPH_VALUE) or weighted
+            if not checked and edge not in INTEGER:
+                self.fail("bfs_dist には graph または行き先が整数の隣接リストを渡してください", node)
             with self.protect(graph.origins):
-                source = self.expr(args[1])
+                empty_sources = args[1].kind == "array" and not args[1].children
+                source = self.expr(args[1], Type("vec", (I64,)) if empty_sources else None)
+            if checked:
+                if source.type not in INTEGER and not (source.type.name == "vec" and source.type.args[0] in INTEGER):
+                    self.fail("bfs_dist の始点は整数または整数配列にしてください", node)
+                self.uses_graph = True
+                def checked_dist(ns):
+                    cost = "<double>" if weighted and edge.args[1] == F64 else ""
+                    graph_value = f"::ac_graph_detail::checked_to_graph{cost}({ns[0]}, true)" if weighted else ns[0]
+                    return (f"([&]() {{ const auto& g = {graph_value}; "
+                            f'auto starts = ::ac_graph_detail::checked_path_sources({ns[1]}, g.size(), "bfs_dist: invalid source"); '
+                            "auto result = ::bfs(g.native(), starts); "
+                            "for (auto& d : result.dist) if (d == result.inf) d = -1; "
+                            "return result.dist; }())")
+                return self.ordered([graph, source], Type("vec", (I64,)), checked_dist, borrow=True)
             if source.type.name == "vec" and source.type.args[0] in INTEGER:
                 self.uses_graph = True
                 def multisource_code(ns):
@@ -9922,6 +10448,11 @@ class Compiler(DeclarationSupport):
                 callback = self.expr(args[-1]).function
                 if callback is None:
                     self.fail("畳み込みには2引数の関数を指定してください", args[-1])
+                if item.name in ("pair", "tuple"):
+                    pattern = split_callback_pattern(args[-1], trailing=1) if right else split_callback_pattern(
+                        args[-1], leading=1)
+                    if pattern is not args[-1]:
+                        callback = Function(pattern, callback.captures)
                 first, result = self.lower_function(
                     callback, [item, seed] if right else [seed, item],
                     observe=True, observe_from=0 if right else 1, observe_to=1 if right else None)
@@ -11580,6 +12111,10 @@ def transpile(source: str, filename: str = "input.kuma", *, optimize: bool = Tru
     algo_include = ('#include "ac_algo.hpp"\n' if compiler.uses_algo else
                     (('#include "ac_tree.hpp"\n' if compiler.uses_tree else "") +
                      ('#include "ac_wavelet.hpp"\n' if compiler.uses_wavelet else "")))
+    if compiler.uses_k_smallest and not compiler.uses_algo:
+        algo_include += '#include "ac_k_smallest.hpp"\n'
+    if compiler.uses_exact_sum and not compiler.uses_algo and not compiler.uses_k_smallest:
+        algo_include += '#include "ac_exact_sum.hpp"\n'
     advanced_include = '#include "ac_advanced.hpp"\n' if compiler.uses_advanced else ""
     modint_include = ''.join('#ifndef AC_HAS_ACL\n'
                              f'#error "Kuma {name} requires AtCoder Library (ACL)"\n#endif\n'
