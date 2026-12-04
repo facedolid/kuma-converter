@@ -1887,16 +1887,16 @@ class Compiler(DeclarationSupport):
             return self.invoke(callee, node.children[1:], node)
         if kind == "comprehension":
             return self.comprehension(node, expected)
-        if kind == "modint_update":
+        if kind == "scalar_update":
             target = self.expr(node.children[0])
-            if not target.type.is_modint:
-                self.fail(f"{node.value} はmodintの変数・要素に使ってください", node)
+            if target.type not in INTEGER and not target.type.is_modint:
+                self.fail(f"{node.value} は整数またはmodintの変数・要素に使ってください", node)
             self.writable(target, node)
             if node.extra.get("postfix"):
                 return Value(f"(({target.code}){node.value})", target.type)
             # A prefix operator returns a C++ reference. Materialize its value
             # before another operand can update the same storage.
-            return Value(f"{target.type.cpp()}({node.value}({target.code}))", target.type)
+            return Value(f"static_cast<{target.type.cpp()}>({node.value}({target.code}))", target.type)
         if kind == "unary":
             child = node.children[0]
             if node.value == "-" and child.kind == "literal" and child.extra.get("type") == "i64":

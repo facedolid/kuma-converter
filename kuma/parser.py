@@ -824,7 +824,7 @@ class Parser:
         if start.text in {"++", "--"}:
             self.take()
             self.newlines()
-            kind = "unary" if self.cpp else "modint_update"
+            kind = "unary" if self.cpp else "scalar_update"
             left = Node(kind, start, start.text, [self.expression(15)])
         elif start.text in {"+", "-", "!", "~"}:
             self.take()
@@ -846,7 +846,7 @@ class Parser:
             token = self.current
             if token.text in {"++", "--"}:
                 self.take()
-                kind = "postfix" if self.cpp else "modint_update"
+                kind = "postfix" if self.cpp else "scalar_update"
                 left = Node(kind, token, token.text, [left], {"postfix": True})
                 continue
             if token.text in {"(", "["}:
