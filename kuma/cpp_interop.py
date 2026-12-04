@@ -2583,7 +2583,7 @@ def emit_mixed_sum_by(recv_expr, projection_expr, fresh, *, type_probe=False, bo
         'else if constexpr (::kuma_rt::is_associative<Vec>::value && requires { typename Vec::mapped_type; }) '
         f'return ::sum_by({forward_vec}, {forward_fn}); '
         'else if constexpr (kuma_rt::is_plain_vector<Vec>) { using Elem = typename Vec::value_type; '
-        f'if constexpr ({supported}) return ::sum_by({forward_vec}, {forward_fn}); '
+        f'if constexpr ({supported} || ::kuma_rt::is_tuple<Elem>::value) return ::sum_by({forward_vec}, {forward_fn}); '
         f'else return {native}; }} else return {native};')
     if type_probe:
         return (f'([]<class {vec_type}, class {fn_type}{borrow_types}>({vec_type}&& {recv}, {fn_type}&& {arg}{borrow_params}) '
