@@ -23,6 +23,15 @@ class Node:
     extra: dict[str, Any] = field(default_factory=dict)
 
 
+def arrow_patterns(node: Node) -> dict[int, Node]:
+    """Binding patterns keyed by the argument slot they destructure."""
+    if patterns := node.extra.get("param_patterns"):
+        return patterns
+    if pattern := node.extra.get("param_pattern"):
+        return {node.extra.get("param_pattern_index", 0): pattern}
+    return {}
+
+
 class KumaError(Exception):
     def __init__(self, message: str, token: Token | None = None, *,
                  code: str = "KUMA_SYNTAX", hint: str | None = None):

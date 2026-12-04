@@ -11,7 +11,7 @@ import re
 import sys
 from .lexer import lex
 from .cpp_bodies import NativeBodies
-from .model import KumaError, Node, Token, safe_sorted_key, sorted_key_captures, safe_sorted_function, safe_sorted_function_chain, safe_value_call_signature
+from .model import KumaError, Node, Token, arrow_patterns, safe_sorted_key, sorted_key_captures, safe_sorted_function, safe_sorted_function_chain, safe_value_call_signature
 from .parser import QUEUE_STACK, RELATIONAL_OPERATORS, VECTOR_INDEX_ARITIES, Parser, _BARE_CALLS, parse_interpolation
 from .power import CPP_POWER
 from .runtime import CPP_RECTANGLES
@@ -357,23 +357,28 @@ class CppParser(InitializerSupport, Parser):
         end = self.offsets[self.current.line - 1] + self.current.column - 1
         return self.source[begin:end].rstrip()
 
-    def parameters(self, *, typed: bool):
+    def parameters(self, *, typed: bool, patterns=None):
         self.expect('(')
         self.group_depth += 1
         parameters = []
         self.newlines()
         while self.current.text != ')':
-            start = self.position
-            annotation = self.type_name()
-            if self.current.kind == 'IDENT':
-                name = self.take()
+            pattern = self.arrow_binding_parameter() if patterns is not None else None
+            if pattern is not None:
+                patterns[len(parameters)] = pattern
+                parameters.append(("", None))
             else:
-                self.position = start
-                name = self.identifier()
-                annotation = None
-                if typed:
-                    raise KumaError('通常関数の引数には型が必要です', name, code='KUMA_CPP')
-            parameters.append((name.text, annotation))
+                start = self.position
+                annotation = self.type_name()
+                if self.current.kind == 'IDENT':
+                    name = self.take()
+                else:
+                    self.position = start
+                    name = self.identifier()
+                    annotation = None
+                    if typed:
+                        raise KumaError('通常関数の引数には型が必要です', name, code='KUMA_CPP')
+                parameters.append((name.text, annotation))
             self.newlines()
             if not self.accept(','): break
             self.newlines()
@@ -3578,24 +3583,28 @@ class CppEmitter:
             return access + ('()' if node.extra.get('optional_collection_call') else '')
         if kind == 'lambda':
             params = node.extra['params']
-            if pattern := node.extra.get('param_pattern'):
-                predicate = node.extra.get('kuma_row_predicate_arrow')
-                if not predicate and not node.extra.get('kuma_map_filter_arrow'):
-                    self.fail(node, '混在では ((f, s)) => ... を map/filter/count_if に直接渡してください')
-                arg = self.fresh('arrow_tuple')
+            if patterns := arrow_patterns(node):
+                declarations = list(params)
+                readonly = node.extra.get('kuma_row_predicate_arrow')
                 body = (f'return {self.expr(node.children[0])};' if node.extra.get('expression')
                         else self.statements(node.extra['body']))
-                binding_type, row = ('const auto&', arg) if predicate else ('auto', f'std::move({arg})')
-                bindings = '\n'.join(
-                    f'{binding_type} {self.mark(child.value, child.token)} = std::get<{i}>({row});'
-                    for i, child in enumerate(pattern.children))
-                condition = (f'::kuma_rt::arrow_tuple_arity<{len(pattern.children)}, '
-                             f'std::remove_cvref_t<decltype({arg})>>()')
-                checked = (f'if constexpr ({condition}) {{\n{bindings}\n{body}\n}} else {{\n'
-                           f'static_assert({condition}, "arrow pattern: expected a pair or tuple with matching arity");\n}}')
-                if predicate:
-                    return f'[&](const auto& {arg}) {{ {checked} }}'
-                return self.callback([(arg, None)], checked, False)
+
+                def bind(pattern, item, tail):
+                    if pattern.kind == 'bind_name':
+                        qualifier = 'const auto&' if readonly else 'auto'
+                        return f'{qualifier} {self.mark(pattern.value, pattern.token)} = {item};\n{tail}'
+                    condition = (f'::kuma_rt::arrow_tuple_arity<{len(pattern.children)}, '
+                                 f'std::remove_cvref_t<decltype({item})>>()')
+                    for i, child in reversed(list(enumerate(pattern.children))):
+                        tail = bind(child, f'std::get<{i}>({item})', tail)
+                    return (f'if constexpr ({condition}) {{\n{tail}\n}} else {{\n'
+                            f'static_assert({condition}, "arrow pattern: expected a pair or tuple with matching arity");\n}}')
+
+                for index, pattern in reversed(list(patterns.items())):
+                    arg = self.fresh('arrow_tuple')
+                    declarations[index] = (arg, 'const auto&' if readonly else None)
+                    body = bind(pattern, arg if readonly else f'std::move({arg})', body)
+                return self.callback(declarations, body, False)
             boolean_alias = node.extra.get('kuma_boolean_tuple_alias')
             if ((boolean_alias or node.extra.get('kuma_map_filter_arrow')) and node.extra.get('expression')
                     and len(params) == 1 and params[0][1] is None):
@@ -4133,7 +4142,7 @@ class CppEmitter:
                     and len(children) == 2 and not any(node.extra.get(k) for k in ('pointer', 'types', 'kwargs'))):
                 from .compiler import split_callback_pattern
                 predicate = split_callback_pattern(children[1])
-                if predicate.extra.get('param_pattern'):
+                if arrow_patterns(predicate):
                     children = [children[0], Node(predicate.kind, predicate.token, predicate.value,
                                                   predicate.children, {**predicate.extra, 'kuma_row_predicate_arrow': True})]
                 elif value in ('all', 'any', 'every', 'some') and predicate.kind == 'lambda':
@@ -4147,7 +4156,7 @@ class CppEmitter:
 
             tuple_arrow_arity = 0
             if (value in ('map', 'filter') and len(children) == 2
-                    and children[1].extra.get('kuma_map_filter_arrow') and not children[1].extra.get('param_pattern')):
+                    and children[1].extra.get('kuma_map_filter_arrow') and not arrow_patterns(children[1])):
                 params = children[1].extra['params']
                 if len(params) > 1 and all(annotation is None for _, annotation in params):
                     tuple_arrow_arity = len(params)
@@ -4164,7 +4173,7 @@ class CppEmitter:
             reduce_tuple_arity = 0
             if (not native and kind in ('call', 'method') and value == 'reduce' and len(children) == 3
                     and not node.extra.get('pointer') and not node.extra.get('types') and not kw
-                    and children[1].kind == 'lambda' and not children[1].extra.get('param_pattern')):
+                    and children[1].kind == 'lambda' and not arrow_patterns(children[1])):
                 params = children[1].extra['params']
                 if len(params) > 2 and all(annotation is None for _, annotation in params):
                     from .compiler import direct_windows_width
@@ -4245,14 +4254,20 @@ class CppEmitter:
                     and not kw and not any(node.extra.get(k) for k in ('pointer', 'types'))
                     and (not seeded_fold or children[1].kind != 'array'
                          and not (children[1].kind == 'cpp_expr' and children[1].value.lstrip().startswith('{')))
-                    and children[-1].kind == 'lambda' and not children[-1].extra.get('param_pattern')
-                    and len(children[-1].extra['params']) >= 3
-                    and all(annotation is None for _, annotation in children[-1].extra['params'])
+                    and children[-1].kind == 'lambda'
                     and not any(t.kind == 'CPP_DIRECTIVE' and re.match(
                         rf'(?:#|%:)[ \t]*define[ \t]+{value}\b',
                         re.sub(r'\\[ \t]*\r?\n', '', t.text)) for t in self.source_tokens)):
-                return emit_mixed_split_fold(value, len(children[-1].extra['params']) - 1, args[0], args[-1], self.fresh,
-                                            seed_expr=args[1] if seeded_fold else None, type_probe=self.type_probe)
+                arrow = children[-1]
+                params = arrow.extra['params']
+                patterns = arrow_patterns(arrow)
+                row_index = 0 if value in ('fold_right', 'fold_right_last') else 1
+                grouped = patterns.get(row_index) if len(params) == 2 else None
+                if grouped or (not patterns and len(params) >= 3 and all(ann is None for _, ann in params)):
+                    arity = len(grouped.children) if grouped else len(params) - 1
+                    return emit_mixed_split_fold(value, arity, args[0], args[-1], self.fresh,
+                                                seed_expr=args[1] if seeded_fold else None,
+                                                type_probe=self.type_probe, grouped=grouped is not None)
             # Forwarding an unproven native callback or a braced argument can
             # change deduction. Only an inline or locally proved Kuma arrow
             # opts into projected extrema fallback.
@@ -5894,7 +5909,7 @@ def mark_mixed_local_arrows(nodes, parser, lazy_map_definitions=None):
                         and not (stmt.extra.get('type') or stmt.extra.get('types'))
                         and stmt.children[0].kind == 'lambda' and stmt.value[0] not in macros):
                     arrow = stmt.children[0]
-                    arity = len(arrow.extra.get('params', ())) if not arrow.extra.get('param_pattern') else -1
+                    arity = len(arrow.extra.get('params', ())) if not arrow_patterns(arrow) else -1
                     names[stmt.value[0]] = (arity, arrow, dict(scalars) if lazy_map_definitions is not None else None)
                 if (safe_member and len(stmt.value) == len(stmt.children) == 1
                         and not (stmt.extra.get('type') or stmt.extra.get('types'))
@@ -6335,7 +6350,7 @@ def mark_mixed_stride_slices(nodes, parser, filename, compile_commands, editor_f
                 and integer_range(node.children[0], scalars)):
             arrow = node.children[1]
             params = arrow.extra.get('params', ())
-            if (arrow.kind == 'lambda' and arrow.extra.get('expression') and not arrow.extra.get('param_pattern')
+            if (arrow.kind == 'lambda' and arrow.extra.get('expression') and not arrow_patterns(arrow)
                     and len(params) == 1 and params[0][1] is None and stock_cpp_identifier(params[0][0])):
                 bound = params[0][0]
                 expr(arrow.children[0], scalars | {bound}, sequences - {bound})
@@ -8385,7 +8400,7 @@ def mark_mixed_dynamic_matrix_operations(statements, filename, free_functions, p
         parameter_type = matrix.args[0] if product else matrix
         for argument, (declaration, callback) in zip(arguments, bindings, strict=True):
             parameters = callback.extra['params']
-            if len(parameters) != 2 or callback.extra.get('param_pattern'):
+            if len(parameters) != 2 or arrow_patterns(callback):
                 checker.fail('半環の演算には2引数の関数を渡してください', callback)
             annotations = [annotation for _, annotation in parameters if annotation]
             for annotation in annotations:

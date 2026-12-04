@@ -6,6 +6,7 @@ bodies retain the original eager lowering. Internal borrows never escape.
 """
 from __future__ import annotations
 from contextlib import contextmanager
+from .model import arrow_patterns
 
 
 def environment(compiler):
@@ -97,7 +98,7 @@ def readonly_arrow(compiler, node, element):
     else:
         return None
     if (fn.code is not None or not fn.node.extra.get('expression')
-            or fn.node.extra.get('param_pattern') or len(fn.node.extra['params']) != 1):
+            or arrow_patterns(fn.node) or len(fn.node.extra['params']) != 1):
         return None
     name, annotation = fn.node.extra['params'][0]
     target, mode = compiler.parameter(annotation, element, fn.node)

@@ -17,7 +17,7 @@ import re
 
 from .pipelines import lazy_root, lower_pipeline, pure_expression
 from .declarations import DeclarationSupport, allows_adjacent_empty_sets
-from .model import KumaError, Node, Token, safe_sorted_key, safe_sorted_function, safe_sorted_function_chain, safe_value_call_signature
+from .model import KumaError, Node, Token, arrow_patterns, safe_sorted_key, safe_sorted_function, safe_sorted_function_chain, safe_value_call_signature
 from .parser import FIXED_MODULI, QUEUE_STACK, VECTOR_INDEX_ARITIES, parse
 from .runtime import CPP_RUNTIME, CPP_PURE_RUNTIME, CPP_FLOOR_SUM, CPP_RECTANGLES
 from .power import CPP_POWER
@@ -1277,7 +1277,8 @@ def emit_mixed_between(recv_expr, lo_expr, hi_expr, fresh, *, string_literals, t
             f"std::forward<decltype({sl})>({sl}), std::forward<decltype({sh})>({sh})); }}())")
 
 
-def emit_mixed_split_fold(method, arity, recv_expr, arrow_expr, fresh, *, seed_expr=None, type_probe=False):
+def emit_mixed_split_fold(method, arity, recv_expr, arrow_expr, fresh, *, seed_expr=None, type_probe=False,
+                          grouped=False):
     recv, seed, arrow = (fresh(label) for label in ("fold_recv", "fold_seed", "fold_fn"))
     rt, st, ft = (fresh(label) for label in ("fold_r", "fold_s", "fold_f"))
     fwd_r = f"std::forward<{rt}>({recv})"
@@ -1295,6 +1296,9 @@ def emit_mixed_split_fold(method, arity, recv_expr, arrow_expr, fresh, *, seed_e
     callback = f"parts..., {acc}" if right else f"{acc}, parts..."
     inputs = "const Row&, Seed" if right else "Seed, const Row&"
     owned_map = "::kuma_rt::is_std_map<Container> || " if arity == 2 else ""
+    arguments = f"row, {acc}" if right else f"{acc}, row"
+    invoke = (f"return std::invoke({arrow}, {arguments});" if grouped else
+              f"return std::apply([&](const auto&... parts) {{ return std::invoke({arrow}, {callback}); }}, row);")
     body = (
         f"using Container = std::remove_cvref_t<{rt}>; "
         f"if constexpr (requires {{ {native}; }}) return {native}; "
@@ -1304,8 +1308,7 @@ def emit_mixed_split_fold(method, arity, recv_expr, arrow_expr, fresh, *, seed_e
         f"if constexpr (::kuma_rt::arrow_tuple_arity<{arity}, Row>() && "
         f"(::kuma_rt::is_std_map<Container> || ::kuma_rt::CppViewOwns<Row>::value)) {{ "
         f"using Seed = {seed_type}; "
-        f"auto apply = [&{arrow}]({params}) {{ return std::apply([&](const auto&... parts) {{ "
-        f"return std::invoke({arrow}, {callback}); }}, row); }}; "
+        f"auto apply = [&{arrow}]({params}) {{ {invoke} }}; "
         f"using Result = std::invoke_result_t<decltype(apply)&, {inputs}>; "
         f"return ::kuma_rt::sequence_fold<{str(right).lower()}, {str(seeded).lower()}, {str(indexed).lower()}, Row, Result>"
         f"({recv}, std::optional<Seed>{{{seed_init}}}, apply); }} else return {native}; }} else return {native};")
@@ -1323,7 +1326,7 @@ def emit_mixed_split_fold(method, arity, recv_expr, arrow_expr, fresh, *, seed_e
 
 def split_callback_pattern(arrow: Node, *, leading=0, trailing=0) -> Node:
     """Turn direct, untyped callback parameters into a single row pattern."""
-    if arrow.kind != "lambda" or arrow.extra.get("param_pattern"):
+    if arrow.kind != "lambda" or arrow_patterns(arrow):
         return arrow
     params = arrow.extra["params"]
     if len(params) < leading + trailing + 2 or any(annotation is not None for _, annotation in params):
@@ -2297,12 +2300,9 @@ class Compiler(DeclarationSupport):
         return self.ordered([sequence], target, lambda ns: f"std::get<{position}>({ns[0]})")
 
     def arrow_parameter_names(self, node: Node) -> list[str]:
-        pattern = node.extra.get("param_pattern")
-        names = [name for name, _ in node.extra["params"]]
-        if pattern:
-            i = node.extra.get("param_pattern_index", 0)
-            names[i:i + 1] = self.pattern_names(pattern)
-        return names
+        patterns = arrow_patterns(node)
+        return [bound for i, (name, _) in enumerate(node.extra["params"])
+                for bound in (self.pattern_names(patterns[i]) if i in patterns else [name])]
 
     def capture_function(self, node: Node) -> Function:
         """Fix free names at definition time, including unused generic arrows.
@@ -2426,9 +2426,10 @@ class Compiler(DeclarationSupport):
         self.active_functions.append(identity)
         try:
             declarations = []
+            patterns = arrow_patterns(node)
             for i, ((name, annotation), actual) in enumerate(zip(params, argument_types)):
                 observe_arg = observe and i >= observe_from and (observe_to is None or i < observe_to)
-                pattern = node.extra.get("param_pattern") if i == node.extra.get("param_pattern_index", 0) else None
+                pattern = patterns.get(i)
                 if pattern:
                     if actual.name not in ("tuple", "pair") or len(actual.args) != len(pattern.children):
                         self.fail("アロー関数の分割引数の名前と tuple・pair の要素数を一致させてください", pattern)
@@ -3736,7 +3737,7 @@ class Compiler(DeclarationSupport):
             self.fail("count_if(条件) の引数は位置指定で渡してください", node)
         if len(args) != 2:
             self.fail("配列.count_if(条件) と書いてください", node)
-        if split_callback_pattern(args[1]).extra.get("param_pattern"):
+        if arrow_patterns(split_callback_pattern(args[1])):
             return None  # Row predicates use the shared predicate reduction.
         sequence = self.expr(args[0])
         if sequence.type.name not in ("vec", "deque", "string"):
@@ -4310,7 +4311,7 @@ class Compiler(DeclarationSupport):
 
     def lazy_segment_inline_predicate(self, node: Node, state: Type) -> str:
         params = node.extra["params"]
-        if (not node.extra.get("expression") or node.extra.get("param_pattern") or
+        if (not node.extra.get("expression") or arrow_patterns(node) or
                 len(params) != 1 or params[0][1] is not None):
             self.fail("境界探索のアロー述語は x => 条件 の形にしてください", node)
         function = self.capture_function(node)
@@ -4457,7 +4458,7 @@ class Compiler(DeclarationSupport):
             self.owned(Value("", argument), node)
 
         callback = node.children[0]
-        if callback.kind != "lambda" or callback.extra.get("param_pattern"):
+        if callback.kind != "lambda" or arrow_patterns(callback):
             self.fail("自己引数を先頭に置いたアロー関数を直接渡してください", callback)
         params = callback.extra["params"]
         if (len(params) != len(signature) or params[0][1]
@@ -6788,7 +6789,7 @@ class Compiler(DeclarationSupport):
                 operation = symbol.function
             function = operation.node
             params = function.extra.get("params", ())
-            if len(params) != 2 or function.extra.get("param_pattern") or (not inline_op and any(not ann for _, ann in params)):
+            if len(params) != 2 or arrow_patterns(function) or (not inline_op and any(not ann for _, ann in params)):
                 self.fail(f"{name} の演算関数は同型の値引数2個が必要です", op)
             declared = self.parse_type(types[0], node.token) if types else None
             tree_name = "segment_tree" if factory else name
@@ -7784,7 +7785,7 @@ class Compiler(DeclarationSupport):
             if windows:
                 arrow = function.node
                 params = arrow.extra["params"]
-                if arrow.extra.get("param_pattern"):
+                if arrow_patterns(arrow):
                     self.fail(f"windows.{name} の分割引数は (x, y, ...) => ... と書いてください", args[1])
                 if len(params) > 1:
                     if args[1].kind != "lambda" or any(annotation for _, annotation in params):
@@ -7795,7 +7796,7 @@ class Compiler(DeclarationSupport):
                         literal = self.integer_literal(width)
                         if literal > 0 and literal != window_arity:
                             self.fail("windows の幅とアロー関数の引数の数を一致させてください", args[1])
-            if (args[1].kind == "lambda" and not function.node.extra.get("param_pattern")
+            if (args[1].kind == "lambda" and not arrow_patterns(function.node)
                     and element.name in ("tuple", "pair")):
                 params = function.node.extra["params"]
                 if len(params) > 1 and all(annotation is None for _, annotation in params):

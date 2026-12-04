@@ -1184,39 +1184,44 @@ class Parser:
                 break
         return False
 
-    def parameters(self, *, typed: bool) -> list[tuple[str, str | None]]:
+    def parameters(self, *, typed: bool, patterns=None) -> list[tuple[str, str | None]]:
         self.expect("(")
         self.group_depth += 1
         self.soft_newlines()
         parameters = []
         while self.current.text != ")":
-            annotation = None
-            const = bool(self.accept("const"))
-            if (self.current.text in _TYPE_NAMES | self.user_types | {"deque", "bitset", "max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "union_find", "dfs_result"}
-                    or (not self.cpp and self.current.text == "random_engine")
-                    or (not self.cpp and self.current.text in {"segment_tree", "disjoint_sparse_table", "sliding_window_aggregation",
-                                                              "sparse_table", "subset_sum_counter", "lazy_segment_tree"}
-                        and self.tokens[self.position + 1].text == "<")
-                    or self.current.text == "("
-                    or (self.current.text in self.queue_stack_types
-                        and self.queue_stack_type_head(self.current, self.tokens[self.position + 1]))):
-                annotation = self.type_name()
-                if annotation == "auto":
-                    annotation = None
-                self.soft_newlines()
-                reference = bool(self.accept("&"))
-                if (reference or const) and annotation is None:
-                    raise KumaError("参照引数には型を明示してください", self.current)
-                if const and not reference:
-                    raise KumaError("const 引数は const T& と書いてください", self.current)
-                if reference:
-                    annotation = ("const " if const else "") + annotation + "&"
-            elif typed or const:
-                raise KumaError("通常関数の引数には型が必要です", self.current)
-            name = self.identifier()
-            if typed and annotation is None:
-                raise KumaError("通常関数の引数型は省略できません", name)
-            parameters.append((name.text, annotation))
+            pattern = self.arrow_binding_parameter() if patterns is not None else None
+            if pattern is not None:
+                patterns[len(parameters)] = pattern
+                parameters.append(("", None))
+            else:
+                annotation = None
+                const = bool(self.accept("const"))
+                if (self.current.text in _TYPE_NAMES | self.user_types | {"deque", "bitset", "max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "union_find", "dfs_result"}
+                        or (not self.cpp and self.current.text == "random_engine")
+                        or (not self.cpp and self.current.text in {"segment_tree", "disjoint_sparse_table", "sliding_window_aggregation",
+                                                                  "sparse_table", "subset_sum_counter", "lazy_segment_tree"}
+                            and self.tokens[self.position + 1].text == "<")
+                        or self.current.text == "("
+                        or (self.current.text in self.queue_stack_types
+                            and self.queue_stack_type_head(self.current, self.tokens[self.position + 1]))):
+                    annotation = self.type_name()
+                    if annotation == "auto":
+                        annotation = None
+                    self.soft_newlines()
+                    reference = bool(self.accept("&"))
+                    if (reference or const) and annotation is None:
+                        raise KumaError("参照引数には型を明示してください", self.current)
+                    if const and not reference:
+                        raise KumaError("const 引数は const T& と書いてください", self.current)
+                    if reference:
+                        annotation = ("const " if const else "") + annotation + "&"
+                elif typed or const:
+                    raise KumaError("通常関数の引数には型が必要です", self.current)
+                name = self.identifier()
+                if typed and annotation is None:
+                    raise KumaError("通常関数の引数型は省略できません", name)
+                parameters.append((name.text, annotation))
             self.soft_newlines()
             if not self.accept(","):
                 break
@@ -1236,49 +1241,65 @@ class Parser:
             self.lambda_depth -= 1
         return Node("function", name, name.text, extra={"params": params, "result": result, "body": body})
 
+    def arrow_binding_parameter(self) -> Node | None:
+        """Distinguish a binding pattern from a tuple type followed by a name."""
+        token = self.current
+        if token.text == "[":
+            raise KumaError("分割引数は ((f, s)) => ... と書いてください", token)
+        if token.text != "(":
+            return None
+        depth = 0
+        for i in range(self.position, len(self.tokens)):
+            text = self.tokens[i].text
+            if text == "(":
+                depth += 1
+            elif text == ")":
+                depth -= 1
+                if depth == 0:
+                    after = i + 1
+                    while self.tokens[after].kind == "NEWLINE":
+                        after += 1
+                    if self.tokens[after].text not in {")", ","}:
+                        return None
+                    break
+        else:
+            return None
+        self.expect("(")
+        self.group_depth += 1
+        pattern = self.binding_pattern()
+        self.expect(")")
+        self.group_depth -= 1
+        if pattern.kind != "bind_tuple":
+            raise KumaError("分割引数は ((f, s)) のように名前を2つ以上並べてください", token)
+        return pattern
+
     def lambda_parameters(self) -> Node:
         start = self.current
-        look = self.position + 1
-        while self.tokens[look].kind == "NEWLINE":
-            look += 1
-        if self.tokens[look].text == "[":
-            raise KumaError("分割引数は ((f, s)) => ... と書いてください", self.tokens[look])
-        patterned = False
-        if self.tokens[look].text == "(":
-            # A typed tuple parameter has a name after its inner ')'.
-            # Without that name an extra parenthesis pair denotes unpacking.
-            depth = 0
-            for i in range(look, len(self.tokens)):
-                token = self.tokens[i]
-                if token.text == "(":
-                    depth += 1
-                elif token.text == ")":
-                    depth -= 1
-                    if depth == 0:
-                        after = i + 1
-                        while self.tokens[after].kind == "NEWLINE":
-                            after += 1
-                        patterned = self.tokens[after].text in {")", ","}
-                        break
-        if patterned:
-            self.expect("(")
-            self.group_depth += 1
-            self.soft_newlines()
-            pattern = self.binding_pattern()
-            self.expect(")", "分割引数は ((f, s)) => ... のように1つだけ指定してください")
-            self.group_depth -= 1
-            if pattern.kind != "bind_tuple" or any(child.kind != "bind_name" for child in pattern.children):
-                raise KumaError("分割引数は ((f, s)) のように名前を2つ以上並べてください", pattern.token)
-            names = [child.value for child in pattern.children]
-            if len(names) != len(set(names)):
-                raise KumaError("アロー関数の分割引数名が重複しています", pattern.token)
-            self.expect("=>")
-            result = self.lambda_body(start, [("", None)])
-            result.extra["param_pattern"] = pattern
-            return result
-        parameters = self.parameters(typed=False)
+        patterns = {}
+        parameters = self.parameters(typed=False, patterns=patterns)
+        names = {name for name, _ in parameters if name}
+        if patterns:
+            def check_names(pattern):
+                if pattern.kind == "bind_name":
+                    if pattern.value in names:
+                        raise KumaError("アロー関数の分割引数名が重複しています", pattern.token)
+                    if pattern.value.startswith("kuma_gen_"):
+                        raise KumaError("アロー関数の分割引数には内部名を使えません", pattern.token)
+                    names.add(pattern.value)
+                else:
+                    for child in pattern.children:
+                        check_names(child)
+            for pattern in patterns.values():
+                check_names(pattern)
         self.expect("=>")
-        return self.lambda_body(start, parameters)
+        result = self.lambda_body(start, parameters)
+        if patterns:
+            pattern = patterns.get(0)
+            if len(parameters) == 1 and pattern and all(child.kind == "bind_name" for child in pattern.children):
+                result.extra["param_pattern"] = pattern
+            else:
+                result.extra["param_patterns"] = patterns
+        return result
 
     def lambda_body(self, start: Token, parameters: list[tuple[str, str | None]]) -> Node:
         if self.current.text == "{" or self.current.kind == "NEWLINE":

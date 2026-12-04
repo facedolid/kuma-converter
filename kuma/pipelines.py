@@ -1,6 +1,7 @@
 """Explicit immediate lazy pipelines; never silently fuse eager map/filter."""
 from __future__ import annotations
 from contextlib import nullcontext
+from .model import arrow_patterns
 
 from .fusion import readonly_arrow, iteration_source, unpack_source, observing
 
@@ -132,9 +133,9 @@ def lower_mixed_lazy(emitter, node):
         params = key.extra.get('params', ())
         row = pairwise is not None and current == item
         named = named_arity(stage, key, row, 1)
-        flat = (row and (named == 2 or
-                        len(params) == 2 and all(annotation is None for _, annotation in params)))
-        if not named and (key.kind != 'lambda' or key.extra.get('param_pattern') or (len(params) != 1 and not flat)):
+        flat = (row and (named == 2 or not arrow_patterns(key)
+                        and len(params) == 2 and all(annotation is None for _, annotation in params)))
+        if not named and (key.kind != 'lambda' or (len(params) != 1 and not flat)):
             emitter.fail(key, '混在lazyの処理は1引数のアロー関数を直接指定するか、同じブロックで先に := で束縛してください'
                          + ('。隣接組には (x, y) => ... も使えます' if row else ''))
         callback, result = (emitter.fresh('lazy_' + n) for n in ('callback', 'stage_type'))
@@ -167,9 +168,9 @@ def lower_mixed_lazy(emitter, node):
         params = operation.extra.get('params', ())
         row = pairwise is not None and current == item
         named = named_arity(terminal, operation, row, 2)
-        flat = row and (named == 3 or len(params) == 3
+        flat = row and (named == 3 or not arrow_patterns(operation) and len(params) == 3
                         and all(annotation is None for _, annotation in params))
-        if not named and (operation.kind != 'lambda' or operation.extra.get('param_pattern')
+        if not named and (operation.kind != 'lambda'
                           or (len(params) != 2 and not flat)):
             emitter.fail(operation, '混在lazy.foldには (acc, x) => ... を直接指定するか、同じブロックで先に := で束縛してください'
                          + ('。隣接組には (acc, x, y) => ... も使えます' if row else ''))
@@ -192,9 +193,9 @@ def lower_mixed_lazy(emitter, node):
         params = operation.extra.get('params', ())
         row = pairwise is not None and current == item
         named = named_arity(terminal, operation, row, 1)
-        flat = row and (named == 2 or len(params) == 2
+        flat = row and (named == 2 or not arrow_patterns(operation) and len(params) == 2
                         and all(annotation is None for _, annotation in params))
-        if not named and (operation.kind != 'lambda' or operation.extra.get('param_pattern')
+        if not named and (operation.kind != 'lambda'
                           or (len(params) != 1 and not flat)):
             emitter.fail(operation, f'混在lazy.{name}のキーには1引数のアロー関数を直接指定するか、同じブロックで先に := で束縛してください'
                          + ('。隣接組には (x, y) => ... も使えます' if row else ''))
@@ -350,7 +351,7 @@ def lower_pipeline(compiler, node):
             row = pairwise is not None and current == item
             arrow = callback.function.node
             params = arrow.extra.get('params', ())
-            flat = (row and stage.children[1].kind == 'lambda' and not arrow.extra.get('param_pattern')
+            flat = (row and stage.children[1].kind == 'lambda' and not arrow_patterns(arrow)
                     and len(params) == 2 and all(annotation is None for _, annotation in params))
             types = list(current_type.args) if flat else [current_type]
             arguments = f'std::get<0>({current}), std::get<1>({current})' if flat else current
@@ -378,7 +379,7 @@ def lower_pipeline(compiler, node):
             row = pairwise is not None and current == item
             params = callback.function.node.extra.get('params', ())
             flat = (row and terminal.children[2].kind == 'lambda'
-                    and not callback.function.node.extra.get('param_pattern')
+                    and not arrow_patterns(callback.function.node)
                     and len(params) == 3 and all(annotation is None for _, annotation in params))
             types = list(current_type.args) if flat else [current_type]
             arguments = f'std::get<0>({current}), std::get<1>({current})' if flat else current
@@ -399,7 +400,7 @@ def lower_pipeline(compiler, node):
             if callback.function is None or (row and arrow.kind != 'lambda'):
                 compiler.fail(f'lazy.{terminal_name} のキーにはアロー関数を直接指定してください', terminal)
             params = arrow.extra.get('params', ())
-            flat = (row and len(params) == 2 and not arrow.extra.get('param_pattern')
+            flat = (row and len(params) == 2 and not arrow_patterns(arrow)
                     and all(annotation is None for _, annotation in params))
             types = list(current_type.args) if flat else [current_type]
             projection, key_type = compiler.lower_function(callback.function, types, observe=True)
