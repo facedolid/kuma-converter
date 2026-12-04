@@ -9774,7 +9774,7 @@ _GRAPH_CALLS = {
     'low_link': (1, 'low_link'), 'kruskal': (1, 'spanning'),
     'tree_diameter': (1, 'diameter'),
 }
-_GRAPH_RESULTS = frozenset({'graph', 'max_flow', 'min_cost_flow', 'flow_pair', 'directions', 'matrix_int', 'matrix_dynamic', 'dynamic', *_GRAPH_FIELDS})
+_GRAPH_RESULTS = frozenset({'native_graph', 'graph', 'max_flow', 'min_cost_flow', 'flow_pair', 'directions', 'matrix_int', 'matrix_dynamic', 'dynamic', *_GRAPH_FIELDS})
 
 
 def _graph_value_kind(node, value_kind, names):
@@ -9842,6 +9842,40 @@ def _graph_value_kind(node, value_kind, names):
                 if name == 'same' and args == ('int', 'int'):
                     return 'bool'
     return None
+
+
+_CPP_NAME = r'[A-Za-z_][A-Za-z_0-9]*'
+_CPP_INT = r'-?[0-9]+'
+_CPP_GRAPH = re.compile(rf'\s*Graph[ \t]*<[ \t]*>[ \t]+({_CPP_NAME})[ \t]*\(([^()]*)\);[ \t]*')
+_CPP_EDGE = re.compile(rf'\s*({_CPP_NAME})\.add_edge\(([^()]*)\);[ \t]*')
+_CPP_DIJKSTRA = re.compile(
+    rf'\s*auto[ \t]+({_CPP_NAME})[ \t]*=[ \t]*dijkstra\(([^()]*)\);[ \t]*'
+)
+
+
+def _observe_native_graph(statement, names, valid_name):
+    """Admit only stock native statements whose operands have known types."""
+    def integer(text):
+        return re.fullmatch(_CPP_INT, text) or names.get(text) == 'int'
+
+    def fresh(name):
+        return valid_name(name) and name not in names and name not in {'Graph', 'dijkstra', 'print'}
+
+    if (match := _CPP_GRAPH.fullmatch(statement)) and 'Graph' not in names:
+        name, args = match.groups()
+        if fresh(name) and integer(args.strip()):
+            names[name] = 'native_graph'
+            return True
+    if (match := _CPP_EDGE.fullmatch(statement)) and names.get(match[1]) == 'native_graph':
+        args = [arg.strip() for arg in match[2].split(',')]
+        return len(args) in {2, 3} and all(map(integer, args))
+    if (match := _CPP_DIJKSTRA.fullmatch(statement)) and 'dijkstra' not in names:
+        name, raw_args = match.groups()
+        args = [arg.strip() for arg in raw_args.split(',')]
+        if fresh(name) and len(args) == 2 and names.get(args[0]) == 'native_graph' and integer(args[1]):
+            names[name] = 'paths'
+            return True
+    return False
 
 
 def render_compact_runtime(parser, body, emitted_body, filename, compile_commands, editor_flags, *, prepare=False):
@@ -9946,6 +9980,8 @@ def render_compact_runtime(parser, body, emitted_body, filename, compile_command
                     native_loops.append(statement)
                     continue
         if statement.kind == 'cpp_stmt':
+            if graph_header and _observe_native_graph(statement.value, names, stock_cpp_identifier):
+                continue
             match = re.fullmatch(r'\s*([A-Za-z_][A-Za-z_0-9]*)\.add_edge\(([^()]*)\);\s*', statement.value)
             if match and names.get(match[1]) in {'max_flow', 'min_cost_flow'}:
                 args = [arg.strip() for arg in match[2].split(',')]
