@@ -6226,12 +6226,12 @@ def mark_mixed_set_conversions(nodes, parser):
 def stock_collection_preprocessing(parser, filename, compile_commands):
     """Require known compiler flags and no local quoted-header replacements."""
     from pathlib import Path
-    from .compile_config import stock_compiler_preprocessing
+    from .compile_config import stock_compiler_preprocessing, stock_package_root
 
     if not stock_compiler_preprocessing(filename, compile_commands):
         return False
     try:
-        stock_headers = Path(__file__).resolve().parents[2] / 'include'
+        stock_headers = stock_package_root() / 'include'
         for token in parser.tokens:
             if token.kind != 'CPP_DIRECTIVE':
                 continue
@@ -9580,6 +9580,10 @@ def transpile_cpp(source: str, filename: str, *, emitter=None,
         if (has_main and any(re.match(r'#\s*include\s*[<"]ac\.hpp[>"]', t.text) for t in parser.tokens)
                 and 'kuma_rt::' not in generated and not emitter.uses_power):
             runtime = ''
+        elif not has_main and not explicit_init and not preamble and not uses_adaptors:
+            compact_runtime = render_compact_runtime(parser, body, emitted_body, filename, compile_commands, editor_flags)
+            if compact_runtime is not None:
+                runtime = runtime.replace('#include "kuma.hpp"\n', compact_runtime)
     else:
         runtime += '#ifndef KUMA_CPP_INTEROP_ABI\n#error Kuma M6 needs a published M6 runtime header\n#endif\n'
     if uses_modint_matrix:
@@ -9606,3 +9610,191 @@ def transpile_cpp(source: str, filename: str, *, emitter=None,
     if has_main: return prefix
     initialization = '' if explicit_init else 'kuma_rt::init();\n'
     return prefix + 'int main() {\ntry {\n' + initialization + emitted_body + '\nreturn 0;\n} catch (const std::exception& kuma_gen_error) {\nstd::cerr << "Kuma runtime error: " << kuma_gen_error.what() << "\\n";\nreturn 1;\n}\n}\n'
+
+
+"""Closed, demand-selected runtime for stock compact mixed submissions.
+
+Opaque C++ never enters this lane. Keep the fallback whole until each new
+lowering can attest its runtime dependencies. The snippets are emitted rather
+than included so pinned public headers need not know the new profile.
+"""
+
+import re
+
+COMPACT_RUNTIME_MARKER = "// Kuma mixed runtime: verified stock I/O"
+
+from .lexer import lex
+from .model import KumaError
+
+
+_INIT = """inline void init() {
+    ::fast_io();
+    std::cin >> std::noboolalpha;
+}
+"""
+
+# Mirrors kuma.hpp input for the stock built-in types and their tuples; other
+# categories (records, optional, modint, wide input, etc.) use the full runtime.
+_READ = """template<class T> T read();
+template<class T> struct kuma_gen_input {
+    static T run() {
+        T value = ::rd<T>();
+        if (std::cin.fail() || std::cin.bad())
+            throw std::runtime_error("input failed: invalid value, out-of-range value, or unexpected EOF");
+        return value;
+    }
+};
+template<class... Ts> struct kuma_gen_input<std::tuple<Ts...>> {
+    static std::tuple<Ts...> run() { return {read<Ts>()...}; }
+};
+template<class T> T read() { return kuma_gen_input<T>::run(); }
+"""
+
+_VECTOR = """template<class I> int checked_input_dimension(const I& n) {
+    if constexpr ((!std::integral<I> && !std::same_as<I, __int128>
+                   && !std::same_as<I, unsigned __int128>) || std::same_as<I, bool>) {
+        throw std::runtime_error("input dimension must have an integer type other than bool");
+    } else {
+        if constexpr (std::numeric_limits<I>::is_signed)
+            if (n < 0) throw std::runtime_error("input dimension must be between 0 and INT_MAX");
+        if constexpr (std::numeric_limits<I>::digits > std::numeric_limits<int>::digits)
+            if (n > static_cast<I>(std::numeric_limits<int>::max()))
+                throw std::runtime_error("input dimension must be between 0 and INT_MAX");
+        return static_cast<int>(n);
+    }
+}
+template<class T> std::vector<T> read_vec(int size) {
+    if (static_cast<std::size_t>(size) > std::vector<T>{}.max_size())
+        throw std::runtime_error("input vector exceeds max_size");
+    if (size == 0) return {};
+    std::vector<T> values;
+    values.reserve(size);
+    for (int i = 0; i < size; ++i) values.push_back(read<T>());
+    return values;
+}
+"""
+
+# Exact default-print behavior for the profile's scalar types and flat vectors.
+_PRINT = r"""struct PrintOptions {
+    std::string sep = " ";
+    std::string row_sep = "\n";
+    std::string end = "\n";
+    bool flush = false;
+};
+template<class T>
+void kuma_gen_write(const T& value, const PrintOptions&) {
+    if constexpr (std::is_same_v<T, bool>) {
+        std::cout << (value ? "true" : "false");
+    } else if constexpr (std::is_floating_point_v<T>) {
+        const auto previous_precision = std::cout.precision();
+        try {
+            std::cout << std::setprecision(std::numeric_limits<T>::max_digits10) << value;
+        } catch (...) {
+            std::cout.precision(previous_precision);
+            throw;
+        }
+        std::cout.precision(previous_precision);
+    } else {
+        std::cout << value;
+    }
+}
+template<class T>
+void kuma_gen_write(const std::vector<T>& values, const PrintOptions& options) {
+    bool first = true;
+    for (const auto& value : values) {
+        if (!first && !std::is_same_v<T, char>) std::cout << options.sep;
+        first = false;
+        if constexpr (std::is_same_v<T, bool>) kuma_gen_write(static_cast<bool>(value), options);
+        else kuma_gen_write(value, options);
+    }
+}
+template<class... Ts>
+void print(const PrintOptions& options, const Ts&... values) {
+    bool first = true;
+    auto emit = [&](const auto& value) {
+        if (!first) std::cout << options.sep;
+        first = false;
+        kuma_gen_write(value, options);
+    };
+    (emit(values), ...);
+    std::cout << options.end;
+    if (options.flush) std::cout.flush();
+}
+"""
+
+_STOCK_HEADER = re.compile(r'#[ \t]*include[ \t]+(?:<bits/stdc\+\+\.h>|"ac(?:_io)?\.hpp")[ \t]*')
+_SCALAR_INPUT_TYPES = {'i32', 'i64', 'll', 'f64', 'int', 'long long', 'double', 'bool', 'char',
+                       'str', 'string', 'std::string'}
+_LITERAL_TYPES = {'i32', 'i64', 'f64', 'bool', 'char', 'string', 'str'}
+
+
+def render_compact_runtime(parser, body, emitted_body, filename, compile_commands, editor_flags):
+    """Return a replacement header preamble, or None if not proven closed."""
+    from .compile_config import stock_cpp_flags
+
+    if (parser.stock_ac_header_line is None or not stock_cpp_flags(editor_flags)
+            or re.search(r'(?m)^[ \t]*%:|\?\?/|\\[ \t]*\n', parser.source)
+            or any(not _STOCK_HEADER.fullmatch(t.text) for t in parser.tokens
+                   if t.kind == 'CPP_DIRECTIVE')):
+        return None
+
+    names = set()
+
+    def simple_value(node):
+        if node.kind == 'name':
+            return node.value in names
+        if node.kind == 'literal':
+            return node.extra.get('type') in _LITERAL_TYPES
+        return False
+
+    allowed_helpers = set()
+    for statement in body:
+        if statement.kind == 'write' and all(simple_value(value) for value in statement.children):
+            continue
+        if statement.kind == 'exprstmt' and len(statement.children) == 1:
+            call, = statement.children
+            if (call.kind == 'call' and call.value == 'print' and call.value not in names
+                    and not call.extra.get('types') and not call.extra.get('kwargs')
+                    and all(simple_value(arg) for arg in call.children)):
+                allowed_helpers.update(('PrintOptions', 'print'))
+                continue
+        if (statement.kind != 'declare' or statement.extra.get('type')
+                or set(statement.extra) - {'type', 'name_tokens'} or len(statement.children) != 1
+                or not all(stock_cpp_identifier(name) for name in statement.value)):
+            return None
+        value, = statement.children
+        if value.kind == 'call' and value.value == 'input':
+            types = value.extra.get('types', ())
+            if (value.extra.get('kwargs') or len(types) > 1
+                    or any(type_ not in _SCALAR_INPUT_TYPES for type_ in types)
+                    or len(value.children) > 1 or not all(simple_value(arg) for arg in value.children)
+                    or (len(statement.value) != 1 and (types or value.children))):
+                return None
+            if value.children:
+                allowed_helpers.update(('read_vec', 'checked_input_dimension'))
+            else:
+                allowed_helpers.add('read')
+        elif len(statement.value) != 1 or not simple_value(value):
+            return None
+        names.update(statement.value)
+
+    # Cross-check the actual emitted surface, not source spellings. A change to
+    # any of the whitelisted lowerings must not silently demand another helper.
+    try:
+        tokens = [t for t in lex(emitted_body, cpp=True) if t.kind not in {'NEWLINE', 'EOF'}]
+    except KumaError:
+        return None
+    used_helpers = set()
+    for i, token in enumerate(tokens):
+        if token.kind == 'IDENT' and token.text == 'kuma_rt':
+            if (i + 2 >= len(tokens) or tokens[i + 1].text != '::'
+                    or tokens[i + 2].text not in allowed_helpers):
+                return None
+            used_helpers.add(tokens[i + 2].text)
+    if not stock_collection_preprocessing(parser, filename, compile_commands):
+        return None
+    return (COMPACT_RUNTIME_MARKER + '\nnamespace kuma_rt {\n' + _INIT
+            + (_READ if used_helpers & {'read', 'read_vec'} else '')
+            + (_VECTOR if 'read_vec' in used_helpers else '')
+            + (_PRINT if 'print' in used_helpers else '')
+            + '}\n')

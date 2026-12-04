@@ -31,6 +31,10 @@ _STOCK_ACL_ROOT_DIRS = frozenset({
 })
 
 
+def stock_package_root() -> Path:
+    return Path(__file__).resolve().parents[1]
+
+
 def _stock_acl_include_path(value):
     """Trust only the current package's unmodified, narrow ACL include root."""
     if value is None:
@@ -38,7 +42,7 @@ def _stock_acl_include_path(value):
     if not value or os.pathsep in value or not Path(value).is_absolute():
         return False
     try:
-        expected = Path(__file__).resolve().parents[1] / 'third_party' / 'ac-library'
+        expected = stock_package_root() / 'third_party' / 'ac-library'
         if expected.is_symlink() or expected.parent.is_symlink() or Path(value).resolve(strict=True) != expected:
             return False
         for entry in expected.iterdir():
