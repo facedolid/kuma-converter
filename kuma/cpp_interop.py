@@ -14,6 +14,7 @@ from .cpp_bodies import NativeBodies
 from .model import KumaError, Node, Token, safe_sorted_key, sorted_key_captures, safe_sorted_function, safe_sorted_function_chain, safe_value_call_signature
 from .parser import QUEUE_STACK, RELATIONAL_OPERATORS, VECTOR_INDEX_ARITIES, Parser, _BARE_CALLS, parse_interpolation
 from .power import CPP_POWER
+from .runtime import CPP_RECTANGLES
 from .pipelines import direct_owned_lazy_terminal_source, lower_mixed_lazy, mixed_lazy_chain
 
 
@@ -2926,6 +2927,7 @@ class CppEmitter:
         self.line_directives = True
         self.compact = False
         self.uses_power = False
+        self.uses_rectangles = False
         self.type_probe = False
         self.stock_string_split_join = False
         self.type_bindings = {}
@@ -3639,6 +3641,16 @@ class CppEmitter:
                 self.options(node, kw)
                 return f'({self.expr(node.children[0])})(' + ', '.join(self.expr(c, native=True) for c in node.children[1:]) + ')'
             if kind == 'call' and value == 'input': return self.input(node, expected)
+            if (kind == 'method' and value == 'rectangles' and not native
+                    and not node.extra.get('pointer') and len(node.children) == 1
+                    and not kw and not node.extra.get('types')):
+                self.uses_rectangles = True
+                value_code = self.expr(node.children[0])
+                return ('([]<class kuma_gen_G>(kuma_gen_G&& kuma_gen_grid) { '
+                        'if constexpr (requires { std::forward<kuma_gen_G>(kuma_gen_grid).rectangles(); }) '
+                        'return std::forward<kuma_gen_G>(kuma_gen_grid).rectangles(); '
+                        'else return ::kuma_rt::kuma_gen_make_rectangles('
+                        'std::forward<kuma_gen_G>(kuma_gen_grid)); } )(' + value_code + ')')
             if (kind in ('call', 'method') and value in ('sort', 'sorted') and not native and not self.type_probe
                     and not kw and len(node.children) == 3 and not node.extra.get('types')
                     and not node.extra.get('pointer')):
@@ -4095,7 +4107,7 @@ class CppEmitter:
                                    | _POSITIONS_METHODS | _SORTED_BY_METHODS | _BOUND_INDEX_METHODS
                                    | _WINDOW_EXTREMA_METHODS | _ORDERED_SUBSEQUENCE_METHODS | _PREDICATE_INDEX_METHODS | {'argsort', 'prefix_lis_query'}
                                    | {'get', 'contains', 'to_str', 'in_range', 'range_sum', 'combination_indices', 'combinations', 'next_greater_indices', 'next_smaller_indices', 'sum_by', 'group_by', 'count_by', 'sum_by_key', 'unique_stable', 'unique_by', 'partition_vec', 'pairwise', 'chunks'})
-            extension_members = extension_members | {'windows', 'at_wrap', 'count', 'expand_at', 'find_subgrid'}
+            extension_members = extension_members | {'rectangles', 'windows', 'at_wrap', 'count', 'expand_at', 'find_subgrid'}
             extension_members |= {'fold_left', 'fold_right', 'fold_left_first', 'fold_right_last',
                                   'fold_left_with_iter', 'fold_left_first_with_iter'}
 
@@ -9610,6 +9622,7 @@ def transpile_cpp(source: str, filename: str, *, emitter=None,
               + '\n'.join(directives) + '\n' + runtime
               + ''.join('#ifdef ' + name + '\n#error Kuma key function name is a macro: ' + name + '\n#endif\n' for name in sorted(emitter.sorted_key_used))
               + (CPP_POWER if emitter.uses_power else '')
+              + (CPP_RECTANGLES if emitter.uses_rectangles else '')
               + '\n'.join(definition for _, definition in aliases) + '\n'
               + ''.join('#ifdef ' + name + '\n#error Kuma generated key name is a macro: ' + name + '\n#endif\n' for name in sorted(emitter.pinned_key_names))
               + '\n'.join(emitter.pinned_key_definitions) + '\n')

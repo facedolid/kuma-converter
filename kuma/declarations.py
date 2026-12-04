@@ -267,6 +267,11 @@ class DeclarationSupport:
         from .compiler import (Value, graph_value_fields, GRAPH_RESULT_ACCESSORS, MATRIX_RESULT_TYPES,
                                graph_result_fields, matrix_result_fields)
         owner = self.expr(node.children[0])
+        if owner.type.name == "rectangle":
+            from .compiler import I64
+            if node.value not in ("top", "bottom", "left", "right") or node.extra.get("pointer"):
+                self.fail(f"rectangle の境界がありません: {node.value}", node)
+            return Value(f"static_cast<long long>(({owner.code}).{node.value})", I64)
         if owner.type.name == "graph":
             field = graph_value_fields(owner.type).get(node.value)
             if field is not None and not node.extra.get("pointer"):
