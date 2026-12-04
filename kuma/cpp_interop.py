@@ -3535,7 +3535,7 @@ class CppEmitter:
             forwardable = all(child.kind not in {'cpp_expr', 'ternary'} and
                               (child.kind != 'member' or child.extra.get('optional_collection_call'))
                               for child in node.children)
-            if value in ('+', '-', '*', '/') and not native and forwardable:
+            if value in ('+', '-', '*', '/') and not native and forwardable and not node.extra.get('kuma_proven_integer_index'):
                 from .compiler import emit_mixed_binary
                 return emit_mixed_binary(value, a, b, self.fresh, type_probe=self.type_probe)
             if value == '..':
@@ -4948,6 +4948,11 @@ class CppEmitter:
             pattern = node.extra['pattern']
             source = node.children[0]
             body = node.extra['body']
+            if node.extra.get('kuma_proven_input_edges_loop'):
+                limit = self.fresh('limit')
+                return (prefix + f'for (long long {item} = 0, {limit} = {self.expr(source.children[1])}; '
+                        f'{item} < {limit}; ++{item}) {{\n' + self.pattern(pattern, item)
+                        + '\n' + self.statements(body) + '\n}')
             if (pairwise := pairwise_view_operand(source)) is not None:
                 pair = str(flat_pair_pattern(pattern)).lower()
                 # Keep the operand in the C++23 range-initializer: temporary
@@ -9554,6 +9559,8 @@ def transpile_cpp(source: str, filename: str, *, emitter=None,
         explicit_init = _explicit_fast_io_at_entry(body)
     emitter.in_implicit_main = not has_main
     emitter.in_explicit_kuma_main = bool(mixed_main)
+    if emitter.compact and not has_main and not explicit_init and not preamble and not uses_adaptors:
+        render_compact_runtime(parser, body, None, filename, compile_commands, editor_flags, prepare=True)
     emitted_body = emitter.statements(body)
     emitter.in_explicit_kuma_main = False
     emitter.in_implicit_main = False
@@ -9722,37 +9729,229 @@ void print(const PrintOptions& options, const Ts&... values) {
 }
 """
 
-_STOCK_HEADER = re.compile(r'#[ \t]*include[ \t]+(?:<bits/stdc\+\+\.h>|"ac(?:_io)?\.hpp")[ \t]*')
+_STOCK_HEADER = re.compile(r'#[ \t]*include[ \t]+(?:<bits/stdc\+\+\.h>|"ac(?:_io|_graph|_math)?\.hpp")[ \t]*')
 _SCALAR_INPUT_TYPES = {'i32', 'i64', 'll', 'f64', 'int', 'long long', 'double', 'bool', 'char',
                        'str', 'string', 'std::string'}
 _LITERAL_TYPES = {'i32', 'i64', 'f64', 'bool', 'char', 'string', 'str'}
 
 
-def render_compact_runtime(parser, body, emitted_body, filename, compile_commands, editor_flags):
+# The stock graph functions remain ordinary C++ calls. These are result
+# shapes, not dependencies of the graph headers themselves.
+_GRAPH_FIELDS = {
+    'paths': {'dist', 'parent', 'parent_edge'},
+    'dfs': {'preorder', 'postorder', 'parent', 'parent_edge', 'depth',
+            'root', 'component', 'entry_time', 'exit_time', 'roots'},
+    'components': {'id'},
+    'bellman': {'dist', 'parent', 'parent_edge'},
+    'tree': {'parent', 'parent_edge', 'depth', 'order', 'subtree_size'},
+    'low_link': {'order', 'low', 'bridges', 'articulation_points'},
+    'spanning': {'edge_ids'},
+    'diameter': {'path'},
+}
+_GRAPH_SCALARS = {
+    'paths': {'inf'}, 'bellman': {'inf'}, 'spanning': {'cost', 'components'},
+    'diameter': {'from', 'to', 'distance'},
+}
+_GRAPH_CALLS = {
+    'bfs': (2, 'paths'), 'dijkstra': (2, 'paths'),
+    'zero_one_bfs': (2, 'paths'), 'dfs': (2, 'dfs'),
+    'dfs_forest': (1, 'dfs'), 'connected_components': (1, 'components'),
+    'strongly_connected_components': (1, 'components'),
+    'bellman_ford': (2, 'bellman'), 'tree_info': (1, 'tree'),
+    'low_link': (1, 'low_link'), 'kruskal': (1, 'spanning'),
+    'tree_diameter': (1, 'diameter'),
+}
+_GRAPH_RESULTS = frozenset({'graph', 'max_flow', 'min_cost_flow', 'flow_pair', 'directions', 'matrix_int', 'matrix_dynamic', 'dynamic', *_GRAPH_FIELDS})
+
+
+def _graph_value_kind(node, value_kind, names):
+    """Recognize only graph operations with stock, known result types."""
+    kind, name, children = node.kind, node.value, node.children
+    if node.extra.get('pointer') or node.extra.get('kwargs') or node.extra.get('types'):
+        return None
+    if kind == 'binary' and name in {'+', '-', '*'} and len(children) == 2:
+        if all(value_kind(c) == 'int' for c in children):
+            return 'int'
+    if kind == 'index' and len(children) == 2:
+        if value_kind(children[0]) == 'int_vector' and value_kind(children[1]) == 'int':
+            return 'int'
+    if kind == 'call' and name not in names:
+        args = tuple(map(value_kind, children))
+        if name in {'CheckedMaxFlow', 'CheckedMinCostFlow'} and args == ('int',):
+            return 'max_flow' if name == 'CheckedMaxFlow' else 'min_cost_flow'
+        if name == 'grid_bfs' and args == ('string_vector', 'int', 'int'):
+            return 'paths'
+        if name == 'grid_bfs' and args == ('string_vector', 'int', 'int', 'char', 'directions'):
+            return 'paths'
+        if name == 'grid_id' and args == ('int', 'int', 'int'):
+            return 'int'
+        if name in {'read_unweighted_graph', 'read_weighted_graph'}:
+            if args in {('int', 'int'), ('int', 'int', 'bool'), ('int', 'int', 'bool', 'int')}:
+                return 'graph'
+        if name in {'read_unweighted_tree', 'read_weighted_tree'} and args in {('int',), ('int', 'int')}:
+            return 'graph'
+        if name == 'tree_info' and args == ('graph', 'int'):
+            return 'tree'
+        if name in _GRAPH_CALLS:
+            arity, result = _GRAPH_CALLS[name]
+            if args == ('graph',) + ('int',) * (arity - 1):
+                return result
+    if kind in {'member', 'method'} and children:
+        receiver = value_kind(children[0])
+        args = tuple(map(value_kind, children[1:]))
+        if kind == 'member' and not args and name in _GRAPH_FIELDS.get(receiver, ()):
+            return 'int_vector'
+        if kind == 'member' and not args and name in _GRAPH_SCALARS.get(receiver, ()):
+            return 'int'
+        if kind == 'member' and receiver == 'flow_pair' and name in {'first', 'second'}:
+            return 'int'
+        if kind == 'method':
+            if receiver in {'max_flow', 'min_cost_flow'}:
+                if name == 'add_edge' and args == ('int',) * (3 if receiver == 'max_flow' else 4):
+                    return 'int'
+                if (name == 'flow' and (args == ('int', 'int', 'int')
+                                        or receiver == 'max_flow' and args == ('int', 'int'))):
+                    return 'int' if receiver == 'max_flow' else 'flow_pair'
+            if receiver == 'int_vector' and name == 'at' and args == ('int',):
+                return 'int'
+            if receiver in {'paths', 'dfs', 'bellman'} and args == ('int',):
+                if name == 'reachable':
+                    return 'bool'
+                if name == 'well_defined' and receiver == 'bellman':
+                    return 'bool'
+                if name == 'path_to' or (name == 'edge_path_to' and receiver != 'bellman'):
+                    return 'int_vector'
+            if receiver == 'spanning' and name == 'is_spanning_tree' and not args:
+                return 'bool'
+            if receiver == 'components':
+                if name == 'count' and not args:
+                    return 'int'
+                if name == 'same' and args == ('int', 'int'):
+                    return 'bool'
+    return None
+
+
+def render_compact_runtime(parser, body, emitted_body, filename, compile_commands, editor_flags, *, prepare=False):
     """Return a replacement header preamble, or None if not proven closed."""
     from .compile_config import stock_cpp_flags
 
-    if (parser.stock_ac_header_line is None or not stock_cpp_flags(editor_flags)
+    graph_header = any(
+        t.kind == 'CPP_DIRECTIVE' and re.fullmatch(r'#[ \t]*include[ \t]+"ac_graph\.hpp"[ \t]*', t.text)
+        for t in parser.tokens
+    )
+    if ((parser.stock_ac_header_line is None and not graph_header) or not stock_cpp_flags(editor_flags)
             or re.search(r'(?m)^[ \t]*%:|\?\?/|\\[ \t]*\n', parser.source)
             or any(not _STOCK_HEADER.fullmatch(t.text) for t in parser.tokens
                    if t.kind == 'CPP_DIRECTIVE')):
         return None
 
-    names = set()
+    names = {}
+    native_indices = []
+    native_loops = []
+    dynamic_used = False
+
+    def pure_integer(node):
+        if node.kind == 'name':
+            return names.get(node.value) == 'int'
+        if node.kind == 'literal':
+            return node.extra.get('type') in {'i32', 'i64'}
+        if node.kind == 'binary' and node.value in {'+', '-', '*'}:
+            if len(node.children) == 2 and all(pure_integer(c) for c in node.children):
+                native_indices.append(node)
+                return True
+        return False
+
+    def value_kind(node):
+        if node.kind == 'name':
+            return names.get(node.value)
+        matrix = node.extra.get('kuma_stock_matrix')
+        if matrix is not None and matrix.type.name == 'matrix':
+            if matrix.type.args[0].name in {'i32', 'i64'}:
+                return 'matrix_int'
+            if matrix.type.args[0].name == 'dynamic_modint' and getattr(parser, "allow_stock_dynamic_modint_matrix", False):
+                return 'matrix_dynamic'
+        if node.kind == 'method' and node.children:
+            receiver = value_kind(node.children[0])
+            args = tuple(map(value_kind, node.children[1:]))
+            if not node.extra.get('pointer') and not node.extra.get('kwargs'):
+                if receiver in {'matrix_int', 'matrix_dynamic'}:
+                    if node.value in {'row_count', 'column_count'} and not args:
+                        return 'int'
+                    if node.value == 'at' and args == ('int', 'int'):
+                        return 'int' if receiver == 'matrix_int' else 'dynamic'
+                if receiver == 'dynamic' and node.value == 'val' and not args:
+                    return 'int'
+        if node.kind == 'literal':
+            literal = node.extra.get('type')
+            if literal in _LITERAL_TYPES:
+                return 'int' if literal in {'i32', 'i64'} else literal
+        if graph_header and node.kind == 'array' and node.children:
+            if all(value_kind(child) in {'string', 'str'} for child in node.children):
+                return 'string_vector'
+            if all(child.kind == 'tuple' and len(child.children) == 2
+                   and all(part.kind == 'literal' and value_kind(part) == 'int'
+                           for part in child.children) for child in node.children):
+                return 'directions'
+        if (prepare and node.kind == 'index' and len(node.children) == 2
+                and value_kind(node.children[0]) == 'int_vector'):
+            pure_integer(node.children[1])
+        if graph_header:
+            return _graph_value_kind(node, value_kind, names)
+        return None
 
     def simple_value(node):
-        if node.kind == 'name':
-            return node.value in names
-        if node.kind == 'literal':
-            return node.extra.get('type') in _LITERAL_TYPES
-        return False
+        kind = value_kind(node)
+        return kind is not None and kind not in _GRAPH_RESULTS
 
     allowed_helpers = set()
     for statement in body:
         if statement.kind == 'write' and all(simple_value(value) for value in statement.children):
             continue
+        if statement.kind == 'for' and len(statement.children) == 1:
+            source, = statement.children
+            pattern = statement.extra.get('pattern')
+            loop_body = statement.extra.get('body', ())
+            if (pattern is not None and pattern.kind == 'bind_name'
+                    and stock_cpp_identifier(pattern.value) and pattern.value not in names
+                    and source.kind == 'binary' and source.value == '..' and len(source.children) == 2
+                    and source.children[0].kind == 'literal' and source.children[0].value == '0'
+                    and source.children[1].kind == 'name' and names.get(source.children[1].value) == 'int'
+                    and len(loop_body) == 2):
+                binding, edge = loop_body
+                value = binding.children[0] if binding.kind == 'declare' and len(binding.children) == 1 else None
+                match = (re.fullmatch(r'\s*([A-Za-z_][A-Za-z_0-9]*)\.add_edge\(([^()]*)\);\s*', edge.value)
+                         if edge.kind == 'cpp_stmt' else None)
+                if (value is not None and value.kind == 'call' and value.value == 'input'
+                        and not value.children and not value.extra.get('types') and not value.extra.get('kwargs')
+                        and not binding.extra.get('type') and match
+                        and names.get(match[1]) in {'max_flow', 'min_cost_flow'}
+                        and len(binding.value) == (3 if names[match[1]] == 'max_flow' else 4)
+                        and len(set(binding.value)) == len(binding.value)
+                        and all(stock_cpp_identifier(n) and n not in names and n != pattern.value for n in binding.value)
+                        and [arg.strip() for arg in match[2].split(',')] == binding.value):
+                    allowed_helpers.add('read')
+                    native_loops.append(statement)
+                    continue
+        if statement.kind == 'cpp_stmt':
+            match = re.fullmatch(r'\s*([A-Za-z_][A-Za-z_0-9]*)\.add_edge\(([^()]*)\);\s*', statement.value)
+            if match and names.get(match[1]) in {'max_flow', 'min_cost_flow'}:
+                args = [arg.strip() for arg in match[2].split(',')]
+                arity = 3 if names[match[1]] == 'max_flow' else 4
+                if (len(args) == arity and all(re.fullmatch(r'[0-9]+', arg)
+                                              or names.get(arg) == 'int' for arg in args)):
+                    continue
         if statement.kind == 'exprstmt' and len(statement.children) == 1:
             call, = statement.children
+            if (getattr(parser, "allow_stock_dynamic_modint_matrix", False) and call.kind == 'call'
+                    and re.fullmatch(r'set_mod\s*<\s*-?[0-9]+\s*>', call.value)
+                    and not call.extra.get('kwargs') and len(call.children) == 1
+                    and value_kind(call.children[0]) == 'int'):
+                dynamic_used = True
+                allowed_helpers.add('DynamicModint')
+                continue
+            if (call.kind == 'method' and call.value == 'add_edge'
+                    and value_kind(call) == 'int'):
+                continue
             if (call.kind == 'call' and call.value == 'print' and call.value not in names
                     and not call.extra.get('types') and not call.extra.get('kwargs')
                     and all(simple_value(arg) for arg in call.children)):
@@ -9772,11 +9971,27 @@ def render_compact_runtime(parser, body, emitted_body, filename, compile_command
                 return None
             if value.children:
                 allowed_helpers.update(('read_vec', 'checked_input_dimension'))
+                result = 'string_vector' if types and types[0] in {'str', 'string', 'std::string'} else 'vector'
             else:
                 allowed_helpers.add('read')
-        elif len(statement.value) != 1 or not simple_value(value):
+                type_ = types[0] if types else 'i64'
+                result = 'int' if type_ in {'int', 'long long', 'll', 'i32', 'i64'} else type_
+        elif len(statement.value) == 1 and (result := value_kind(value)) is not None:
+            if result == 'matrix_dynamic':
+                dynamic_used = True
+                allowed_helpers.update(('DynamicModint', 'validate_current_modints'))
+        else:
             return None
-        names.update(statement.value)
+        names.update((name, result) for name in statement.value)
+
+    if not stock_collection_preprocessing(parser, filename, compile_commands):
+        return None
+    if prepare:
+        for node in native_indices:
+            node.extra['kuma_proven_integer_index'] = True
+        for node in native_loops:
+            node.extra['kuma_proven_input_edges_loop'] = True
+        return True
 
     # Cross-check the actual emitted surface, not source spellings. A change to
     # any of the whitelisted lowerings must not silently demand another helper.
@@ -9791,7 +10006,7 @@ def render_compact_runtime(parser, body, emitted_body, filename, compile_command
                     or tokens[i + 2].text not in allowed_helpers):
                 return None
             used_helpers.add(tokens[i + 2].text)
-    if not stock_collection_preprocessing(parser, filename, compile_commands):
+    if dynamic_used:
         return None
     return (COMPACT_RUNTIME_MARKER + '\nnamespace kuma_rt {\n' + _INIT
             + (_READ if used_helpers & {'read', 'read_vec'} else '')
