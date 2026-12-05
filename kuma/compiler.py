@@ -2411,14 +2411,14 @@ class Compiler(DeclarationSupport):
         lines.append(f"return {result};")
         return Value("([&]() { " + " ".join(lines) + " }())", type_)
 
-    def tuple_index(self, sequence: Value, index: Value, node: Node) -> Value:
+    def tuple_index(self, sequence: Value, index: Value, node: Node, *, reference=False) -> Value:
         if index.type not in INTEGER or index.constant is None or not 0 <= index.constant < len(sequence.type.args):
             self.fail("タプルの添字は範囲内の整数定数にしてください", node)
         position = int(index.constant)
         target = sequence.type.args[position]
-        if self.observing and sequence.lvalue:
+        if (self.observing or reference) and sequence.lvalue:
             return Value(f"std::get<{position}>({sequence.code})", target,
-                         lvalue=True, origins=sequence.origins, readonly=True)
+                         lvalue=True, origins=sequence.origins, readonly=sequence.readonly or not reference)
         return self.ordered([sequence], target, lambda ns: f"std::get<{position}>({ns[0]})")
 
     def arrow_parameter_names(self, node: Node) -> list[str]:
@@ -2464,9 +2464,9 @@ class Compiler(DeclarationSupport):
         def statements(nodes: list[Node], local: set[str]) -> None:
             local = set(local)
             for stmt in nodes:
-                if stmt.kind == "declare":
+                if stmt.kind in ("declare", "ref_declare"):
                     visit(stmt.children[0], local)
-                    local.update(stmt.value)
+                    local.update(self.pattern_names(stmt.extra["pattern"]) if stmt.kind == "ref_declare" else stmt.value)
                 elif (stmt.kind == "assign" and stmt.value == "="
                       and stmt.children[0].kind == "name"
                       and stmt.children[0].value not in local
@@ -2527,7 +2527,7 @@ class Compiler(DeclarationSupport):
 
     def lower_function(self, function: Function, argument_types: list[Type], *, argument_values=None,
                        observe=False, observe_from=0, observe_to=None,
-                       lambda_capture="[&]", return_type=None) -> tuple[str, Type]:
+                       lambda_capture="[&]", return_type=None, reference_arguments=False) -> tuple[str, Type]:
         node, params = function.node, function.node.extra["params"]
         if len(params) != len(argument_types):
             self.fail(f"引数は {len(params)} 個必要です（指定は {len(argument_types)} 個）", node)
@@ -2549,12 +2549,21 @@ class Compiler(DeclarationSupport):
         self.return_types, self.loop_depth = [], 0
         self.active_functions.append(identity)
         try:
-            declarations = []
+            declarations, declarations_code = [], []
             patterns = arrow_patterns(node)
             for i, ((name, annotation), actual) in enumerate(zip(params, argument_types)):
                 observe_arg = observe and i >= observe_from and (observe_to is None or i < observe_to)
                 pattern = patterns.get(i)
                 if pattern:
+                    if pattern.extra.get("reference"):
+                        if not reference_arguments:
+                            self.fail("ref の分割引数を持つアローは直接呼び出してください", pattern, code="KUMA_BORROW")
+                        passed = argument_values[i]
+                        arg = self.fresh("arrow_ref")
+                        declarations.append(f"{'const auto&' if passed.readonly else 'auto&'} {arg}")
+                        declarations_code.append(self.bind_reference_pattern(
+                            pattern, actual, arg, readonly=passed.readonly, origins=passed.origins))
+                        continue
                     if len(self.binding_fields(actual)) != len(pattern.children):
                         self.fail("アロー関数の分割引数の名前と tuple・pair・Point の要素数を一致させてください", pattern)
                     arg = self.fresh("arrow_tuple")
@@ -2610,7 +2619,7 @@ class Compiler(DeclarationSupport):
                     self.fail(f"再帰関数は {return_type} を返してください", node)
             # A concrete owning return type prevents references/proxies escaping.
             return (lambda_capture + "(" + ", ".join(declarations) + ") -> " + result.cpp()
-                    + " {\n" + body + "\n}", result)
+                    + " {\n" + "\n".join([*declarations_code, body]) + "\n}", result)
         finally:
             self.active_functions.pop()
             self.scopes, self.return_types, self.loop_depth = old_scopes, old_returns, old_loop_depth
@@ -2706,6 +2715,79 @@ class Compiler(DeclarationSupport):
         for i, (child, field) in enumerate(zip(pattern.children, fields)):
             access = f"({code})[{i}]" if type_.name == "Point" else f"std::get<{i}>({code})"
             self.bind_pattern(child, field, access, readonly=readonly, origins=origins)
+
+    def reference_source(self, node: Node) -> Value:
+        """Accept only paths whose projections keep the owner's storage alive."""
+        if node.kind == "name":
+            value = self.expr(node)
+        elif node.kind in ("member", "index") and not node.extra.get("pointer"):
+            owner = self.reference_source(node.children[0])
+            if node.kind == "member":
+                stable = owner.type.name.startswith("record:") or owner.type.name in ("tuple", "pair")
+                if not stable:
+                    self.fail("ref のフィールド指定には構造体・pair・tupleを使ってください", node, code="KUMA_BORROW")
+                value = self.member(node, owner)
+            elif owner.type.name in ("pair", "tuple"):
+                index = self.expr(node.children[1])
+                value = self.tuple_index(owner, index, node, reference=True)
+            elif owner.type.name == "array":
+                receiver = Node("resolved_value", node.children[0].token, owner)
+                value = self.expr(Node("index", node.token, children=[receiver, node.children[1]]))
+            else:
+                self.fail("ref の添字指定には固定長配列・pair・tupleを使ってください", node, code="KUMA_BORROW")
+        else:
+            self.fail("ref の参照元には宣言済み変数か、そこからたどる固定の要素・フィールドを指定してください",
+                      node, code="KUMA_BORROW")
+        if not value.lvalue:
+            self.fail("ref の参照元には実体のある変数・要素・フィールドを指定してください", node, code="KUMA_BORROW")
+        return value
+
+    def bind_reference_pattern(self, pattern: Node, type_: Type, code: str, *,
+                               readonly=False, origins=None, map_entry=False) -> str:
+        if pattern.kind == "bind_name":
+            symbol = self.bind(pattern.value, type_, pattern)
+            symbol.readonly = readonly
+            if origins is not None:
+                symbol.origins = origins
+            return f"auto& {symbol.code} = {code};"
+        record = self.records.get(type_.name.removeprefix("record:")) if type_.name.startswith("record:") else None
+        if record is not None:
+            fields = [(field, f"({code}).kuma_field_{name}") for name, field, _ in record]
+        else:
+            if type_.name == "array":
+                extent = int(type_.args[1].name)
+                types = (type_.args[0],) * len(pattern.children) if extent == len(pattern.children) else ()
+            else:
+                types = self.binding_fields(type_)
+            fields = [(field, f"({code})[{i}]" if type_.name == "Point" else f"std::get<{i}>({code})")
+                      for i, field in enumerate(types)]
+        if len(fields) != len(pattern.children):
+            self.fail("ref の分割束縛は要素・フィールドの数と形に揃えてください", pattern, code="KUMA_BORROW")
+        return " ".join(self.bind_reference_pattern(child, field, access, origins=origins,
+                                                     readonly=readonly or (map_entry and i == 0))
+                        for i, (child, (field, access)) in enumerate(zip(pattern.children, fields)))
+
+    def reference_loop(self, node: Node, prefix: str) -> str:
+        source = self.reference_source(node.children[0])
+        kind = source.type.name
+        mapped = kind in ("dict", "multimap", *HASH_MAPS)
+        immutable = kind in ("set", "multiset", *HASH_SETS)
+        if not (mapped or immutable or kind in ("array", "vec", "deque", "list")):
+            self.fail("ref の範囲forには所有する配列・deque・list・set・dictを指定してください",
+                      node.children[0], code="KUMA_BORROW")
+        element = source.type.args[0] if kind == "deque" else self.iter_element(source.type, node)
+        item = self.fresh("ref_item")
+        self.scopes.append({})
+        self.loop_depth += 1
+        try:
+            bindings = self.bind_reference_pattern(node.extra["pattern"], element, item,
+                                                   readonly=source.readonly or immutable, map_entry=mapped)
+            with self.protect(source.origins):
+                body = "\n".join(self.stmt(stmt) for stmt in node.extra["body"])
+        finally:
+            self.loop_depth -= 1
+            self.scopes.pop()
+        return prefix + f"for (auto& {item} : {source.code}) {{\n{bindings}\n{body}\n}}"
 
     def iter_element(self, type_: Type, node: Node) -> Type:
         if type_.name == "matrix":
@@ -12681,6 +12763,12 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
                 return prefix + self.block(node.extra["body"])
             finally:
                 self.return_types, self.return_expected = saved_returns, saved_expected
+        if kind == "ref_declare":
+            value = self.reference_source(node.children[0])
+            root = self.fresh("ref_source")
+            bindings = self.bind_reference_pattern(node.extra["pattern"], value.type, root,
+                                                   readonly=value.readonly, origins=value.origins)
+            return prefix + f"auto& {root} = {value.code}; " + bindings
         if kind == "declare":
             names = node.value
             explicit = node.extra.get("type")
@@ -12930,6 +13018,8 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
             if kind == "if" and node.extra.get("else"):
                 result += " else " + self.block(node.extra["else"])
             return result
+        if kind == "for" and node.extra["pattern"].extra.get("reference"):
+            return self.reference_loop(node, prefix)
         if kind in ("rep", "for"):
             source_expr = node.children[0]
             pairwise = pairwise_view_operand(source_expr) if kind == "for" else None

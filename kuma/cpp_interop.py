@@ -554,7 +554,7 @@ class CppParser(InitializerSupport, Parser):
                     elif t.text == 'for' and square: sugar = True
                 sugar |= any(t.text in _BARE_CALLS and i + 1 < len(content) and content[i+1].text != '('
                              for i, t in enumerate(content))
-                sugar |= self.needs_native_shortcuts(content)
+                sugar |= self.needs_native_shortcuts(content) or self.has_reference_loop(content)
                 sugar |= self.ordering_call_needs_lowering(content)
                 is_main = name.text == 'main'
                 if not sugar:
@@ -655,10 +655,39 @@ class CppParser(InitializerSupport, Parser):
         return ((before.kind == 'IDENT' and after.kind == 'IDENT')
                 or (before.text == 'sizeof' and after.text == '('))
 
+    def reference_loop_header(self) -> Node | None:
+        """Check a mixed for header without consuming an ordinary C++ for."""
+        position, depth = self.position, self.group_depth
+        self.take()  # for
+        parens = bool(self.accept('('))
+        try:
+            if parens:
+                self.group_depth += 1
+                self.soft_newlines()
+            pattern = self.reference_pattern({':', ')'} if parens else {'in'}, diagnose_single=False)
+            if self.current.text == ')' and self.tokens[self.position + 1].text != 'in':
+                return None
+            return pattern
+        finally:
+            self.position, self.group_depth = position, depth
+
+    def has_reference_loop(self, tokens):
+        saved = self.position
+        try:
+            for token in tokens:
+                if token.text == 'for':
+                    self.position = self.native_token_indices[token]
+                    if self.reference_loop_header():
+                        return True
+            return False
+        finally:
+            self.position = saved
+
     def native_body_needs_lowering(self, tokens: list[Token]) -> bool:
         tokens = [t for t in tokens if t not in self.native_opaque_tokens]
         text = [t.text for t in tokens]
-        if any(t.text in {':=', '=>', '..', '**='} and not self.native_pack_ellipsis(t) for t in tokens):
+        if (any(t.text in {':=', '=>', '..', '**='} and not self.native_pack_ellipsis(t) for t in tokens)
+                or self.has_reference_loop(tokens)):
             return True
         if self.ordering_call_needs_lowering(tokens):
             return True
@@ -1621,6 +1650,20 @@ class CppParser(InitializerSupport, Parser):
         if self.record_depth:
             return super().statement()
         start = self.current
+        if start.text == 'ref':
+            # A complete ref declaration must reach the Kuma parser before
+            # C++ declaration heuristics try to interpret ref as a type.
+            position, depth = self.position, self.group_depth
+            if self.reference_pattern({':='}):
+                self.position, self.group_depth = position, depth
+                declaration = super().statement()
+                # The stock C++-type proofs must discard facts about bindings
+                # shadowed by these aliases, whose types come from C++.
+                declaration.kind = 'cpp_ref_declare'
+                from .compiler import Compiler
+                declaration.extra['local_input_declaration'] = (
+                    'input' in Compiler.pattern_names(declaration.extra['pattern']))
+                return declaration
         if (not self.depth and start.text == 'main' and self.position + 1 < len(self.tokens)
                 and self.tokens[self.position + 1].text == ':'):
             return self.parse_main_entry(start)
@@ -1758,6 +1801,13 @@ class CppParser(InitializerSupport, Parser):
             if native is not None:
                 return native
         # C++ range-for without the optional outer parentheses.
+        if start.text == 'for' and (reference := self.reference_loop_header()):
+            from .compiler import Compiler
+            self.local_input_scopes.append('input' in Compiler.pattern_names(reference))
+            try:
+                return super().statement()
+            finally:
+                self.local_input_scopes.pop()
         if start.text == 'for' and self.tokens[self.position + 1].text != '(':
             shorthand = self.cpp_range_for()
             if shorthand is not None:
@@ -3035,6 +3085,45 @@ class CppEmitter:
         if pattern.kind == 'bind_name':
             return f'const auto& {self.mark(pattern.value, pattern.token)} = {item};'
         return '\n'.join(self.pattern(child, f'std::get<{i}>({item})') for i, child in enumerate(pattern.children))
+
+    def reference_source(self, node, identifiers):
+        if node.kind == 'name' and re.fullmatch(r'[A-Za-z_]\w*', node.value, re.ASCII):
+            identifiers.add(node.value)
+            return self.expr(node)
+        if node.kind in ('member', 'index') and not node.extra.get('pointer'):
+            owner = self.reference_source(node.children[0], identifiers)
+            if node.kind == 'index':
+                index = self.expr(node.children[1])
+                return f'::kuma_rt::reference_binding_index_source({owner})[{index}]'
+            if not node.extra.get('optional_collection_call'):
+                identifiers.add(node.value)
+                parent = self.fresh('ref_owner')
+                field = f'{parent}.' + self.mark(node.value, node.token)
+                declared = f'decltype({parent}.{node.value})'
+                return (f'([](auto& {parent}) -> decltype(auto) {{ return '
+                        f'::kuma_rt::reference_binding_field<{declared}>({parent}, {field}); }}({owner}))')
+        self.fail(node, 'ref の参照元には宣言済み変数か、そこからたどる固定の要素・フィールドを指定してください')
+
+    def reference_pattern(self, pattern, item, identifiers):
+        if pattern.kind == 'bind_name':
+            identifiers.add(pattern.value)
+            return f'auto& {self.mark(pattern.value, pattern.token)} = {item};'
+        owner = self.fresh('ref_product')
+        parts = [self.fresh('ref_field') for _ in pattern.children]
+        header = (f'auto& {owner} = ::kuma_rt::reference_binding_product({item}); '
+                  f'auto& [{", ".join(parts)}] = {owner};')
+        bindings = [header]
+        for child, part in zip(pattern.children, parts):
+            field = f'::kuma_rt::reference_binding_field<decltype({part})>({owner}, {part})'
+            bindings.append(self.reference_pattern(child, field, identifiers))
+        return ' '.join(bindings)
+
+    @staticmethod
+    def reference_macro_guard(identifiers):
+        # A macro can replace an apparently stable identifier with a transient
+        # projection. Check at the actual preprocessing site, including headers.
+        test = ' || '.join(f'defined({name})' for name in sorted(identifiers))
+        return f'\n#if {test}\n#error ref binding requires identifiers free of C++ macros\n#endif\n'
 
     def window_pattern(self, pattern, item, arity):
         if not arity:
@@ -4789,6 +4878,11 @@ class CppEmitter:
                 self.in_implicit_main = previous
             return prefix + self.mark(node.value, node.token) + ' {\n' + body + '\n}'
         if kind == 'cpp_binding': return prefix + node.value + ' = ' + self.expr(node.children[0]) + ';'
+        if kind == 'cpp_ref_declare':
+            identifiers = set()
+            source = self.reference_source(node.children[0], identifiers)
+            binding = self.reference_pattern(node.extra['pattern'], source, identifiers)
+            return self.reference_macro_guard(identifiers) + prefix + binding
         if kind == 'declare':
             names = node.value
             annotation = node.extra.get('kuma_fixed_decl_type', node.extra.get('type'))
@@ -4975,6 +5069,13 @@ class CppEmitter:
             pattern = node.extra['pattern']
             source = node.children[0]
             body = node.extra['body']
+            if pattern.extra.get('reference'):
+                identifiers = set()
+                iterable = self.reference_source(source, identifiers)
+                binding = self.reference_pattern(pattern, item, identifiers)
+                guard = self.reference_macro_guard(identifiers)
+                return (guard + prefix + f'for (auto& {item} : ::kuma_rt::reference_binding_range({iterable})) {{ {binding}\n'
+                        + self.statements(body) + '\n}')
             if node.extra.get('kuma_proven_input_edges_loop'):
                 limit = self.fresh('limit')
                 return (prefix + f'for (long long {item} = 0, {limit} = {self.expr(source.children[1])}; '

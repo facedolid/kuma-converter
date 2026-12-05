@@ -293,6 +293,13 @@ class Parser:
         if start.text in {"function", "struct", "class", "namespace", "using", "template"}:
             raise KumaError("通常関数・独自型・C++ 宣言は現時点では未対応です", start)
 
+        if reference := self.reference_pattern({":="}):
+            self.expect(":=")
+            self.newlines()
+            value = self.rhs()
+            self.end_statement()
+            return Node("ref_declare", start, children=[value], extra={"pattern": reference})
+
         # A short declaration can bind several names, but is never an assignment.
         position = self.position
         if start.kind == "IDENT":
@@ -525,8 +532,34 @@ class Parser:
             raise
         return Node("rep", start, name.text, [count], {"body": body})
 
+    def reference_pattern(self, terminators: set[str], *, diagnose_single=True) -> Node | None:
+        """Recognize the contextual prefix only before a complete binding head."""
+        start = self.current
+        if start.text != "ref":
+            return None
+        following = self.tokens[self.position + 1]
+        if following.kind != "IDENT" and following.text not in {"(", "["}:
+            return None
+        position, depth = self.position, self.group_depth
+        self.take()
+        try:
+            pattern = self.binding_pattern()
+        except KumaError:
+            self.position, self.group_depth = position, depth
+            return None
+        if self.current.text not in terminators:
+            self.position, self.group_depth = position, depth
+            return None
+        if pattern.kind != "bind_tuple":
+            if diagnose_single:
+                raise KumaError("ref の分割束縛には名前を2つ以上指定してください", start, code="KUMA_BORROW")
+            self.position, self.group_depth = position, depth
+            return None
+        pattern.extra["reference"] = True
+        return pattern
+
     def binding_pattern(self) -> Node:
-        """Names or recursively nested tuple patterns; no reference bindings."""
+        """Names or recursively nested tuple patterns."""
         self.soft_newlines()
         start = self.current
         if self.current.text in {"(", "["}:
@@ -573,7 +606,10 @@ class Parser:
                 declared_type = self.type_name()
                 if declared_type == "auto":
                     declared_type = None
-            pattern = self.binding_pattern()
+            reference = self.reference_pattern({":", ")"})
+            if reference and declared_type:
+                raise KumaError("ref の範囲forでは要素型の注釈を省いてください", reference.token, code="KUMA_BORROW")
+            pattern = reference or self.binding_pattern()
             self.soft_newlines()
             if self.accept(":"):
                 self.newlines()
@@ -589,7 +625,7 @@ class Parser:
                 self.expect("in")
                 iterable = self.for_iterable()
         else:
-            pattern = self.binding_pattern()
+            pattern = self.reference_pattern({"in"}) or self.binding_pattern()
             self.expect("in", "範囲forは for x in iterable と書いてください")
             iterable = self.for_iterable()
         return Node("for", start, pattern.value, [iterable],
@@ -1278,6 +1314,15 @@ class Parser:
     def arrow_binding_parameter(self) -> Node | None:
         """Distinguish a binding pattern from a tuple type followed by a name."""
         token = self.current
+        if token.text == "ref" and self.tokens[self.position + 1].text == "(":
+            if self.cpp:
+                raise KumaError("混在モードのアロー分割引数に ref は使えません", token, code="KUMA_BORROW")
+            self.take()
+            pattern = self.arrow_binding_parameter()
+            if pattern is None:
+                raise KumaError("ref のアロー引数は ref (x, y) と書いてください", token, code="KUMA_BORROW")
+            pattern.extra["reference"] = True
+            return pattern
         if token.text == "[":
             raise KumaError("分割引数は ((f, s)) => ... と書いてください", token)
         if token.text != "(":
@@ -1355,6 +1400,8 @@ class Parser:
             token = self.take()
             self.soft_newlines()
             if token.text == "for":
+                if reference := self.reference_pattern({"in"}):
+                    raise KumaError("内包表記の分割束縛に ref は使えません", reference.token, code="KUMA_BORROW")
                 pattern = self.binding_pattern()
                 self.expect("in", "内包表記は for x in iterable と書いてください")
                 iterable = self.expression()

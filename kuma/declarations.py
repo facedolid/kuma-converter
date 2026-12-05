@@ -263,10 +263,10 @@ class DeclarationSupport:
         target = Type('record:' + node.value)
         return self.ordered(values, target, lambda ns: target.cpp() + '{' + ', '.join(ns) + '}')
 
-    def member(self, node):
+    def member(self, node, owner=None):
         from .compiler import (Value, graph_value_fields, GRAPH_RESULT_ACCESSORS, MATRIX_RESULT_TYPES,
                                graph_result_fields, matrix_result_fields)
-        owner = self.expr(node.children[0])
+        owner = self.expr(node.children[0]) if owner is None else owner
         # Point accessors are read-only; the shorthand shares the checks
         # and copy semantics of the explicit call.
         if owner.type.name == "Point" and node.value in ("x", "y", "z", "size"):
@@ -350,17 +350,23 @@ class DeclarationSupport:
 
     def invoke(self, callee, arguments, node):
         from .compiler import FUNCTION, LAZY_SEGMENT_TREE, Value, VOID
+        from .model import arrow_patterns
         if not callee.function:
             self.fail('呼び出し先は関数にしてください', node)
         params = callee.function.node.extra['params']
+        patterns = arrow_patterns(callee.function.node)
         if len(params) != len(arguments):
             self.fail(f'引数は{len(params)}個必要です', node)
         values, modes = [], []
         borrowed, mutable = frozenset(), frozenset()
-        for argument, (_, annotation) in zip(arguments, params):
+        for i, (argument, (_, annotation)) in enumerate(zip(arguments, params)):
+            pattern = patterns.get(i)
+            reference = pattern is not None and pattern.extra.get('reference')
             expected, mode = self.parameter(annotation, None, node) if annotation else (None, 'value')
             with self.protect(borrowed):
-                value = self.expr(argument, expected)
+                value = self.reference_source(argument) if reference else self.expr(argument, expected)
+            if reference:
+                expected, mode = value.type, 'const' if value.readonly else 'ref'
             if value.type == FUNCTION:
                 if annotation:
                     self.fail('型注釈付きの引数には関数値を渡せません', argument)
@@ -393,7 +399,8 @@ class DeclarationSupport:
             modes.append(mode)
         const_roots = frozenset().union(*(v.origins for v, m in zip(values, modes) if m == 'const'))
         with self.protect(const_roots):
-            code, result = self.lower_function(callee.function, [v.type for v in values], argument_values=values)
+            code, result = self.lower_function(callee.function, [v.type for v in values], argument_values=values,
+                                               reference_arguments=True)
         names, statements = [], []
         for value, mode in zip(values, modes):
             if value.type == FUNCTION:
