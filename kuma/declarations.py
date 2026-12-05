@@ -267,6 +267,12 @@ class DeclarationSupport:
         from .compiler import (Value, graph_value_fields, GRAPH_RESULT_ACCESSORS, MATRIX_RESULT_TYPES,
                                graph_result_fields, matrix_result_fields)
         owner = self.expr(node.children[0])
+        # Point accessors are read-only; the shorthand shares the checks
+        # and copy semantics of the explicit call.
+        if owner.type.name == "Point" and node.value in ("x", "y", "z", "size"):
+            from .model import Node
+            receiver = Node("resolved_value", node.children[0].token, owner)
+            return self.expr(Node("method", node.token, node.value, [receiver], node.extra))
         if owner.type.name == "rectangle":
             from .compiler import I64
             if node.value not in ("top", "bottom", "left", "right") or node.extra.get("pointer"):

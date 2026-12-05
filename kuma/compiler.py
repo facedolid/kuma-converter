@@ -54,6 +54,7 @@ class Type:
             arguments = ", ".join(t.cpp() for t in self.args)
             return f"::kuma_rt::{RECURSIVE_CPP_TYPES[self.name]}<{arguments}>"
         scalar = {"i64": "long long", "i32": "int", "f64": "double",
+                  **EXTENDED_NUMERIC_CPP,
                   "random_engine": "std::mt19937_64",
                   "string": "std::string", "bool": "bool", "char": "char",
                   "void": "void", "range": "kuma_rt::Range", "union_find": "::UnionFind",
@@ -202,6 +203,8 @@ class Type:
             return f"std::array<{self.args[0].cpp()}, {self.args[1].name}>"
         if self.name == "matrix":
             return f"::Matrix<{self.args[0].cpp()}>"
+        if self.name == "Point":
+            return f"::Point<{self.args[0].cpp()}, {self.args[1].name}>"
         if self.name == "descending_integral_key":
             return f"ac::descending_integral_key<{self.args[0].cpp()}>"
         if self.name in QUEUE_STACK:
@@ -226,6 +229,12 @@ I64, I32, F64 = Type("i64"), Type("i32"), Type("f64")
 BOOL, CHAR, STRING, VOID = map(Type, ("bool", "char", "string", "void"))
 FUNCTION = Type("function")
 INTEGER = (I32, I64)
+I128, U32, U64, U128, LD = map(Type, ("i128", "u32", "u64", "u128", "ld"))
+UNSIGNED_INTEGER = (U32, U64)
+INTEGER_TYPES = (*INTEGER, I128, *UNSIGNED_INTEGER, U128)
+EXTENDED_NUMERIC_CPP = {"i128": "__int128", "u32": "unsigned int", "u64": "unsigned long long",
+                       "u128": "unsigned __int128", "ld": "long double"}
+
 MATRIX_RESULT_TYPES = frozenset({"gauss_jordan_result", "shaped_gauss_jordan_result", "linear_system_result"})
 
 
@@ -507,11 +516,17 @@ PRIME_GROUP_CALLS = frozenset({"multiplicative_order_prime", "primitive_root_pri
 DIVISOR_CALLS = frozenset({"divisors", "divisor_count", "divisor_sum", "euler_phi"})
 DAG_ANALYSIS_CALLS = frozenset({"condensation_graph", "grundy_dag"})
 GRAPH_OPTIONAL_QUERIES = frozenset({"bipartite_coloring", "topological_sort"})
-GRID_CONVERSIONS = frozenset({"grid_id", "grid_rc", "graph_from_grid", "grid_passable", "grid_from_graph"})
+GRID_CONVERSIONS = frozenset({"make_point", "asin_deg", "acos_deg", "atan_deg", "atan2_deg", "to_rad", "to_deg", "sin_deg", "cos_deg", "tan_deg", "argument", "argument_deg", "oriented_angle", "oriented_angle_deg", "angle_between", "angle_between_deg", "make_vec", "point_line_distance", "point_segment_distance", "vector_norm", "vector_norm_squared", "manhattan_distance", "euclidean_distance", "euclidean_distance_squared", "dot_product", "cross_product2d", "cross_product3d", "direction_map4_grid", "directions4", "directions4_grid", "grid_id", "grid_rc", "graph_from_grid", "grid_passable", "grid_from_graph"})
 RECTANGLE_CALLS = frozenset({"for_rect", "fill_rect", "any_rect", "all_rect", "count_rect",
                              "in_grid", "out_grid", "grid_bounds_if"})
 GRID_COPY_CALLS = frozenset({"transpose", "rotate90", "rotate90_left", "rotate180", "diagonal", "anti_diagonal"})
-GRID_DIRECTION_CONSTANTS = ("kGrid4", "kGrid8")
+LEGACY_GRID_OFFSETS = {
+    "dx4": (1, 0, -1, 0),
+    "dy4": (0, 1, 0, -1),
+    "dx8": (1, 1, 0, -1, -1, -1, 0, 1),
+    "dy8": (0, 1, 1, 1, 0, -1, -1, -1),
+}
+GRID_DIRECTION_CONSTANTS = ("kGrid4", "kGrid8", *LEGACY_GRID_OFFSETS)
 GRAPH_CONVERSIONS = frozenset({"graph", "graph_from_edges", "to_graph", "to_edge_list", "to_adjacency_list"})
 GRAPH_READ_CALLS = frozenset({"read_unweighted_graph", "read_weighted_graph", "read_unweighted_tree", "read_weighted_tree"})
 SHAPED_INPUT_ALIASES = {
@@ -575,7 +590,7 @@ BUILTINS = {
     "is_tree",
     *DAG_ANALYSIS_CALLS,
     *GRAPH_OPTIONAL_QUERIES,
-    *GRID_CONVERSIONS,
+    *GRID_CONVERSIONS, *EXTENDED_NUMERIC_CPP, "has_index",
     *INPUT_ALIASES,
     *OUTPUT_ALIASES,
     *RECURSION_FACTORIES,
@@ -721,6 +736,21 @@ def parse_type(text: str, token: Token, *, records=None, allow_owned_heaps=False
             width = bitset_width(tokens[pos], token)
             pos += 2
             return Type("bitset", (Type(width),))
+        if close == ">" and name in ("Point", "Point2", "Point3") and not (records and name in records):
+            element = one()
+            if name == "Point":
+                if pos + 2 >= len(tokens) or tokens[pos] != "," or tokens[pos + 2] != ">":
+                    raise KumaError("型は Point<T,N> と書いてください", token)
+                extent = tokens[pos + 1].lstrip("0")
+                pos += 2
+            else:
+                extent = name[-1]
+                if pos >= len(tokens) or tokens[pos] != ">":
+                    raise KumaError(f"型は {name}<T> と書いてください", token)
+            if element not in (*INTEGER_TYPES, F64, LD) or extent not in ("2", "3"):
+                raise KumaError("Point の型には数値型と次元2または3を指定してください", token)
+            pos += 1
+            return Type("Point", (element, Type(extent)))
         if close == ">" and name == "array":
             element = one()
             if element == VOID or pos + 2 >= len(tokens) or tokens[pos] != "," or tokens[pos + 2] != ">":
@@ -867,7 +897,7 @@ def parse_type(text: str, token: Token, *, records=None, allow_owned_heaps=False
             return Type("dfs_result")
         if not args and name in FIXED_MODINTS:
             return FIXED_MODINTS[name]
-        if not args and name in {"i64", "i32", "f64", "bool", "char", "string", "void"}:
+        if not args and name in {"i64", "i32", "f64", "bool", "char", "string", "void", *EXTENDED_NUMERIC_CPP}:
             return Type(name)
         raise KumaError(f"現在は未対応の型です: {text}", token)
 
@@ -1543,6 +1573,8 @@ class Compiler(DeclarationSupport):
         self.uses_acl_scc_graph = False
         self.uses_acl_max_flow = False
         self.uses_acl_min_cost_flow = False
+        self.uses_point = False
+        self.point_projection_helper = None
         self.uses_graph = False
         self.uses_acl_floor_sum = False
         self.uses_math = False
@@ -1580,6 +1612,8 @@ class Compiler(DeclarationSupport):
                 self.uses_exact_sum = True
             if current.name in EXTRA_ASSOCIATIVE_TYPES:
                 self.check_extra_associative_key(current.name, current.args[0], Node("type", token))
+            if current.name in ("set", "dict") and self.has_noninteger_point(current.args[0]):
+                raise KumaError("辞書・集合のキーにする Point の座標は整数にしてください", token)
             if current.name == "setpq" and not self.ordered_owned_type_supported(current.args[0]):
                 raise KumaError("setpq の要素型には比較できる所有値を使ってください", token)
             if current.name == "coordinate_compressor" and not self.ordered_owned_type_supported(current.args[0]):
@@ -1596,6 +1630,8 @@ class Compiler(DeclarationSupport):
             for child in current.args:
                 validate_heap_type(child)
         validate_heap_type(type_)
+        if self.has_type(type_, "Point"):
+            self.uses_point = True
         if any(self.has_type(type_, name) for name in ("coordinate_compressor", "sparse_table", RANGE_MIN_STATIC)):
             self.uses_algo = True
         if any(self.has_type(type_, name) for name in WAVELET_MATRICES):
@@ -1761,6 +1797,12 @@ class Compiler(DeclarationSupport):
             return value
         if value.type == I32 and target == I64:
             return Value(f"static_cast<long long>({value.code})", I64, constant=value.constant)
+        if target == LD and value.type in (*INTEGER_TYPES, F64):
+            return Value(f"static_cast<long double>({value.code})", LD, constant=value.constant)
+        if (target == I128 and value.type in INTEGER
+                or target == U64 and value.type == U32
+                or target == U128 and value.type in UNSIGNED_INTEGER):
+            return Value(f"static_cast<{target.cpp()}>({value.code})", target, constant=value.constant)
         if value.type in INTEGER and target == F64:
             return Value(f"static_cast<double>({value.code})", F64, constant=value.constant)
         if value.type == I64 and target == I32 and value.constant is not None:
@@ -1867,6 +1909,10 @@ class Compiler(DeclarationSupport):
             return self.interpolated_string(node)
         if kind == "name":
             if node.value in GRID_DIRECTION_CONSTANTS and not any(node.value in scope for scope in self.scopes):
+                if node.value in LEGACY_GRID_OFFSETS:
+                    values = LEGACY_GRID_OFFSETS[node.value]
+                    offsets = Type("array", (I32, Type(str(len(values)))))
+                    return Value(f"{offsets.cpp()}{{{', '.join(map(str, values))}}}", offsets)
                 self.uses_graph = True
                 offsets = Type("vec", (Type("pair", (I32, I32)),))
                 code = f"{offsets.cpp()}(::{node.value}.begin(), ::{node.value}.end())"
@@ -1904,6 +1950,8 @@ class Compiler(DeclarationSupport):
                 if number == 2**63:
                     return Value("(-9223372036854775807LL - 1LL)", I64, constant=-(2**63))
             val = self.expr(child)
+            if val.type.name in ("Point", "pair", "tuple", "array", "vec") and node.value in ("+", "-"):
+                return self.coordinate_unary(val, node)
             if val.type.name == "matrix" and node.value == "-":
                 element = val.type.args[0]
                 return self.matrix_binary(val, Value(f"static_cast<{element.cpp()}>(-1)", element), "*", node)
@@ -1914,6 +1962,8 @@ class Compiler(DeclarationSupport):
                 return Value(f"(!({val.code}))", BOOL)
             if val.type.name == "bitset" and node.value == "~":
                 return Value(f"(~{val.code})", val.type)
+            if val.type == LD and node.value in ("+", "-"):
+                return Value(f"({node.value}({val.code}))", LD)
             if val.type not in NUMBER or (node.value == "~" and val.type not in INTEGER):
                 self.fail("この単項演算子に対応しない型です", node)
             constant = val.constant
@@ -1941,6 +1991,10 @@ class Compiler(DeclarationSupport):
             right = self.expr(rhs, expected_column)
             if left.type.name in RECURSIVE_CPP_TYPES or right.type.name in RECURSIVE_CPP_TYPES:
                 self.fail("再帰関数に演算子は使えません", node)
+            if op in ("+", "-", "*", "/") and any(
+                    value.type.name.startswith("record:") for value in (left, right)):
+                self.fail(f"純Kumaの構造体には演算子 {op} を定義できません", node,
+                          hint="構造体を受け取る名前付き関数を定義して呼び出してください。")
             if "matrix" in (left.type.name, right.type.name):
                 if op in ("+", "-", "*", "/"):
                     return self.matrix_binary(left, right, op, node)
@@ -1953,6 +2007,39 @@ class Compiler(DeclarationSupport):
                 self.condition(left, node)
                 self.condition(right, node)
                 return Value(f"(({left.code}) {op} ({right.code}))", BOOL)
+            if op in ("==", "!=", "<", "<=", ">", ">=") and "Point" in (left.type.name, right.type.name):
+                if (left.type.name != right.type.name or left.type.args[1] != right.type.args[1]):
+                    self.fail("Point の比較には同じ次元の Point を指定してください", node)
+                a, b = left.type.args[0], right.type.args[0]
+                exact_categories = ((*INTEGER, I128), (*UNSIGNED_INTEGER, U128), (F64, LD))
+                if not any(a in category and b in category for category in exact_categories):
+                    self.fail("Point の比較では符号付き整数・符号なし整数・実数を混ぜないでください", node)
+                return self.ordered([left, right], BOOL, lambda ns: f"({ns[0]} {op} {ns[1]})", snapshot=True)
+            if op in ("+", "-", "*", "/") and "array" in (left.type.name, right.type.name):
+                return self.fixed_array_binary(left, right, op, node)
+            if op in ("+", "-", "*", "/") and any(
+                    value.type.name in ("pair", "tuple", "Point") for value in (left, right)):
+                return self.coordinate_binary(left, right, op, node)
+            if any(t.name in EXTENDED_NUMERIC_CPP for t in (left.type, right.type)):
+                if op not in ("+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">="):
+                    self.fail(f"演算 {op} に {left.type} と {right.type} は使えません", node)
+                result = self.common_type([left.type, right.type], node)
+                values = [self.coerce(value, result, node) for value in (left, right)]
+                if op in ("==", "!=", "<", "<=", ">", ">="):
+                    return self.ordered(values, BOOL, lambda ns: f"({ns[0]} {op} {ns[1]})", snapshot=True)
+                if result == LD:
+                    return self.ordered(values, result, lambda ns: f"({ns[0]} {op} {ns[1]})", snapshot=True)
+                def arithmetic(ns):
+                    a, b = ns
+                    error = 'throw std::overflow_error("integer arithmetic out of range");'
+                    if op == "/":
+                        overflow = (f" || ({a} == std::numeric_limits<{result.cpp()}>::min() && {b} == -1)"
+                                    if result == I128 else "")
+                        return f"([&]() {{ if ({b} == 0{overflow}) {error} return {a} / {b}; }}())"
+                    routine = {"+": "add", "-": "sub", "*": "mul"}[op]
+                    return (f"([&]() {{ {result.cpp()} out; if (__builtin_{routine}_overflow({a}, {b}, &out)) "
+                            f"{error} return out; }}())")
+                return self.ordered(values, result, arithmetic, snapshot=True)
             if op == "**":
                 self.uses_power = True
                 if left.type not in NUMBER or right.type not in NUMBER:
@@ -2178,20 +2265,55 @@ class Compiler(DeclarationSupport):
                 # when the view appears on the left of a subscript.
                 return self.ordered([sequence, index], target, lambda ns:
                                     f"static_cast<{target.cpp()}>(kuma_rt::checked_index({ns[0]}, {ns[1]}))", borrow=True)
-            if sequence.type.name not in ("vec", "array", "string", "deque") or index.type not in INTEGER:
-                self.fail("添字には配列・固定長配列・文字列・deque と整数を使ってください", node,
+            if sequence.type.name not in ("vec", "array", "string", "deque", "Point") or index.type not in (INTEGER_TYPES if sequence.type.name == "Point" else INTEGER):
+                self.fail("添字には配列・固定長配列・文字列・deque・Point と整数を使ってください", node,
                           hint=f"添字を付ける対象の型は {sequence.type}、添字の型は {index.type} です。")
             target = CHAR if sequence.type == STRING else sequence.type.args[0]
             seqname, idxname = self.fresh(), self.fresh()
             # A temporary container must yield an owning element, not a dangling reference.
             ret = "decltype(auto)" if sequence.lvalue else target.cpp()
+            guard = ""
+            if sequence.type.name == "Point":
+                guard = (f'if (static_cast<unsigned __int128>({idxname}) >= {seqname}.size()) '
+                         'throw std::out_of_range("Point index out of range"); ')
             code = (f"([&]() -> {ret} {{ auto&& {seqname} = {sequence.code}; "
-                    f"auto {idxname} = {index.code}; return kuma_rt::checked_index({seqname}, {idxname}); }}())")
+                    f"auto {idxname} = {index.code}; {guard}return kuma_rt::checked_index({seqname}, {idxname}); }}())")
             return Value(code, target, lvalue=sequence.lvalue,
                          origins=sequence.origins if sequence.lvalue else frozenset(),
                          readonly=sequence.readonly)
         if kind == "call_spread":
             return self.call_spread(node)
+        if kind == "method" and node.value in ("x", "y", "z", "size", "empty", "at", "rot90_right", "rot90_left") and node.children:
+            owner = self.expr(node.children[0])
+            if owner.type.name == "Point":
+                method = node.value
+                arity = 2 if method == "at" else 1
+                if len(node.children) != arity or any(node.extra.get(k) for k in ("kwargs", "types", "pointer")):
+                    self.fail(f"Point.{method} の引数を確認してください", node)
+                scalar, extent = owner.type.args
+                if method == "at":
+                    receiver = Node("resolved_value", node.token, owner)
+                    return self.expr(Node("index", node.token, None, [receiver, node.children[1]]))
+                if method == "size":
+                    return Value(f"static_cast<long long>(({owner.code}).size())", I64)
+                if method == "empty":
+                    return Value(f"(({owner.code}).empty())", BOOL)
+                if method in ("rot90_right", "rot90_left"):
+                    if extent.name != "2":
+                        self.fail("90度回転には2次元の Point が必要です", node)
+                    if scalar in (*UNSIGNED_INTEGER, U128):
+                        self.fail("90度回転には符号付き整数または実数の Point が必要です", node)
+                    def rotate(names):
+                        point = names[0]
+                        axis = "x" if method == "rot90_right" else "y"
+                        guard = (f'if ({point}.{axis}() == std::numeric_limits<{scalar.cpp()}>::min()) '
+                                 'throw std::overflow_error("Point rotation out of range"); '
+                                 if scalar in (*INTEGER, I128) else "")
+                        return f"([&]() {{ {guard}return {point}.{method}(); }}())"
+                    return self.ordered([owner], owner.type, rotate, snapshot=True)
+                if "xyz".index(method) >= int(extent.name):
+                    self.fail(f"{owner.type} に {method} 座標はありません", node)
+                return Value(f"static_cast<{scalar.cpp()}>(({owner.code}).{method}())", scalar)
         if kind in ("call", "method"):
             return self.call(node, expected)
         self.fail(f"現在は未対応の式です: {kind}", node)
@@ -2332,6 +2454,8 @@ class Compiler(DeclarationSupport):
             if name in local or (callee and (name in BUILTINS or name in self.records) and not ((name == LAZY_SEGMENT_TREE or name in ORDERED_SUBSEQUENCES or name in SET_ALGEBRA or name in EXACT_DP_CALLS or name in FUNCTIONAL_GRAPH_TYPES or name in GRAPH_SHORTEST_PATHS or name in TREE_QUERY_TYPES or name in MATRIX_CALLS or name in AXIS_REDUCTIONS or name in INTEGER_FOLDS or name in CORE_ALGORITHM_CALLS or name in MODULAR_CALLS or name in ("recurrence", "between", "all_equal", "any_equal", "product") or name in COLLECT_CALLS or name in RANDOM_SEQUENCE_CALLS or name in REORDER_CALLS or name in MATCH_UPDATE_CALLS or name in TEXT_CALLS or name in FILL_CALLS or name in NUMBER_HELPER_CALLS or name in ADJACENT_CALLS or name in RANGE_EXTREMA_CALLS or name in UNARY_PREDICATE_CALLS or name == "all_unique" or name == "fill_range" or name in STATISTIC_CALLS or name in NESTED_REDUCTION_CALLS or name in PAIR_ITERATION_CALLS or name in SUBSET_ALGORITHM_CALLS or name in PREDICATE_INDEX_CALLS or name in VALUE_INDEX_CALLS or name in SEGMENT_FACTORIES or name in BOUND_QUERY_CALLS or name in ORDER_QUERY_CALLS or name in SEQUENCE_SEARCH_CALLS or name in SIEVE_CALLS or name in PRIME_ROOT_CALLS or name in NUMBER_FORMULAS or name in PRIME_GROUP_CALLS or name in DAG_ANALYSIS_CALLS or name in GRAPH_OPTIONAL_QUERIES or name in GRID_CONVERSIONS or name in RECTANGLE_CALLS or name in GRID_COPY_CALLS or name == "grid_bfs" or name in COMPONENT_RESULTS or name in GRAPH_CONVERSIONS or name in GRAPH_IO_CALLS or name in INPUT_ALIASES or name in OUTPUT_ALIASES or name in RECURSION_FACTORIES or name in OPTIONAL_CALLS or name in SET_PRIORITY_CALLS or name in FIXED_ARRAY_CALLS or name in ("list", "matrix") or name in EXTRA_ASSOCIATIVE_CALLS or name in END_TAKE_CALLS or name in DIVISOR_CALLS or name in STRING_ALGORITHM_CALLS or name in PAIR_COUNT_CALLS or name in QUEUE_STACK or name in BYTE_STRING_METHODS or name in _NUMERIC_BOUNDARIES or name in PROJECTED_EXTREMA or name in ("deque", "count_by", "sum_by_key", "sorted_by", "pairwise", "chunks", "windows", "prefix_scan", "partition_vec", "group_by", "unique_stable", "max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "segment_tree", "disjoint_sparse_table", "sparse_table", "sliding_window_aggregation", "dfs", "dfs_forest", "union_find", "weighted_union_find", "dynamic_bitset", "find_idx", "rfind_idx", "compress", "run_length_encode", "run_length_decode", "gcd", "desc", "lcm", "sort_unique", "is_prime", "divisors", "prime_factorize", "is_unique", "mex", "ceil_div", "floor_div", "pow_mod", "inv_mod", "floor_sum", "convolution_mod", "crt", "convolution998", "convolution_ll", "positions", "has_common", "strongly_connected_component_groups", "strongly_connected_component_ids", "connected_component_ids", "bipartite_colors", "topological_order", "grid_bfs_dist", "zero_one_bfs_dist", *SEQUENCE_REORDER_CALLS, "sliding_window_min", "sliding_window_max", "next_greater_indices", "next_smaller_indices", "kruskal", "euler_trail", "find_cycle", "low_link", "is_tree", "min_k_span", "argsort", "sort_by_value", "swap_key_value", "merge_intervals", "suffix_array", "lcp_array", "z_algorithm")) and name in available)):
                 return
             if name not in available:
+                if callee and name in ("Point", "Point2", "Point3") and at.extra.get("types"):
+                    return
                 if not callee and name in GRID_DIRECTION_CONSTANTS:
                     return
                 self.fail(f"定義位置から参照できない名前です: {name}。後方参照・再帰は未対応です", at)
@@ -2431,8 +2555,8 @@ class Compiler(DeclarationSupport):
                 observe_arg = observe and i >= observe_from and (observe_to is None or i < observe_to)
                 pattern = patterns.get(i)
                 if pattern:
-                    if actual.name not in ("tuple", "pair") or len(actual.args) != len(pattern.children):
-                        self.fail("アロー関数の分割引数の名前と tuple・pair の要素数を一致させてください", pattern)
+                    if len(self.binding_fields(actual)) != len(pattern.children):
+                        self.fail("アロー関数の分割引数の名前と tuple・pair・Point の要素数を一致させてください", pattern)
                     arg = self.fresh("arrow_tuple")
                     self.bind_pattern(pattern, actual, arg, readonly=observe_arg)
                     declarations.append(f"{'const auto&' if observe_arg else actual.cpp()} {arg}")
@@ -2562,6 +2686,12 @@ class Compiler(DeclarationSupport):
             return [pattern.value]
         return [name for child in pattern.children for name in Compiler.pattern_names(child)]
 
+    @staticmethod
+    def binding_fields(type_: Type) -> tuple[Type, ...]:
+        if type_.name == "Point":
+            return (type_.args[0],) * int(type_.args[1].name)
+        return type_.args if type_.name in ("tuple", "pair") else ()
+
     def bind_pattern(self, pattern: Node, type_: Type, code: str, *,
                      readonly=False, origins=frozenset()) -> None:
         if pattern.kind == "bind_name":
@@ -2570,10 +2700,12 @@ class Compiler(DeclarationSupport):
             symbol.readonly = readonly
             symbol.origins |= origins
             return
-        if type_.name not in ("tuple", "pair") or len(type_.args) != len(pattern.children):
-            self.fail("分割束縛の形をタプル・pairの形と一致させてください", pattern)
-        for i, (child, field) in enumerate(zip(pattern.children, type_.args)):
-            self.bind_pattern(child, field, f"std::get<{i}>({code})", readonly=readonly, origins=origins)
+        fields = self.binding_fields(type_)
+        if len(fields) != len(pattern.children):
+            self.fail("分割束縛の形をタプル・pair・Pointの形と一致させてください", pattern)
+        for i, (child, field) in enumerate(zip(pattern.children, fields)):
+            access = f"({code})[{i}]" if type_.name == "Point" else f"std::get<{i}>({code})"
+            self.bind_pattern(child, field, access, readonly=readonly, origins=origins)
 
     def iter_element(self, type_: Type, node: Node) -> Type:
         if type_.name == "matrix":
@@ -2586,7 +2718,7 @@ class Compiler(DeclarationSupport):
             return type_.args[0]
         if type_.name == "enumerate_view":
             return Type("tuple", (I64, type_.args[1]))
-        if type_.name in ("vec", "array", "list", "set", "multiset", *HASH_SETS):
+        if type_.name in ("vec", "array", "list", "set", "multiset", "Point", *HASH_SETS):
             return type_.args[0]
         if type_.name in ("dict", "multimap", *HASH_MAPS):
             return Type("pair", type_.args)
@@ -2679,6 +2811,8 @@ class Compiler(DeclarationSupport):
                 self.coerce(Value("", actual), target, node)
         if not types or VOID in types:
             self.fail("空コンテナには set<i64>() / dict<string,i64>() などの型が必要です", node)
+        if name in ("set", "dict") and self.has_noninteger_point(types[0]):
+            self.fail("辞書・集合のキーにする Point の座標は整数にしてください", node)
         result = Type(name, tuple(types))
         if name == "pair" and all(value.type in NUMBER and value.constant is not None for value in values):
             return Value(f"{result.cpp()}{{{', '.join(value.code for value in values)}}}", result)
@@ -3130,6 +3264,12 @@ class Compiler(DeclarationSupport):
             self.fail("空配列には vec<i64> などの期待型が必要です", node)
         if all(t == types[0] for t in types):
             return types[0]
+        if LD in types and all(t in (*INTEGER_TYPES, F64, LD) for t in types):
+            return LD
+        if I128 in types and all(t in (*INTEGER, I128) for t in types):
+            return I128
+        if all(t in (*UNSIGNED_INTEGER, U128) for t in types):
+            return next(t for t in (U128, U64, U32) if t in types)
         if all(t in NUMBER for t in types):
             return F64 if F64 in types else I64
         self.fail("要素の型を統一できません。異なる型の組にはタプルを使ってください", node)
@@ -3231,14 +3371,14 @@ class Compiler(DeclarationSupport):
         return val
 
     def input_type(self, type_: Type, *, allow_modint: bool = True) -> bool:
-        if type_.name == "array":
+        if type_.name in ("array", "Point"):
             return self.input_type(type_.args[0], allow_modint=allow_modint)
         if type_.name.startswith("record:"):
             fields = self.records[type_.name.removeprefix("record:")]
             return all(self.input_type(t, allow_modint=allow_modint) for _, t, _ in fields)
         if type_.name in ("tuple", "pair"):
             return all(self.input_type(t, allow_modint=allow_modint) for t in type_.args)
-        return type_ in (*NUMBER, BOOL, CHAR, STRING) or (allow_modint and type_.is_modint)
+        return type_ in (*INTEGER_TYPES, F64, LD, BOOL, CHAR, STRING) or (allow_modint and type_.is_modint)
 
     @staticmethod
     def has_type(type_: Type, name: str) -> bool:
@@ -3555,6 +3695,9 @@ class Compiler(DeclarationSupport):
         return False
 
     def ordered_owned_type_supported(self, type_: Type) -> bool:
+        if type_.name == "Point":
+            # Floating coordinates need a checked total order; do not silently accept NaNs as keys.
+            return type_.args[0] in INTEGER_TYPES
         if type_.name == "descending_integral_key":
             return type_.args[0] in INTEGER
         if type_ in (I32, I64, F64, BOOL, CHAR, STRING):
@@ -3807,10 +3950,20 @@ class Compiler(DeclarationSupport):
                             lambda ns: (f"{result.cpp()}(std::deque<{element.cpp()}>"
                                         f"({ns[0]}.begin(), {ns[0]}.end()))"), borrow=True)
 
+    def has_noninteger_point(self, type_: Type, active=frozenset()) -> bool:
+        if type_.name == "Point":
+            return type_.args[0] not in INTEGER_TYPES
+        if type_.name.startswith("record:"):
+            name = type_.name.removeprefix("record:")
+            return name not in active and any(self.has_noninteger_point(field, active | {name})
+                                              for _, field, _ in self.records.get(name, ()))
+        return any(self.has_noninteger_point(part, active) for part in type_.args)
+
     def check_extra_associative_key(self, kind: str, key: Type, node: Node) -> None:
         if kind in HASH_SETS | HASH_MAPS:
-            if key not in (*NUMBER, STRING, CHAR, BOOL):
-                self.fail(f"{kind} のキー型には数値・文字列・char・boolを使ってください", node)
+            integer_point = key.name == "Point" and key.args[0] in (*INTEGER, *UNSIGNED_INTEGER)
+            if not integer_point and key not in (*INTEGER_TYPES, F64, LD, STRING, CHAR, BOOL):
+                self.fail(f"{kind} のキー型には数値・文字列・char・bool、または32/64ビット整数のPointを使ってください", node)
         elif not self.ordered_owned_type_supported(key):
             self.fail(f"{kind} のキー型には比較できる所有値を使ってください", node)
 
@@ -3947,6 +4100,589 @@ class Compiler(DeclarationSupport):
             return f"([&]() {{ {lock}return {self.checked_dynamic_call(values, names, call)}; }}())"
         self.uses_math = True
         return self.ordered(values, matrix_type, invoke, borrow=True)
+
+    def coordinate_unary(self, value: Value, node: Node) -> Value:
+        shape = value.type
+        packed = shape.name in ("pair", "tuple")
+        elements = shape.args if packed else shape.args[:1]
+        types = (*INTEGER_TYPES, F64, LD) if node.value == "+" else (*INTEGER, I128, F64, LD)
+        if any(element not in types for element in elements):
+            requirement = "数値" if node.value == "+" else "符号付き整数か実数"
+            self.fail(f"{shape.name} の単項 {node.value} には{requirement}の要素を使ってください", node)
+        if node.value == "+":
+            return Value(f"{shape.cpp()}({value.code})", shape)
+        out = self.fresh("negate")
+        def negate(access, element):
+            return ((f'if ({access} == std::numeric_limits<{element.cpp()}>::min()) '
+                     f'throw std::overflow_error("{shape.name} negation out of range"); '
+                     if element in (*INTEGER, I128) else "") + f"{access} = -{access}; ")
+        if packed:
+            body = "".join(negate(f"std::get<{i}>({out})", element) for i, element in enumerate(elements))
+        else:
+            i = self.fresh("coordinate")
+            body = (f"for (size_t {i} = 0; {i} < {out}.size(); ++{i}) {{ "
+                    f"{negate(f'{out}[{i}]', elements[0])}}} ")
+        return Value(f"([&]() {{ {shape.cpp()} {out} = {value.code}; {body}return {out}; }}())", shape)
+
+    def fixed_array_binary(self, left: Value, right: Value, op: str, node: Node) -> Value:
+        left_array, right_array = left.type.name == "array", right.type.name == "array"
+        shape = left.type if left_array else right.type
+        if op in ("+", "-"):
+            if not (left_array and right_array and left.type.args[1] == right.type.args[1]):
+                self.fail("固定長配列の足し算・引き算には長さが同じ固定長配列を指定してください", node)
+        elif left_array == right_array or (op == "/" and not left_array):
+            self.fail("固定長配列は数値との掛け算と、固定長配列 / 数値 に使えます", node)
+        lhs = left.type.args[0] if left_array else left.type
+        rhs = right.type.args[0] if right_array else right.type
+        if any(t not in (*INTEGER_TYPES, F64, LD) for t in (lhs, rhs)):
+            self.fail("固定長配列の四則演算には数値要素と数値を指定してください", node)
+        a, b, i, out = (self.fresh("fixed_array") for _ in range(4))
+        ac = f"{a}[{i}]" if left_array else a
+        bc = f"{b}[{i}]" if right_array else b
+        args = [Node("resolved_value", node.token, Value(code, t)) for code, t in ((ac, lhs), (bc, rhs))]
+        value = self.expr(Node("binary", node.token, op, args))
+        result = Type("array", (value.type, shape.args[1]))
+        guard = (f'if ({b} == 0) throw std::domain_error("array division by zero"); ' if op == "/" else "")
+        assign = f"{out}[{i}] = {value.code};"
+        if value.type in INTEGER:
+            if op == "/":
+                assign = (f'if ({ac} == std::numeric_limits<{value.type.cpp()}>::min() && {bc} == -1) '
+                          f'throw std::overflow_error("array arithmetic out of range"); {assign}')
+            else:
+                routine = {"+": "add", "-": "sub", "*": "mul"}[op]
+                assign = (f'if (__builtin_{routine}_overflow({ac}, {bc}, &{out}[{i}])) '
+                          f'throw std::overflow_error("array arithmetic out of range");')
+        return Value(f"([&]() {{ {left.type.cpp()} {a} = {left.code}; "
+                     f"{right.type.cpp()} {b} = {right.code}; {guard}{result.cpp()} {out}{{}}; "
+                     f"for (size_t {i} = 0; {i} < {out}.size(); ++{i}) {{ {assign} }} return {out}; }}())", result)
+
+    def coordinate_binary(self, left: Value, right: Value, op: str, node: Node) -> Value:
+        groups = ("pair", "tuple", "Point")
+        left_group = left.type.name in groups
+        right_group = right.type.name in groups
+        shape = left.type if left_group else right.type
+        point = shape.name == "Point"
+        def elements(type_):
+            return ((type_.args[0],) * int(type_.args[1].name) if type_.name == "Point" else type_.args)
+        count = len(elements(shape))
+        if op in ("+", "-"):
+            if point or "Point" in (left.type.name, right.type.name):
+                if left.type.name != right.type.name or left.type.args[1] != right.type.args[1]:
+                    self.fail("Point の足し算・引き算には同じ次元の Point を指定してください", node)
+            elif not (left_group and right_group and count and len(left.type.args) == len(right.type.args)):
+                self.fail("組の足し算・引き算には要素数が同じ pair または tuple を指定してください", node)
+        elif left_group == right_group or (op == "/" and not left_group):
+            self.fail("座標の掛け算は数値との間だけ、割り算は 座標 / 数値 だけに使えます", node)
+        scalar_types = (*INTEGER_TYPES, F64, LD)
+        lhs_types = elements(left.type) if left_group else (left.type,) * count
+        rhs_types = elements(right.type) if right_group else (right.type,) * count
+        if not count or any(t not in scalar_types for t in (*lhs_types, *rhs_types)):
+            self.fail("座標の四則演算には数値要素と数値を指定してください", node)
+        a, b = self.fresh("coord_lhs"), self.fresh("coord_rhs")
+        elems = []
+        for i, (lhs_type, rhs_type) in enumerate(zip(lhs_types, rhs_types)):
+            ac = (f"{a}[{i}]" if point else f"std::get<{i}>({a})") if left_group else a
+            bc = (f"{b}[{i}]" if point else f"std::get<{i}>({b})") if right_group else b
+            operands = [Node("resolved_value", node.token, Value(ac, lhs_type)),
+                        Node("resolved_value", node.token, Value(bc, rhs_type))]
+            value = self.expr(Node("binary", node.token, op, operands))
+            if point and op in ("+", "-", "*") and value.type in INTEGER:
+                routine = {"+": "add", "-": "sub", "*": "mul"}[op]
+                value = Value(
+                    f'([&]() {{ {value.type.cpp()} result; if (__builtin_{routine}_overflow({ac}, {bc}, &result)) '
+                    f'throw std::overflow_error("Point arithmetic out of range"); return result; }}())',
+                    value.type)
+            if op == "/" and value.type in INTEGER:
+                value = Value(
+                    f'([&]() {{ if ({ac} == std::numeric_limits<{value.type.cpp()}>::min() && {bc} == -1) '
+                    f'throw std::overflow_error("coordinate division out of range"); return {value.code}; }}())',
+                    value.type)
+            elems.append(value)
+        result = (Type("Point", (elems[0].type, shape.args[1])) if point
+                  else Type(shape.name, tuple(value.type for value in elems)))
+        guard = (f'if ({b} == 0) throw std::domain_error("coordinate division by zero"); '
+                 if op == "/" else "")
+        body = ", ".join(value.code for value in elems)
+        # Snapshot each operand once, before evaluating the next, and emit no runtime helper.
+        return Value(f"([&]() {{ {left.type.cpp()} {a} = {left.code}; "
+                     f"{right.type.cpp()} {b} = {right.code}; "
+                     f"{guard}return {result.cpp()}{{{body}}}; }}())", result)
+
+    def inverse_angle_degrees(self, node: Node) -> Value:
+        name, args = node.value, node.children
+        two = name == "atan2_deg"
+        if node.kind != "call" or len(args) != (2 if two else 1) or any(
+                node.extra.get(k) for k in ("kwargs", "types", "pointer")):
+            self.fail(f"{name}(y, x) の形式で指定してください" if two else f"{name}(x) の形式で指定してください", node)
+        values = [self.expr(arg) for arg in args]
+        if any(v.type not in (*INTEGER_TYPES, F64, LD) for v in values):
+            self.fail(f"{name} の引数には整数か実数を指定してください", node)
+        def measure(names):
+            angles = [f"static_cast<long double>({n})" for n in names]
+            check = " || ".join(f"!std::isfinite({n})" for n in angles)
+            domain = (f" || {angles[0]} < -1.0L || {angles[0]} > 1.0L"
+                      if name in ("asin_deg", "acos_deg") else "")
+            return (f"([&]() {{ if ({check}{domain}) "
+                    f'throw std::domain_error("{name}: argument outside finite domain"); '
+                    f"return std::{name[:-4]}({', '.join(angles)}) * (180.0L / ::PI); }}())")
+        return self.ordered(values, LD, measure, snapshot=True)
+
+    def angle_scalar(self, node: Node) -> Value:
+        name, args = node.value, node.children
+        if node.kind != "call" or len(args) != 1 or any(node.extra.get(k) for k in ("kwargs", "types", "pointer")):
+            self.fail(f"{name} には角度を1つ指定してください", node)
+        value = self.expr(args[0])
+        if value.type not in (*INTEGER_TYPES, F64, LD):
+            self.fail(f"{name} の角度には整数か実数を指定してください", node)
+
+        def measure(names):
+            angle = f"static_cast<long double>({names[0]})"
+            if name == "to_deg":
+                formula = "angle * (180.0L / ::PI)"
+            else:
+                radians = "angle * (::PI / 180.0L)"
+                formula = radians if name == "to_rad" else f"std::{name[:-4]}({radians})"
+            return (f"([&]() {{ const auto angle = {angle}; "
+                    f'if (!std::isfinite(angle)) throw std::domain_error("{name}: angle must be finite"); '
+                    f"const auto result = {formula}; "
+                    f'if (!std::isfinite(result)) throw std::overflow_error("{name}: result out of range"); '
+                    "return result; }())")
+        return self.ordered([value], LD, measure, snapshot=True)
+
+    def point_argument(self, node: Node) -> Value:
+        name, args = node.value, node.children
+        if node.kind != "call" or len(args) not in (1, 2) or any(
+                node.extra.get(k) for k in ("kwargs", "types", "pointer")):
+            self.fail(f"{name}(p) または {name}(x, y) と書いてください", node)
+        values = [self.expr(arg) for arg in args]
+        packed = len(values) == 1
+        shape = values[0].type.name if packed else ""
+        if packed:
+            typ = values[0].type
+            if shape in ("array", "Point", "vec"):
+                if shape != "vec" and int(typ.args[1].name) != 2:
+                    self.fail(f"{name} には2次元の座標を指定してください", node)
+                scalars = [typ.args[0]]
+            else:
+                scalars = self.binding_fields(typ) if shape in ("pair", "tuple") else ()
+                if len(scalars) != 2:
+                    self.fail(f"{name} には2次元の座標を指定してください", node)
+        else:
+            scalars = [v.type for v in values]
+        if any(t not in (*INTEGER, F64, LD) for t in scalars):
+            self.fail(f"{name} の座標には i32・i64・f64・ld を指定してください", node)
+
+        def measure(names):
+            checks = ""
+            if not packed:
+                x, y = names
+            elif shape in ("Point", "array", "vec"):
+                p = names[0]
+                if shape == "vec":
+                    checks = (f'if ({p}.size() != 2) '
+                              f'throw std::invalid_argument("{name}: expected two-dimensional coordinates"); ')
+                x, y = f"{p}[0]", f"{p}[1]"
+            else:
+                p = names[0]
+                x, y = f"std::get<0>({p})", f"std::get<1>({p})"
+            angle = "std::atan2(y, x)"
+            if name == "argument_deg":
+                angle += " * (180.0L / ::PI)"
+            return (f"([&]() {{ {checks}const auto x = static_cast<long double>({x}); "
+                    f"const auto y = static_cast<long double>({y}); "
+                    f'if (!std::isfinite(x) || !std::isfinite(y)) '
+                    f'throw std::domain_error("{name}: coordinates must be finite"); '
+                    f"return {angle}; }}())")
+
+        # A single owned record can be read without copying a vector.
+        return self.ordered(values, LD, measure, borrow=packed, snapshot=not packed)
+
+    def point_angle(self, node: Node) -> Value:
+        name, args = node.value, node.children
+        if node.kind != "call" or len(args) not in (2, 4) or any(
+                node.extra.get(k) for k in ("kwargs", "types", "pointer")):
+            self.fail(f"{name}(u, v) または2次元の座標を2組指定してください", node)
+        values = [self.expr(arg) for arg in args]
+        packed = len(values) == 2
+        shape = values[0].type.name if packed else ""
+        if packed:
+            if shape not in ("Point", "pair", "tuple", "array", "vec") or values[1].type.name != shape:
+                self.fail(f"{name} には同じ形式の2次元座標を指定してください", node)
+            if shape != "vec":
+                dimensions = ([int(v.type.args[1].name) for v in values] if shape == "array"
+                              else [len(self.binding_fields(v.type)) for v in values])
+                if dimensions != [2, 2]:
+                    self.fail(f"{name} には2次元の座標を指定してください", node)
+            scalars = ([v.type.args[0] for v in values] if shape in ("array", "vec", "Point") else
+                       [t for v in values for t in self.binding_fields(v.type)])
+        else:
+            scalars = [v.type for v in values]
+        if any(t not in (*INTEGER, F64, LD) for t in scalars):
+            self.fail(f"{name} の座標には i32・i64・f64・ld を指定してください", node)
+        integer = all(t in INTEGER for t in scalars)
+
+        def measure(names):
+            def coord(owner, i):
+                if not packed:
+                    return names[owner * 2 + i]
+                item = names[owner]
+                return f"{item}[{i}]" if shape in ("Point", "array", "vec") else f"std::get<{i}>({item})"
+            checks = []
+            if shape == "vec":
+                checks.append(f'if ({names[0]}.size() != 2 || {names[1]}.size() != 2) '
+                              f'throw std::invalid_argument("{name}: expected two-dimensional coordinates"); ')
+            parts = tuple(coord(*i) for i in ((0,0),(0,1),(1,0),(1,1)))
+            if integer:
+                # A 2D i64 determinant fits i128; a dot product may not.
+                checks.append(f"const auto cross = static_cast<::i128>({parts[0]}) * {parts[3]} "
+                              f"- static_cast<::i128>({parts[1]}) * {parts[2]}; ")
+            for label, value in zip(("ux", "uy", "vx", "vy"), parts):
+                checks.append(f"long double {label} = static_cast<long double>({value}); ")
+            checks.append("const auto su = std::max(std::abs(ux), std::abs(uy)); "
+                          "const auto sv = std::max(std::abs(vx), std::abs(vy)); ")
+            if not integer:
+                checks.append("if (!std::isfinite(ux) || !std::isfinite(uy) || !std::isfinite(vx) || !std::isfinite(vy)) "
+                              f'throw std::domain_error("{name}: coordinates must be finite"); ')
+            checks.append("if (su == 0 || sv == 0) return 0.0L; ")
+            if integer:
+                checks.append("const auto det = static_cast<long double>(cross); ")
+            else:
+                checks.append("ux /= su; uy /= su; vx /= sv; vy /= sv; "
+                              "const auto det = ux * vy - uy * vx; ")
+            checks.append("const auto angle = std::atan2(det, ux * vx + uy * vy); ")
+            angle = "std::abs(angle)" if name.startswith("angle_between") else "angle"
+            if name.endswith("_deg"):
+                angle += " * (180.0L / std::acos(-1.0L))"
+            return "([&]() { " + "".join(checks) + f"return {angle}; }}())"
+
+        return self.ordered(values, LD, measure, snapshot=True)
+
+    def make_vec_call(self, node: Node) -> Value:
+        args = node.children
+        if node.kind != "call" or len(args) not in (2, 4, 6) or any(
+                node.extra.get(k) for k in ("kwargs", "types", "pointer")):
+            self.fail("make_vec(from, to) または2次元・3次元の座標を2組指定してください", node)
+        values = [self.expr(arg) for arg in args]
+        packed = len(values) == 2
+        shape = values[0].type.name if packed else "pair" if len(values) == 4 else "tuple"
+        indexed = shape in ("vec", "array", "Point")
+        if packed:
+            left, right = (v.type for v in values)
+            if shape not in ("pair", "tuple", "vec", "array", "Point") or right.name != shape:
+                self.fail("make_vec には同じ形式のPoint・組・配列を指定してください", node)
+            if shape in ("array", "Point") and left.args[1] != right.args[1]:
+                self.fail("make_vec の固定次元を揃えてください", node)
+            a, b = (left.args[:1], right.args[:1]) if indexed else (left.args, right.args)
+            if len(a) != len(b):
+                self.fail("make_vec の座標数を揃えてください", node)
+        else:
+            mid = len(values) // 2
+            a = tuple(v.type for v in values[:mid])
+            b = tuple(v.type for v in values[mid:])
+        if any(t not in (*INTEGER, I128, F64, LD) for t in (*a, *b)):
+            self.fail("make_vec の座標には符号付き整数か実数を指定してください", node)
+        elements = ((self.common_type(list((*a, *b)), node),) * 2 if shape == "pair" else
+                    tuple(self.common_type([x, y], node) for x, y in zip(a, b)))
+        extent = left.args[1:] if packed and shape in ("array", "Point") else ()
+        result = Type(shape, elements + extent)
+
+        def make(names):
+            def difference(src, dst, t):
+                cpp = t.cpp()
+                first, second = f"static_cast<{cpp}>({dst})", f"static_cast<{cpp}>({src})"
+                if t not in (*INTEGER, I128):
+                    return f"({first} - {second})"
+                return (f"([&]() {{ {cpp} delta; if (__builtin_sub_overflow({first}, {second}, &delta)) "
+                        'throw std::overflow_error("make_vec: coordinate difference out of range"); return delta; }())')
+            if not indexed:
+                def component(side, i):
+                    return f"std::get<{i}>({names[side]})" if packed else names[side * len(a) + i]
+                parts = [difference(component(0, i), component(1, i), t) for i, t in enumerate(elements)]
+                return result.cpp() + "{" + ", ".join(parts) + "}"
+            x, y = names
+            n = f"{x}.size()"
+            check = (f'if ({n} != {y}.size()) throw std::invalid_argument("make_vec: coordinate lengths differ"); '
+                     if shape == "vec" else "")
+            init = f"({n})" if shape == "vec" else "{}"
+            return (f"([&]() {{ {check}{result.cpp()} out{init}; for (size_t i = 0; i < {n}; ++i) "
+                    f"out[i] = {difference(f'{x}[i]', f'{y}[i]', elements[0])}; return out; }}())")
+
+        return self.ordered(values, result, make, snapshot=True)
+
+    def ensure_point_projection_helper(self) -> str:
+        if self.point_projection_helper is None:
+            helper = self.point_projection_helper = self.fresh("point_projection")
+            self.function_definitions.append(f"""template<bool Segment, class AB, class AP, class BP>
+static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
+    const auto fail = [] {{
+        throw std::overflow_error(Segment ? "point_segment_distance: non-finite coordinate difference or distance"
+                                         : "point_line_distance: non-finite coordinate difference or distance");
+    }};
+    long double scale = 0, along = 0, denom = 0, distance = 0;
+    for (size_t i = 0; i < n; ++i) {{
+        const auto delta_ab = ab(i);
+        if (!std::isfinite(delta_ab) || !std::isfinite(ap(i))) fail();
+        scale = std::max(scale, std::abs(delta_ab));
+    }}
+    if (scale != 0) for (size_t i = 0; i < n; ++i) {{
+        const auto u = ab(i) / scale;
+        along = std::fma(ap(i), u, along);
+        denom = std::fma(u, u, denom);
+    }}
+    const long double projection = scale == 0 ? 0 : along / denom;
+    if (!std::isfinite(projection)) fail();
+    for (size_t i = 0; i < n; ++i) {{
+        long double delta;
+        if constexpr (Segment) {{
+            if (scale == 0 || projection <= 0) delta = ap(i);
+            else if (projection >= scale) delta = bp(i);
+            else delta = std::fma(-projection, ab(i) / scale, ap(i));
+        }} else {{
+            delta = scale == 0 ? ap(i) : std::fma(-projection, ab(i) / scale, ap(i));
+        }}
+        distance = std::hypot(distance, delta);
+    }}
+    if (!std::isfinite(distance)) fail();
+    return distance;
+}}""")
+        return self.point_projection_helper
+
+    def point_projection_distance(self, node: Node) -> Value:
+        name, args = node.value, node.children
+        segment = name == "point_segment_distance"
+        if node.kind != "call" or len(args) not in (3, 6, 9) or any(
+                node.extra.get(k) for k in ("kwargs", "types", "pointer")):
+            self.fail(f"{name}(p, a, b) または2次元・3次元の座標を3組指定してください", node)
+        values = [self.expr(arg) for arg in args]
+        packed = len(values) == 3
+        shape = values[0].type.name if packed else ""
+        if packed:
+            if shape not in ("Point", "pair", "tuple", "array", "vec") or any(v.type.name != shape for v in values):
+                self.fail(f"{name} には同じ形式のPoint・組・配列を指定してください", node)
+            if shape == "vec":
+                dimension = None
+            else:
+                dimensions = ([int(v.type.args[1].name) for v in values] if shape == "array"
+                              else [len(self.binding_fields(v.type)) for v in values])
+                dimension = dimensions[0]
+                if any(n != dimension for n in dimensions):
+                    self.fail(f"{name} には次元が同じ座標を指定してください", node)
+            scalars = ([v.type.args[0] for v in values] if shape in ("array", "vec", "Point") else
+                       [t for v in values for t in self.binding_fields(v.type)])
+        else:
+            dimension = len(values) // 3
+            scalars = [v.type for v in values]
+        if any(t not in (*INTEGER, F64, LD) for t in scalars):
+            self.fail(f"{name} の座標には i32・i64・f64・ld を指定してください", node)
+        wide = "::i128" if all(t in INTEGER for t in scalars) else "long double"
+
+        def measure(names):
+            def coord(owner, i):
+                if not packed:
+                    return names[owner * dimension + i]
+                item = names[owner]
+                return f"{item}[{i}]" if shape in ("Point", "array", "vec") else f"std::get<{i}>({item})"
+
+            def diff(left, right, i):
+                return (f"static_cast<long double>(static_cast<{wide}>({coord(left, i)}) - "
+                        f"static_cast<{wide}>({coord(right, i)}))")
+
+            n = f"{names[0]}.size()" if shape == "vec" else str(dimension)
+            parts = []
+            if shape == "vec":
+                parts.append(f'if ({n} != {names[1]}.size() || {n} != {names[2]}.size()) '
+                             f'throw std::invalid_argument("{name}: coordinate lengths differ"); ')
+            deltas = [("ab", 2, 1), ("ap", 0, 1)] + ([("bp", 0, 2)] if segment else [])
+            for label, l, r in deltas:
+                if shape in ("Point", "array", "vec"):
+                    parts.append(f"auto {label} = [&](size_t i) {{ return {diff(l, r, 'i')}; }}; ")
+                else:
+                    coordinates = ", ".join(diff(l, r, i) for i in range(dimension))
+                    parts.append(f"const std::array<long double, {n}> {label}_values{{{coordinates}}}; "
+                                 f"auto {label} = [&](size_t i) {{ return {label}_values[i]; }}; ")
+            helper = self.ensure_point_projection_helper()
+            flag, terminal = ("true", "bp") if segment else ("false", "nullptr")
+            parts.append(f"return {helper}<{flag}>({n}, ab, ap, {terminal});")
+            return "([&]() { " + "".join(parts) + " }())"
+
+        return self.ordered(values, LD, measure, snapshot=True)
+
+    def vector_norm_call(self, node: Node) -> Value:
+        name, args = node.value, node.children
+        if node.kind != "call" or not 1 <= len(args) <= 3 or any(node.extra.get(k) for k in ("kwargs", "types", "pointer")):
+            self.fail(f"{name}(v) または座標を2個か3個指定してください", node)
+        values = [self.expr(arg) for arg in args]
+        shape = values[0].type.name if len(values) == 1 else ""
+        if shape in ("vec", "array"):
+            elements = values[0].type.args[:1]
+        elif shape in ("Point", "pair", "tuple"):
+            elements = self.binding_fields(values[0].type)
+        elif not shape:
+            elements = tuple(v.type for v in values)
+        else:
+            self.fail(f"{name} にはPoint・組・配列か生の座標を使ってください", node)
+        if not elements or any(t not in (*INTEGER, F64, LD) for t in elements):
+            self.fail(f"{name} の座標は i32・i64・f64・ld にしてください", node)
+        squared = name == "vector_norm_squared"
+        result = LD
+        if squared:
+            result = self.common_type(list(elements), node)
+            if result in INTEGER:
+                result = I64
+
+        def measure(names):
+            total = self.fresh("norm")
+            lines = [f"{result.cpp()} {total} = 0;"]
+            if shape in ("vec", "array"):
+                coord = self.fresh("coordinate")
+                lines.append(f"for (const auto& {coord} : {names[0]}) {{")
+                coordinates = [coord]
+            elif shape == "Point":
+                coordinates = [f"{names[0]}[{i}]" for i in range(len(elements))]
+            elif shape:
+                coordinates = [f"std::get<{i}>({names[0]})" for i in range(len(elements))]
+            else:
+                coordinates = names
+            for code in coordinates:
+                if not squared:
+                    lines.append(f"{total} = std::hypot({total}, static_cast<long double>({code}));")
+                else:
+                    x = self.fresh("norm_value")
+                    if result in INTEGER:
+                        lines.extend((f"const ::i128 {x} = static_cast<::i128>({code});",
+                                      f"if ({x} * {x} > std::numeric_limits<long long>::max() - {total}) "
+                                      f'throw std::overflow_error("{name}: result out of range");',
+                                      f"{total} += static_cast<long long>({x} * {x});"))
+                    else:
+                        lines.extend((f"const auto {x} = static_cast<{result.cpp()}>({code});", f"{total} += {x} * {x};"))
+            if shape in ("vec", "array"):
+                lines.append("}")
+            return "([&]() { " + " ".join([*lines, f"return {total};"]) + " }())"
+
+        return self.ordered(values, result, measure, snapshot=True)
+
+    def point_measure(self, node: Node) -> Value:
+        name, args = node.value, node.children
+        cross = {"cross_product2d": 2, "cross_product3d": 3}.get(name, 0)
+        if (node.kind != "call" or len(args) not in ((2, 2 * cross) if cross else (2, 4, 6))
+                or node.extra.get("kwargs") or node.extra.get("types")):
+            hint = f"{name}(a, b) または{cross}次元の座標を2組" if cross else f"{name}(a, b) または2点の座標"
+            self.fail(f"{hint} の形式で指定してください", node)
+        values = [self.expr(arg) for arg in args]
+        packed = len(values) == 2
+        squared = name == "euclidean_distance_squared"
+        euclidean = name == "euclidean_distance"
+        dot = name == "dot_product"
+        sequence = False
+        if packed:
+            left, right = [value.type for value in values]
+            if left.name != right.name or left.name not in ("pair", "tuple", "array", "Point", "vec"):
+                self.fail(f"{name} には同じ形式の座標を指定してください", node)
+            sequence = left.name in ("vec", "array")
+            if sequence:
+                if left.name == "array" and left.args[1] != right.args[1]:
+                    self.fail(f"{name} の固定長配列は要素数を揃えてください", node)
+                if cross and left.name == "array" and int(left.args[1].name) != cross:
+                    self.fail(f"{name} には{cross}次元の座標を指定してください", node)
+                scalar_types = left.args[0], right.args[0]
+            else:
+                a, b = self.binding_fields(left), self.binding_fields(right)
+                if len(a) != len(b) or not a:
+                    self.fail(f"{name} の座標は空でなく、同じ次元にしてください", node)
+                scalar_types = (*a, *b)
+                dimension = len(a)
+                if cross and dimension != cross:
+                    self.fail(f"{name} には{cross}次元の座標を指定してください", node)
+        else:
+            scalar_types = tuple(value.type for value in values)
+            dimension = len(values) // 2
+        if not all(t in (*INTEGER, F64, LD) for t in scalar_types):
+            self.fail(f"{name} の座標には i32・i64・f64・ld を指定してください", node)
+        result = LD if euclidean else self.common_type(list(scalar_types), node)
+        if (squared or dot or cross) and result in INTEGER:
+            result = I64
+        working = "::i128" if result in INTEGER else result.cpp()
+        delta_type = "::i128" if euclidean and all(t in INTEGER for t in scalar_types) else working
+        output = result
+        if cross == 3:
+            shape = left.name if packed else "tuple"
+            shape_args = {
+                "tuple": (result,) * 3, "vec": (result,),
+                "array": (result, Type("3")), "Point": (result, Type("3")),
+            }
+            output = Type(shape, shape_args[shape])
+        def measure(names):
+            def component(side, i):
+                if not packed:
+                    return names[side * dimension + i]
+                owner = names[side]
+                return f"{owner}[{i}]" if sequence or left.name == "Point" else f"std::get<{i}>({owner})"
+            if cross:
+                checks = []
+                if packed and left.name == "vec":
+                    checks.append(f'if ({names[0]}.size() != {cross} || {names[1]}.size() != {cross}) '
+                                  f'throw std::invalid_argument("{name}: expected '+ ("two" if cross == 2 else "three") +
+                                  '-dimensional coordinates");')
+                def cast(side, axis):
+                    return f"static_cast<{working}>({component(side, axis)})"
+                parts = []
+                for first, second in ([(0, 1)] if cross == 2 else [(1, 2), (2, 0), (0, 1)]):
+                    det = self.fresh("cross")
+                    checks.append(f"const auto {det} = {cast(0, first)} * {cast(1, second)} - "
+                                  f"{cast(0, second)} * {cast(1, first)};")
+                    if result in INTEGER:
+                        limits = f"std::numeric_limits<{result.cpp()}>"
+                        checks.append(f'if ({det} < {limits}::min() || {det} > {limits}::max()) '
+                                      f'throw std::overflow_error("{name}: result out of range");')
+                    parts.append(f"static_cast<{result.cpp()}>({det})")
+                ret = parts[0] if cross == 2 else output.cpp() + "{" + ", ".join(parts) + "}"
+                checks.append(f"return {ret};")
+                return "([&]() { " + " ".join(checks) + " }())"
+            total = self.fresh("distance")
+            statements = [f"{working} {total} = 0;"]
+            maximum = f"std::numeric_limits<{result.cpp()}>::max()"
+            error = f'throw std::overflow_error("{name}: result out of range");'
+            index = self.fresh("axis") if sequence else ""
+            if sequence:
+                if left.name == "vec":
+                    statements.append(f'if ({names[0]}.size() != {names[1]}.size()) '
+                                      f'throw std::invalid_argument("{name}: coordinate lengths differ");')
+                statements.append(f"for (std::size_t {index} = 0; {index} < {names[0]}.size(); ++{index}) {{")
+            for i in ([index] if sequence else range(dimension)):
+                first, second = component(0, i), component(1, i)
+                if dot:
+                    term = f"static_cast<{working}>({first}) * static_cast<{working}>({second})"
+                    if result in INTEGER:
+                        # Two signed i64 factors fit i128; their running sum may not.
+                        statements.append(f"if (__builtin_add_overflow({total}, {term}, &{total})) {error}")
+                    else:
+                        statements.append(f"{total} += {term};")
+                    continue
+                diff = self.fresh("delta")
+                statements.append(f"const auto {diff} = static_cast<{delta_type}>({first}) - static_cast<{delta_type}>({second});")
+                if euclidean:
+                    statements.append(f"{total} = std::hypot({total}, static_cast<long double>({diff}));")
+                elif squared:
+                    if result in INTEGER:
+                        magnitude = self.fresh("magnitude")
+                        statements.append(f"const auto {magnitude} = {diff} < 0 ? -{diff} : {diff};")
+                        # Check the remaining budget before squaring: an extreme i64 difference
+                        # fits i128, but its square need not.
+                        statements.append(f"if ({magnitude} != 0 && "
+                                          f"{magnitude} > ({maximum} - {total}) / {magnitude}) {error}")
+                    statements.append(f"{total} += {diff} * {diff};")
+                else:
+                    statements.append(f"{total} += {diff} < 0 ? -{diff} : {diff};")
+                    if result in INTEGER:
+                        statements.append(f"if ({total} > {maximum}) {error}")
+            if sequence:
+                statements.append("}")
+            if dot and result in INTEGER:
+                minimum = f"std::numeric_limits<{result.cpp()}>::min()"
+                statements.append(f"if ({total} < {minimum} || {total} > {maximum}) {error}")
+            statements.append(f"return static_cast<{result.cpp()}>({total});")
+            return "([&]() { " + " ".join(statements) + " }())"
+        return self.ordered(values, output, measure, snapshot=True)
 
     def matrix_binary(self, left: Value, right: Value, op: str, node: Node) -> Value:
         lhs_matrix = left.type.name == "matrix"
@@ -4562,6 +5298,44 @@ class Compiler(DeclarationSupport):
     def call(self, node: Node, expected: Type | None) -> Value:
         name, args = node.value, node.children
         kwargs = node.extra.get("kwargs", {})
+        if node.kind == "call" and name in ("Point", "Point2", "Point3") and node.extra.get("types") and name not in self.records:
+            result = self.parse_type(name + "<" + ",".join(node.extra["types"]) + ">", node.token)
+            scalar, extent = result.args
+            if kwargs or len(args) not in (0, int(extent.name)):
+                self.fail(f"{result} には引数なし、または次元と同じ数の座標を指定してください", node)
+            values = [self.coerce(self.expr(arg), scalar, arg) for arg in args]
+            return self.ordered(values, result,
+                                lambda ns: result.cpp() + "{" + ", ".join(ns) + "}", snapshot=True)
+        if name == "has_index" and node.kind in ("call", "method") and len(args) == 2 and not any(
+                node.extra.get(key) for key in ("types", "kwargs", "pointer")):
+            owner = self.expr(args[0])
+            if owner.type.name == "Point":
+                index = self.expr(args[1])
+                if index.type not in INTEGER_TYPES:
+                    self.fail("Point.has_index には整数の添字を指定してください", node)
+                return self.ordered([owner, index], BOOL, lambda names:
+                    f"(static_cast<unsigned __int128>({names[1]}) < {names[0]}.size())", snapshot=True)
+        if node.kind == "call" and name in EXTENDED_NUMERIC_CPP and not any(name in scope for scope in self.scopes):
+            if len(args) != 1 or kwargs or node.extra.get("types"):
+                self.fail(f"{name} には数値を1つ指定してください", node)
+            value = self.expr(args[0])
+            target = Type(name)
+            if value.type not in (*INTEGER_TYPES, F64, LD):
+                self.fail(f"{name} には数値を指定してください", node)
+            if target == LD or target == value.type:
+                return Value(f"static_cast<{target.cpp()}>({value.code})", target)
+            def cast(names):
+                source = names[0]
+                error = 'throw std::overflow_error("integer conversion out of range");'
+                if value.type in (F64, LD):
+                    bound = f"std::ldexp(1.0L, std::numeric_limits<{target.cpp()}>::digits)"
+                    lower = f"-{bound}" if target == I128 else "0"
+                    return (f"([&]() {{ const long double n = std::trunc({source}); "
+                            f"if (!(n >= {lower} && n < {bound})) {error} "
+                            f"return static_cast<{target.cpp()}>(n); }}())")
+                return (f"([&]() {{ {target.cpp()} out; if (__builtin_add_overflow({source}, 0, &out)) "
+                        f"{error} return out; }}())")
+            return self.ordered([value], target, cast, snapshot=True)
         if node.kind == "method" and name in ("rectangles", "is_point_symmetric", "count_if", "all") and args:
             receiver = self.expr(args[0])
             kind = receiver.type.name
@@ -6625,7 +7399,7 @@ class Compiler(DeclarationSupport):
                                                       "weighted_union_find", "interval_set", "k_smallest_sum", "kruskal") or
                                              name in ("fenwick", "range_fenwick", "segment_tree", "disjoint_sparse_table", "sliding_window_aggregation", "sparse_table"))):
             self.fail("この呼び出しの明示型引数は未対応です", node)
-        if node.kind == "call" and (name not in BUILTINS or name in ORDERED_SUBSEQUENCES or name in SET_ALGEBRA or name in EXACT_DP_CALLS or name in FUNCTIONAL_GRAPH_TYPES or name in GRAPH_SHORTEST_PATHS or name in TREE_QUERY_TYPES or name in MATRIX_CALLS or name in AXIS_REDUCTIONS or name in INTEGER_FOLDS or name in CORE_ALGORITHM_CALLS or name in MODULAR_CALLS or name in ("recurrence", "between", "all_equal", "any_equal", "product") or name in COLLECT_CALLS or name in RANDOM_SEQUENCE_CALLS or name in REORDER_CALLS or name in MATCH_UPDATE_CALLS or name in TEXT_CALLS or name in FILL_CALLS or name in NUMBER_HELPER_CALLS or name in ADJACENT_CALLS or name in RANGE_EXTREMA_CALLS or name in UNARY_PREDICATE_CALLS or name == "all_unique" or name == "fill_range" or name in STATISTIC_CALLS or name in NESTED_REDUCTION_CALLS or name in PAIR_ITERATION_CALLS or name in SUBSET_ALGORITHM_CALLS or name in PREDICATE_INDEX_CALLS or name in VALUE_INDEX_CALLS or name in SEGMENT_FACTORIES or name in BOUND_QUERY_CALLS or name in ORDER_QUERY_CALLS or name in SEQUENCE_SEARCH_CALLS or name in SIEVE_CALLS or name in PRIME_ROOT_CALLS or name in NUMBER_FORMULAS or name in PRIME_GROUP_CALLS or name in DAG_ANALYSIS_CALLS or name in GRAPH_OPTIONAL_QUERIES or name in GRID_CONVERSIONS or name in RECTANGLE_CALLS or name in GRID_COPY_CALLS or name == "grid_bfs" or name in COMPONENT_RESULTS or name in GRAPH_CONVERSIONS or name in GRAPH_IO_CALLS or name in INPUT_ALIASES or name in OUTPUT_ALIASES or name in RECURSION_FACTORIES or name in OPTIONAL_CALLS or name in SET_PRIORITY_CALLS or name in FIXED_ARRAY_CALLS or name in ("list", "matrix") or name in EXTRA_ASSOCIATIVE_CALLS or name in END_TAKE_CALLS or name in DIVISOR_CALLS or name in STRING_ALGORITHM_CALLS or name in PAIR_COUNT_CALLS or name in BYTE_STRING_METHODS or name in _NUMERIC_BOUNDARIES or name in PROJECTED_EXTREMA or name in ("deque", "count_by", "sum_by_key", "sorted_by", "pairwise", "chunks", "windows", "prefix_scan", "partition_vec", "group_by", "unique_stable", "max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "segment_tree", "disjoint_sparse_table", "sparse_table", "sliding_window_aggregation", "dfs", "dfs_forest", "union_find", "weighted_union_find", "dynamic_bitset", "find_idx", "rfind_idx", "compress", "run_length_encode", "run_length_decode", "gcd", "desc", "lcm", "sort_unique", "is_prime", "divisors", "prime_factorize", "is_unique", "mex", "ceil_div", "floor_div", "pow_mod", "inv_mod", "floor_sum", "convolution_mod", "crt", "convolution998", "convolution_ll", "positions", "has_common", "strongly_connected_component_groups", "strongly_connected_component_ids", "connected_component_ids", "bipartite_colors", "topological_order", "grid_bfs_dist", "zero_one_bfs_dist", *SEQUENCE_REORDER_CALLS, "sliding_window_min", "sliding_window_max", "next_greater_indices", "next_smaller_indices", "kruskal", "euler_trail", "find_cycle", "low_link", "is_tree", "min_k_span", "argsort", "sort_by_value", "swap_key_value", "merge_intervals", "suffix_array", "lcp_array", "z_algorithm")):
+        if node.kind == "call" and (name not in BUILTINS or name in EXTENDED_NUMERIC_CPP or name in ORDERED_SUBSEQUENCES or name in SET_ALGEBRA or name in EXACT_DP_CALLS or name in FUNCTIONAL_GRAPH_TYPES or name in GRAPH_SHORTEST_PATHS or name in TREE_QUERY_TYPES or name in MATRIX_CALLS or name in AXIS_REDUCTIONS or name in INTEGER_FOLDS or name in CORE_ALGORITHM_CALLS or name in MODULAR_CALLS or name in ("recurrence", "between", "all_equal", "any_equal", "product") or name in COLLECT_CALLS or name in RANDOM_SEQUENCE_CALLS or name in REORDER_CALLS or name in MATCH_UPDATE_CALLS or name in TEXT_CALLS or name in FILL_CALLS or name in NUMBER_HELPER_CALLS or name in ADJACENT_CALLS or name in RANGE_EXTREMA_CALLS or name in UNARY_PREDICATE_CALLS or name == "all_unique" or name == "fill_range" or name in STATISTIC_CALLS or name in NESTED_REDUCTION_CALLS or name in PAIR_ITERATION_CALLS or name in SUBSET_ALGORITHM_CALLS or name in PREDICATE_INDEX_CALLS or name in VALUE_INDEX_CALLS or name in SEGMENT_FACTORIES or name in BOUND_QUERY_CALLS or name in ORDER_QUERY_CALLS or name in SEQUENCE_SEARCH_CALLS or name in SIEVE_CALLS or name in PRIME_ROOT_CALLS or name in NUMBER_FORMULAS or name in PRIME_GROUP_CALLS or name in DAG_ANALYSIS_CALLS or name in GRAPH_OPTIONAL_QUERIES or name in GRID_CONVERSIONS or name in RECTANGLE_CALLS or name in GRID_COPY_CALLS or name == "grid_bfs" or name in COMPONENT_RESULTS or name in GRAPH_CONVERSIONS or name in GRAPH_IO_CALLS or name in INPUT_ALIASES or name in OUTPUT_ALIASES or name in RECURSION_FACTORIES or name in OPTIONAL_CALLS or name in SET_PRIORITY_CALLS or name in FIXED_ARRAY_CALLS or name in ("list", "matrix") or name in EXTRA_ASSOCIATIVE_CALLS or name in END_TAKE_CALLS or name in DIVISOR_CALLS or name in STRING_ALGORITHM_CALLS or name in PAIR_COUNT_CALLS or name in BYTE_STRING_METHODS or name in _NUMERIC_BOUNDARIES or name in PROJECTED_EXTREMA or name in ("deque", "count_by", "sum_by_key", "sorted_by", "pairwise", "chunks", "windows", "prefix_scan", "partition_vec", "group_by", "unique_stable", "max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "segment_tree", "disjoint_sparse_table", "sparse_table", "sliding_window_aggregation", "dfs", "dfs_forest", "union_find", "weighted_union_find", "dynamic_bitset", "find_idx", "rfind_idx", "compress", "run_length_encode", "run_length_decode", "gcd", "desc", "lcm", "sort_unique", "is_prime", "divisors", "prime_factorize", "is_unique", "mex", "ceil_div", "floor_div", "pow_mod", "inv_mod", "floor_sum", "convolution_mod", "crt", "convolution998", "convolution_ll", "positions", "has_common", "strongly_connected_component_groups", "strongly_connected_component_ids", "connected_component_ids", "bipartite_colors", "topological_order", "grid_bfs_dist", "zero_one_bfs_dist", *SEQUENCE_REORDER_CALLS, "sliding_window_min", "sliding_window_max", "next_greater_indices", "next_smaller_indices", "kruskal", "euler_trail", "find_cycle", "low_link", "is_tree", "min_k_span", "argsort", "sort_by_value", "swap_key_value", "merge_intervals", "suffix_array", "lcp_array", "z_algorithm")):
             symbol = next((scope[name] for scope in reversed(self.scopes) if name in scope), None)
             if symbol and symbol.function:
                 if kwargs:
@@ -7796,12 +8570,12 @@ class Compiler(DeclarationSupport):
                         literal = self.integer_literal(width)
                         if literal > 0 and literal != window_arity:
                             self.fail("windows の幅とアロー関数の引数の数を一致させてください", args[1])
-            if (args[1].kind == "lambda" and not arrow_patterns(function.node)
-                    and element.name in ("tuple", "pair")):
+            fields = self.binding_fields(element)
+            if args[1].kind == "lambda" and not arrow_patterns(function.node) and fields:
                 params = function.node.extra["params"]
                 if len(params) > 1 and all(annotation is None for _, annotation in params):
-                    if len(params) != len(element.args):
-                        self.fail(f"{name} の分割引数の名前と tuple・pair の要素数を一致させてください", args[1])
+                    if len(params) != len(fields):
+                        self.fail(f"{name} の分割引数の名前と tuple・pair・Point の要素数を一致させてください", args[1])
                     arrow = function.node
                     pattern = Node("bind_tuple", arrow.token, children=[
                         Node("bind_name", arrow.token, param) for param, _ in params])
@@ -8420,6 +9194,81 @@ class Compiler(DeclarationSupport):
                         f"return ::{name}({ns[0]}, {narrowed}, {code}); }}())")
             return self.ordered(values, I64 if name == "count_rect" else BOOL, query_rect, borrow=True)
         if node.kind in ("call", "method") and name in GRID_CONVERSIONS:
+            if name in ("asin_deg", "acos_deg", "atan_deg", "atan2_deg"):
+                return self.inverse_angle_degrees(node)
+            if name in ("to_rad", "to_deg", "sin_deg", "cos_deg", "tan_deg"):
+                return self.angle_scalar(node)
+            if name in ("argument", "argument_deg"):
+                return self.point_argument(node)
+            if name in ("oriented_angle", "oriented_angle_deg", "angle_between", "angle_between_deg"):
+                return self.point_angle(node)
+            if name == "make_vec":
+                return self.make_vec_call(node)
+            if name in ("point_line_distance", "point_segment_distance"):
+                return self.point_projection_distance(node)
+            if name in ("vector_norm", "vector_norm_squared"):
+                return self.vector_norm_call(node)
+            if name in ("manhattan_distance", "euclidean_distance", "euclidean_distance_squared", "dot_product", "cross_product2d", "cross_product3d"):
+                return self.point_measure(node)
+            if name == "make_point":
+                if node.kind != "call" or not 1 <= len(args) <= 3 or kwargs or node.extra.get("types"):
+                    self.fail("make_point(x, y[, z]) または make_point(座標の組) と書いてください", node)
+                values = [self.expr(arg) for arg in args]
+                packed = values[0] if len(values) == 1 else None
+                if packed is not None and packed.type.name == "Point":
+                    return self.ordered([packed], packed.type, lambda ns: ns[0], snapshot=True)
+                binding = self.fresh("point_source") if packed is not None else ""
+                if packed is not None:
+                    if packed.type.name not in ("pair", "tuple", "array"):
+                        self.fail("make_point の単一引数には2個または3個の座標の組を指定してください", node)
+                    coordinates = (packed.type.args if packed.type.name != "array" else
+                                   (packed.type.args[0],) * min(4, int(packed.type.args[1].name)))
+                    if len(coordinates) not in (2, 3):
+                        self.fail("make_point の座標の組は2要素または3要素にしてください", node)
+                    values = [Value(f"std::get<{i}>({binding})", t) for i, t in enumerate(coordinates)]
+                if any(value.type not in (*INTEGER_TYPES, F64, LD) for value in values):
+                    self.fail("make_point の各座標には数値を指定してください", node)
+                scalar = self.common_type([value.type for value in values], node)
+                values = [self.coerce(value, scalar, node) for value in values]
+                result = Type("Point", (scalar, Type(str(len(values)))))
+                self.uses_point = True
+                point = self.ordered(values, result,
+                                     lambda ns: result.cpp() + "{" + ", ".join(ns) + "}", snapshot=True)
+                if packed is None:
+                    return point
+                return Value(f"([&]() {{ {packed.type.cpp()} {binding} = {packed.code}; "
+                             f"return {point.code}; }}())", result)
+            if name in ("directions4", "directions4_grid"):
+                if node.kind != "call" or len(args) > 1 or kwargs or node.extra.get("types"):
+                    self.fail(f'{name}() または {name}("RDLU") と書いてください', node)
+                grid = name.endswith("_grid")
+                order = self.expr(args[0], STRING) if args else Value('"UDLR"' if grid else '"RLUD"', STRING)
+                if order.type != STRING:
+                    self.fail(f"{name} の順序は文字列で指定してください", node)
+                point = Type("pair", (I32, I32)) if grid else Type("Point", (I32, Type("2")))
+                result = Type("array", (point, Type("4")))
+                self.uses_point |= not grid
+                def arrange(names):
+                    ordered, output, seen, i, slot, table = [self.fresh("direction") for _ in range(6)]
+                    slots = '{"UDLR"}' if grid else '{"RLUD"}'
+                    offsets = '{{{-1,0},{1,0},{0,-1},{0,1}}}' if grid else '{{{1,0},{-1,0},{0,1},{0,-1}}}'
+                    error = f'throw std::invalid_argument("{name}: order must be a permutation of RLUD");'
+                    return (f"([&]() {{ const auto& {ordered} = {names[0]}; "
+                            f"if ({ordered}.size() != 4) {error} "
+                            f"const {result.cpp()} {table}{offsets}; {result.cpp()} {output}{{}}; unsigned {seen} = 0; "
+                            f"for (std::size_t {i} = 0; {i} < 4; ++{i}) {{ "
+                            f"auto {slot} = std::string_view{slots}.find({ordered}[{i}]); "
+                            f"if ({slot} == std::string_view::npos || ({seen} & (1u << {slot}))) {error} "
+                            f"{seen} |= 1u << {slot}; {output}[{i}] = {table}[{slot}]; "
+                            f"}} return {output}; }}())")
+                # Stage literals and calls as an owning string, evaluated once before checking.
+                return self.ordered([order], result, arrange, snapshot=True)
+            if name == "direction_map4_grid":
+                if node.kind != "call" or args or kwargs or node.extra.get("types"):
+                    self.fail("direction_map4_grid() は引数なしで呼び出してください", node)
+                result = Type("unordered_map", (CHAR, Type("pair", (I32, I32))))
+                return Value(result.cpp() + "{{'U', {-1, 0}}, {'D', {1, 0}}, "
+                             "{'L', {0, -1}}, {'R', {0, 1}}}", result)
             if kwargs or node.extra.get("types") or node.extra.get("pointer"):
                 self.fail(f"{name} には位置引数を指定してください", node)
             board_type = Type("vec", (STRING,))
@@ -8446,7 +9295,7 @@ class Compiler(DeclarationSupport):
                     if len(args) == 3:
                         points = Type("vec", (Type("tuple", (I64, I64)),))
                         dirs = self.expr(args[2], points if args[2].kind == "array" and not args[2].children else None)
-                        if dirs.type.name != "vec" or not self.grid_point_type(dirs.type.args[0]):
+                        if dirs.type.name not in ("vec", "array") or not self.grid_point_type(dirs.type.args[0]):
                             self.fail(f"{name} の方向は整数の組の配列にしてください", args[2])
                         values.append(dirs)
                 result = GRAPH_VALUE if name == "graph_from_grid" else mask_type
@@ -8520,7 +9369,7 @@ class Compiler(DeclarationSupport):
                     if len(tail) == 2:
                         arg = tail[1]
                         directions = self.expr(arg, points if arg.kind == "array" and not arg.children else None)
-                        if directions.type.name != "vec" or not self.grid_point_type(directions.type.args[0]):
+                        if directions.type.name not in ("vec", "array") or not self.grid_point_type(directions.type.args[0]):
                             self.fail("grid_bfs の方向は整数の組の配列にしてください", arg)
                         values.append(directions)
             values = [Value(f"static_cast<{value.type.cpp()}>({value.code})", value.type)
@@ -10725,6 +11574,10 @@ class Compiler(DeclarationSupport):
 
             empty = args[0].kind == "array" and not args[0].children
             source = self.expr(args[0], Type("vec", (CHAR if to_text else I64,)) if empty else None)
+            if source.type.name == "Point" and name == "to_vec":
+                result = Type("vec", (source.type.args[0],))
+                return self.ordered([source], result, lambda ns:
+                                    f"{result.cpp()}({ns[0]}.begin(), {ns[0]}.end())", borrow=True)
             element = element_type(source.type, args[0])
             filtering = name in ("filter_vec", "map_if")
             mapping = name in ("map_vec", "map_if", "flat_map")
@@ -11740,8 +12593,8 @@ class Compiler(DeclarationSupport):
                 self.fail(f"{name} は対象を1個指定してください", node)
             v = values[0]
             if name in ("len", "size"):
-                if v.type.name not in (*WINDOWS_TYPES, "vec", "array", "list", "matrix", "string", "set", "dict", *EXTRA_ASSOCIATIVE_TYPES, "SortedList", "deque"):
-                    self.fail("len/size は配列・文字列・集合・辞書・SortedList・deque・windows の結果に使ってください", node)
+                if v.type.name not in (*WINDOWS_TYPES, "vec", "array", "list", "matrix", "string", "set", "dict", *EXTRA_ASSOCIATIVE_TYPES, "SortedList", "deque", "Point"):
+                    self.fail("len/size は配列・文字列・集合・辞書・SortedList・deque・Point・windows の結果に使ってください", node)
                 if v.type.name == "deque":
                     return self.ordered(values, I64, lambda ns:
                         f'([&]() {{ if ({ns[0]}.size() > static_cast<size_t>(std::numeric_limits<long long>::max())) '
@@ -11875,9 +12728,10 @@ class Compiler(DeclarationSupport):
                     steps.extend(f"{element.cpp()} {symbol.code} = {row}[{i}];"
                                  for i, symbol in enumerate(bindings))
                     return prefix + " ".join(steps)
-                if value.type.name not in ("tuple", "pair") or len(value.type.args) != len(names):
-                    self.fail("分割宣言の名前とタプルの要素数が一致しません", node)
-                symbols = [self.bind(name, t, node) for name, t in zip(names, value.type.args)]
+                fields = self.binding_fields(value.type)
+                if len(fields) != len(names):
+                    self.fail("分割宣言の名前とタプル・pair・Pointの要素数が一致しません", node)
+                symbols = [self.bind(name, t, node) for name, t in zip(names, fields)]
                 return prefix + "auto [" + ", ".join(s.code for s in symbols) + "] = " + value.code + ";"
             if expected:
                 value = self.coerce(value, expected, node)
@@ -11940,6 +12794,25 @@ class Compiler(DeclarationSupport):
                 return prefix + (f"{{ auto&& {target} = {left.code}; "
                                  f"{result_type.cpp()} {base} = {target}; "
                                  f"{target} = {power.code}; }}")
+            if left.type.name.startswith("record:") and node.value in ("+=", "-=", "*=", "/="):
+                self.fail(f"純Kumaの構造体には演算子 {node.value} を定義できません", node,
+                          hint="結果を返す名前付き関数を作り、a = add(a, b) の形で更新してください。")
+            if left.type.name == "array" and node.value in ("+=", "-=", "*=", "/="):
+                with self.protect(protected):
+                    right = self.expr(node.children[1])
+                target = self.fresh("fixed_array_target")
+                result = self.fixed_array_binary(Value(target, left.type), right, node.value[0], node)
+                if result.type != left.type:
+                    self.fail("固定長配列の複合代入では結果型を左辺の型に揃えてください", node)
+                return prefix + f"{{ auto&& {target} = {left.code}; {target} = {result.code}; }}"
+            if left.type.name in ("pair", "tuple", "Point") and node.value in ("+=", "-=", "*=", "/="):
+                with self.protect(protected):
+                    right = self.expr(node.children[1])
+                target = self.fresh("coordinate_target")
+                result = self.coordinate_binary(Value(target, left.type), right, node.value[0], node)
+                if result.type != left.type:
+                    self.fail("組の複合代入では結果型を左辺の型に揃えてください", node)
+                return prefix + f"{{ auto&& {target} = {left.code}; {target} = {result.code}; }}"
             if left.type.name == "matrix" and node.value in ("+=", "-=", "*=", "/="):
                 with self.protect(protected):
                     right = self.expr(node.children[1], left.type)
@@ -12142,6 +13015,7 @@ def transpile(source: str, filename: str = "input.kuma", *, optimize: bool = Tru
     declarations = "\n".join(compiler.record_definitions + compiler.function_prototypes + compiler.function_definitions)
     runtime = CPP_RUNTIME if compiler.uses_split_io else CPP_PURE_RUNTIME
     power_runtime = CPP_POWER if compiler.uses_power else ""
+    point_include = '#include "ac_point.hpp"\n' if compiler.uses_point else ""
     graph_include = '#include "ac_graph.hpp"\n' if compiler.uses_graph else ""
     math_include = '#include "ac_math.hpp"\n' if compiler.uses_math else ""
     if compiler.uses_convolution998:
@@ -12185,7 +13059,7 @@ def transpile(source: str, filename: str = "input.kuma", *, optimize: bool = Tru
                              '#error "Kuma min_cost_flow requires AtCoder Library (ACL)"\n'
                              '#endif\n') if compiler.uses_acl_min_cost_flow else ""
     return (archive + ("" if compact else "// Generated by Kuma M5. Edit the .kuma source, not this file.\n")
-            + runtime + (CPP_FLOOR_SUM if compiler.uses_acl_floor_sum else "") + graph_include + math_include + algo_include + advanced_include + modint_include + range_add_include + range_assign_include + range_assign_sum_include + lazy_segment_include + two_sat_include + scc_include + max_flow_include + min_cost_flow_include + power_runtime + (CPP_RECTANGLES if compiler.uses_rectangles else "") + "\n" + declarations + "\nint main() {\ntry {\nkuma_rt::init();\n" + body
+            + runtime + (CPP_FLOOR_SUM if compiler.uses_acl_floor_sum else "") + point_include + graph_include + math_include + algo_include + advanced_include + modint_include + range_add_include + range_assign_include + range_assign_sum_include + lazy_segment_include + two_sat_include + scc_include + max_flow_include + min_cost_flow_include + power_runtime + (CPP_RECTANGLES if compiler.uses_rectangles else "") + "\n" + declarations + "\nint main() {\ntry {\nkuma_rt::init();\n" + body
             + '\nreturn 0;\n} catch (const std::exception& kuma_gen_error) {\n'
             + 'std::cerr << "Kuma runtime error: " << kuma_gen_error.what() << "\\n";\n'
             + 'return 1;\n}\n}\n')

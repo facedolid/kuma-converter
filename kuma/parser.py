@@ -13,6 +13,7 @@ _SCALARS = {
     "i64", "i32", "ll", "int", "long", "double", "f64", "bool",
     "str", "string", "char", "void",
 }
+POINT_NUMERIC_TYPES = frozenset({"i128", "u32", "u64", "u128", "ld"})
 _CONSTRUCTORS = {"set", "dict", "map", "pair"}
 FIXED_MODULI = {"mint998244353": 998244353, "mint1000000007": 1000000007}
 QUEUE_STACK = frozenset({"queue", "stack"})
@@ -44,6 +45,7 @@ _BINDING_POWER = {
 class Parser:
     def __init__(self, source: str, *, cpp: bool = False, mode: str = "auto"):
         self.cpp = cpp
+        self.type_names = _TYPE_NAMES if cpp else _TYPE_NAMES | POINT_NUMERIC_TYPES
         self.allow_array_spread = not cpp and source_mode(source, mode) == "auto"
         self.allow_dict_spread = self.allow_array_spread
         self.allow_call_spread = self.allow_array_spread
@@ -326,8 +328,9 @@ class Parser:
                              and self.queue_stack_type_head(self.current, self.tokens[self.position + 1]))
         lazy_type_head = (not self.cpp and self.current.text == "lazy_segment_tree"
                           and self.tokens[self.position + 1].text == "<"
-                          and self.tokens[self.position + 2].text in _TYPE_NAMES | self.user_types | {"("})
-        if ((self.current.text in _TYPE_NAMES | self.user_types and self.tokens[self.position + 1].text != "(")
+                          and self.tokens[self.position + 2].text in self.type_names | self.user_types | {"("})
+        point_type_head = self.point_type_head()
+        if ((self.current.text in self.type_names | self.user_types and self.tokens[self.position + 1].text != "(")
                 or (not self.cpp and self.current.text == "random_engine"
                     and self.tokens[self.position + 1].kind == "IDENT")
                 or (self.current.text == "bitset" and self.current.text not in self.user_types
@@ -339,8 +342,8 @@ class Parser:
                                            "subset_sum_counter"})
                     and self.current.text not in self.user_types
                     and self.tokens[self.position + 1].text == "<"
-                    and (self.tokens[self.position + 2].text in _TYPE_NAMES | self.user_types or self.tokens[self.position + 2].text == "("))
-                or adaptor_type_head or lazy_type_head
+                    and (self.tokens[self.position + 2].text in self.type_names | self.user_types or self.tokens[self.position + 2].text == "("))
+                or adaptor_type_head or lazy_type_head or point_type_head
                 or (self.current.text in {"max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "union_find", "dfs_result"} and self.tokens[self.position + 1].kind == "IDENT"
                     and self.tokens[self.position + 2].text in {"=", "{"})
                 or self.current.text == "("):
@@ -351,7 +354,7 @@ class Parser:
                 declared_type = self.type_name()
             except KumaError:
                 # A tuple or contextual adaptor prefix may instead be an expression.
-                if start.text != "(" and not adaptor_type_head and not lazy_type_head:
+                if start.text != "(" and not adaptor_type_head and not lazy_type_head and not point_type_head:
                     raise
                 self.restore_type_trial(position, depth, split_mark)
             else:
@@ -565,7 +568,8 @@ class Parser:
         if self.accept("("):
             self.group_depth += 1
             self.soft_newlines()
-            if self.current.text in _TYPE_NAMES | self.user_types or (not self.cpp and self.current.text == "random_engine"):
+            if (self.current.text in self.type_names | self.user_types or self.point_type_head()
+                    or not self.cpp and self.current.text == "random_engine"):
                 declared_type = self.type_name()
                 if declared_type == "auto":
                     declared_type = None
@@ -659,6 +663,9 @@ class Parser:
             self.expect("<")
             width = self.bitset_width_literal(name)
             return f"bitset<{width}>"
+        if not self.cpp and name.text in {"Point", "Point2", "Point3"} and name.text not in self.user_types and self.accept("<"):
+            parts = self.point_type_arguments(name.text)
+            return name.text + "<" + ",".join(parts) + ">"
         if not self.cpp and name.text == "array" and self.accept("<"):
             element, length = self.array_type_arguments()
             return f"array<{element},{length}>"
@@ -667,6 +674,8 @@ class Parser:
         if not self.cpp and name.text == "dynamic_modint" and self.accept("<"):
             return f"dynamic_modint<{self.modint_id_argument()}>"
         if not self.cpp and name.text == "random_engine":
+            return name.text
+        if not self.cpp and name.text in POINT_NUMERIC_TYPES:
             return name.text
         if name.text in _SCALARS | {"auto", "max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "union_find", "dfs_result"} | self.user_types:
             return name.text
@@ -718,7 +727,18 @@ class Parser:
         self.close_type_arguments()
         return modulus.text
 
-    def array_type_arguments(self) -> tuple[str, str]:
+    def point_type_head(self) -> bool:
+        return (not self.cpp and self.current.text in {"Point", "Point2", "Point3"}
+                and self.current.text not in self.user_types
+                and self.tokens[self.position + 1].text == "<"
+                and self.tokens[self.position + 2].text in _SCALARS | POINT_NUMERIC_TYPES)
+
+    def point_type_arguments(self, name: str) -> list[str]:
+        if name == "Point":
+            return list(self.array_type_arguments("Point の次元"))
+        return self.type_arguments_after_open()
+
+    def array_type_arguments(self, size_label: str = "array の長さ") -> tuple[str, str]:
         self.newlines()
         element = self.type_name()
         self.newlines()
@@ -726,7 +746,7 @@ class Parser:
         self.newlines()
         length = self.take()
         if length.kind != "NUMBER" or not re.fullmatch(r"[0-9]+", length.text):
-            raise KumaError("array の長さには0以上の10進整数リテラルを使ってください", length)
+            raise KumaError(f"{size_label}には0以上の10進整数リテラルを使ってください", length)
         self.newlines()
         self.close_type_arguments()
         return element, length.text
@@ -997,6 +1017,19 @@ class Parser:
                 arguments, keywords = self.arguments()
                 arguments.insert(1 if arguments else 0, Node("literal", width, width.text, extra={"type": "i64"}))
                 return Node("call", token, token.text, arguments, {"kwargs": keywords})
+            if (not self.cpp and token.text in {"Point", "Point2", "Point3"} and token.text not in self.user_types
+                    and self.current.text == "<" and self.tokens[self.position + 1].text in _SCALARS | POINT_NUMERIC_TYPES):
+                mark, depth, split = self.position, self.group_depth, len(self.type_splits)
+                self.take()
+                try:
+                    types = self.point_type_arguments(token.text)
+                except KumaError:
+                    self.restore_type_trial(mark, depth, split)
+                else:
+                    if self.current.text == "(":
+                        arguments, keywords = self.arguments()
+                        return Node("call", token, token.text, arguments, {"types": types, "kwargs": keywords})
+                    self.restore_type_trial(mark, depth, split)
             if not self.cpp and token.text in {"array", "in_array"} and self.accept("<"):
                 element, length = self.array_type_arguments()
                 arguments, keywords = self.arguments()
@@ -1022,7 +1055,7 @@ class Parser:
                 "recur", "memoize", "optional", "setpq", "in_setpq", "min_heap", "max_heap", "list", "in_list_seq", "matrix", "matrix_identity", "multiset", "multimap", "unordered_set", "unordered_multiset", "unordered_map", "unordered_multimap", "in_mset", "in_mmap", "in_uset", "in_umset", "in_umap", "in_ummap", "split", "split_into", "getline_vec", "getline_into", "coordinate_compressor", "imos", "imos2d",
             }
                              and self.current.text == "<"
-                             and (self.tokens[self.position + 1].text in _TYPE_NAMES | self.user_types | {"("}
+                             and (self.tokens[self.position + 1].text in self.type_names | self.user_types | ({"("} if self.cpp else {"(", "Point", "Point2", "Point3"})
                                   or token.text in {"split_into", "getline_into"}
                                   and self.tokens[self.position + 1].text in QUEUE_STACK | {"deque", "min_heap", "max_heap"}))
             multiline_list = (token.text == "list" and self.current.text == "<"
@@ -1197,7 +1230,8 @@ class Parser:
             else:
                 annotation = None
                 const = bool(self.accept("const"))
-                if (self.current.text in _TYPE_NAMES | self.user_types | {"deque", "bitset", "max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "union_find", "dfs_result"}
+                if (self.current.text in self.type_names | self.user_types | {"deque", "bitset", "max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "union_find", "dfs_result"}
+                        or self.point_type_head()
                         or (not self.cpp and self.current.text == "random_engine")
                         or (not self.cpp and self.current.text in {"segment_tree", "disjoint_sparse_table", "sliding_window_aggregation",
                                                                   "sparse_table", "subset_sum_counter", "lazy_segment_tree"}
