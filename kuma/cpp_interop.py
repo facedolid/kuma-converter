@@ -190,13 +190,19 @@ class CppParser(InitializerSupport, Parser):
         self.native_bodies = NativeBodies(self.tokens, self.macro_names,
                                          stock_yn_after_line=self.stock_ac_header_line)
         self.allow_range_edit = False
-        if (self.stock_ac_header_line is not None and output_config is not None
-                and any(t.text in _RANGE_EDIT_ARITIES for t in self.tokens)
+        self.allow_empty_adaptor = False
+        from .native_cpp import source_mode
+        headerless_insert = (self.stock_ac_header_line is None and stock_loop_preprocessing
+                             and source_mode(self.source) == 'mixed'
+                             and not any(t.kind == 'CPP_DIRECTIVE' for t in self.tokens))
+        if ((self.stock_ac_header_line is not None or headerless_insert) and output_config is not None
+                and any(t.text in _RANGE_EDIT_ARITIES or t.text in QUEUE_STACK for t in self.tokens)
                 and not re.search(r'\\[ \t]*\n', self.source)):
             from .compile_config import stock_cpp_flags
             filename, database, flags = output_config
             self.allow_range_edit = (stock_cpp_flags(flags)
                                      and stock_collection_preprocessing(self, filename, database))
+            self.allow_empty_adaptor = self.allow_range_edit and self.stock_ac_header_line is not None
         self.input_parameter_bodies = set()
         # Do not interpret macro-dependent declarations as C++ binding names.
         self.simple_input_binding_safe = self.local_input_tracking_safe and not any(
@@ -1576,7 +1582,7 @@ class CppParser(InitializerSupport, Parser):
     def range_edit_statement(self) -> Node | None:
         start = self.position
         first = self.current
-        if self.record_depth or first.line <= self.stock_ac_header_line:
+        if self.record_depth or first.line <= (self.stock_ac_header_line or 0):
             return None
         # Only the outer member call can own this statement.
         dot = start
@@ -1622,6 +1628,10 @@ class CppParser(InitializerSupport, Parser):
             if (method.kind != 'method' or method.token != self.tokens[dot + 1]
                     or len(method.children) not in _RANGE_EDIT_ARITIES[method.value] or method.extra.get('kwargs')
                     or self.position != closing + 1):
+                return None
+            if self.stock_ac_header_line is None and not (
+                    self.layout_headers and method.value == 'insert_range' and len(method.children) == 3
+                    and method.children[0].kind == 'name' and method.children[2].kind == 'array'):
                 return None
             if any(arg.kind == 'cpp_expr' and arg.value.lstrip().startswith('{') for arg in method.children[1:]):
                 return None
@@ -3535,8 +3545,8 @@ class CppEmitter:
                         else f'std::string({literal})')
             return literal
         if kind == 'call_spread':
-            from .compiler import BUILTINS
-            if value in BUILTINS:
+            from .compiler import BUILTINS, PURE_SCALAR_CALLS
+            if value in BUILTINS and value not in PURE_SCALAR_CALLS:
                 raise KumaError('... で呼び出せるのは型付きの名前付き関数だけです',
                                 node.token, code='KUMA_CALL_SPREAD')
             # Braced initialization sequences each argument in the caller's context.
@@ -3804,11 +3814,24 @@ class CppEmitter:
                     and not node.extra.get('pointer')
                     and len(node.children) in ((1, 2) if value == 'split' else (2,))
                     and (not kw or value == 'split' and len(node.children) == 2 and set(kw) == {'trim_empty'})):
+                if not kw and any(arg.kind == 'cpp_expr' and arg.value.lstrip().startswith('{')
+                                  for arg in node.children[1:]):
+                    return self.expr(node, native=True)
                 receiver = self.fresh('text_receiver')
                 values = [self.expr(arg) for arg in node.children[1:]] + [self.expr(arg) for arg in kw.values()]
                 parameters = [self.fresh('text_argument') for _ in values]
                 forwarded = f'::std::forward<decltype({receiver})>({receiver})'
-                native_values = [self.expr(arg, native=True) for arg in node.children[1:]]
+                native_values = []
+                for arg, emitted in zip(node.children[1:], values):
+                    # A nested split below [] is itself a Kuma expression. Its
+                    # spelling must also compile in the discarded native arm.
+                    owner = arg
+                    while owner.kind == 'index':
+                        owner = owner.children[0]
+                    if owner.kind == 'method' and owner.value in ('split', 'join'):
+                        native_values.append(emitted)
+                    else:
+                        native_values.append(self.expr(arg, native=True))
                 native_call = f'{forwarded}.{value}({", ".join(native_values)})'
                 recv_type = '::std::string' if value == 'split' else '::std::vector<::std::string>'
                 exact = f'::std::same_as<::std::remove_cvref_t<decltype({receiver})>, {recv_type}>'
@@ -5519,20 +5542,25 @@ def mark_optional_collection_calls(nodes, known=None, nested=None, ranges=None,
 
 
 def mark_mixed_adaptors(nodes, parser, *, source_parser=None):
-    """Recognize only stock, unqualified zero-argument named declarations."""
+    """Recognize stock queue() / stack() declarations, including empty Kuma arrays."""
     full = source_parser or parser
     header = full.stock_ac_header_line
     if header is None:
         return []
 
-    def ctor_spelling(tokens, i):
-        if (i < 2 or i + 3 >= len(tokens) or tokens[i - 2].kind != 'IDENT'
-                or tokens[i - 1].text != ':='
-                or tokens[i + 1].text != '(' or tokens[i + 2].text != ')'
-                or any(t.line != tokens[i].line for t in tokens[i - 2:i + 3])):
+    def ctor_spelling(owner, i):
+        tokens = owner.tokens
+        close = owner.native_bodies.pairs.get(i + 1)
+        if (i < 2 or close is None or close + 1 >= len(tokens)
+                or tokens[i - 2].kind != 'IDENT' or tokens[i - 1].text != ':='
+                or tokens[i + 1].text != '(' or tokens[close].text != ')'
+                or tokens[i - 2].line != tokens[i].line or tokens[close].line != tokens[i].line):
+            return False
+        if close != i + 2 and (not owner.allow_empty_adaptor or close != i + 4
+                               or tokens[i + 2].text != '[' or tokens[i + 3].text != ']'):
             return False
         before = tokens[i - 3] if i >= 3 else None
-        after = tokens[i + 3]
+        after = tokens[close + 1]
         return ((before is None or before.kind == 'NEWLINE' or before.text in ('{', ';'))
                 and (after.kind in ('NEWLINE', 'EOF') or after.text in (';', '}')))
 
@@ -5546,7 +5574,7 @@ def mark_mixed_adaptors(nodes, parser, *, source_parser=None):
         if (i >= 2 and [t.text for t in tokens[i - 2:i]] == ['std', '::']
                 and tokens[i + 1].text == '<'):
             continue
-        if not ctor_spelling(tokens, i):
+        if not ctor_spelling(full, i):
             allowed.discard(token.text)
     if not allowed:
         return []
@@ -5569,11 +5597,13 @@ def mark_mixed_adaptors(nodes, parser, *, source_parser=None):
                     or len(stmt.children) != 1):
                 continue
             value = stmt.children[0]
-            if (value.kind != 'call' or value.value not in allowed or value.children
+            if (value.kind != 'call' or value.value not in allowed
+                    or value.children and (len(value.children) != 1 or value.children[0].kind != 'array'
+                                           or value.children[0].children)
                     or value.extra.get('types') or value.extra.get('kwargs')):
                 continue
             i = parser.native_token_indices.get(value.token)
-            if i is not None and ctor_spelling(parser.tokens, i) and parser.tokens[i - 2] == stmt.token:
+            if i is not None and ctor_spelling(parser, i) and parser.tokens[i - 2] == stmt.token:
                 value.extra['kuma_mixed_adaptor'] = True
                 sites.append(value)
     return sites
@@ -5841,7 +5871,7 @@ def mark_mixed_local_arrows(nodes, parser, lazy_map_definitions=None):
     scalar = r'(?:char|bool|int|long\s+long|double)'
     native_key_definitions = {}
     if safe_member and any(token.text in keyed_members for token in parser.tokens):
-        signature = re.compile(rf'{scalar}\s+([A-Za-z_]\w*)\s*\(\s*{scalar}\s+[A-Za-z_]\w*\s*\)\s*\{{')
+        signature = re.compile(rf'{scalar}\s+([A-Za-z_]\w*)\s*\(\s*{scalar}(?:\s+[A-Za-z_]\w*)?\s*\)\s*\{{')
         for node in nodes:
             if node.kind == 'cpp_global' and node.extra.get('independent_function'):
                 match = signature.match(node.value)
@@ -8047,6 +8077,15 @@ def mark_mixed_stock_matrices(nodes, parser, filename, compile_commands=None, ed
             if modints_enabled:
                 setter_candidate(statements, stmt_index, original)
             stmt = original.extra.get('kuma_matrix_declaration', original)
+            # Other fixed-modint reads are uses of input, not competing bindings.
+            # Keep their shapes out of the matrix dimension and row proofs.
+            if ((stmt.kind == 'declare' and len(stmt.children) == 1)
+                    or (stmt.kind == 'assign' and stmt.value == '=' and len(stmt.children) == 2
+                        and stmt.children[0].kind == 'name')):
+                read = stmt.children[-1]
+                if (input_types(read) is not None
+                        and (read.extra.get('kuma_fixed_input_types') or stmt.extra.get('kuma_fixed_decl_type'))):
+                    record_input(read)
             for nested, hidden in mixed_matrix_control_blocks(stmt, parser):
                 block(nested, {name: type_ for name, type_ in bindings.items() if name not in hidden},
                       {name: reader for name, reader in fixed_inputs.items() if name not in hidden}, return_element)
@@ -8358,6 +8397,161 @@ def mark_mixed_stock_matrices(nodes, parser, filename, compile_commands=None, ed
                 statements[index] = Node('exprstmt', call.token, children=[call])
 
     return uses_modint
+
+
+def compact_fixed_matrix_header(parser, functions, body, emitted, *, uses_adaptors):
+    """Inline only the reviewed stock declarations needed by a closed mixed program."""
+    import hashlib
+    from .compile_config import stock_package_root
+
+    try:
+        path = stock_package_root() / 'include' / 'ac_math.hpp'
+        if path.is_symlink():
+            return None
+        data = path.read_bytes()
+    except (OSError, ValueError, RuntimeError):
+        return None
+    # Bind the ranges to the exact bytes we emit. On header drift keep the native include.
+    if hashlib.sha256(data).hexdigest() != '4611504db9fee2c064bc10c7799e7ac4b5009ea3b85e2a21255230a71efbcb51':
+        return None
+    header = data.decode('utf-8')
+    if not verified_fixed_matrix(parser, functions, body, emitted, header):
+        return None
+    # Omit pragma once and elimination. Keep ac.hpp, Matrix through shaped power,
+    # and the matrix namespace close. Adaptors also retain both number sections.
+    lines = header.splitlines()
+    prefix = lines[1:1869] if uses_adaptors else lines[1:5]
+    suffix = lines[2942:] if uses_adaptors else []
+    # The bundler's indentation retry no longer sees an include here. This exact
+    # header has no multiline literals or continued lines.
+    selected = prefix + lines[1869:2514] + lines[2601:2603] + suffix
+    return '\n'.join(line.lstrip(' \t') for line in selected)
+
+
+def verified_fixed_matrix(parser, functions, body, emitted, header):
+    """Check a closed program after stock matrix lowering has verified flags and includes."""
+    if (re.search(r'(?m)^[ \t]*%:|\?\?/|\\[ \t]*\n', parser.source)
+            or any(t.kind == 'IDENT' and t.text in {'kuma_rt', 'ac_detail', 'std', 'source_location',
+                                                   '__LINE__', '__builtin_LINE', '__builtin_COLUMN', '__COLUMN__'}
+                   for t in parser.tokens)):
+        return False
+    function_names = {f.value for f in functions}
+    if len(function_names) != len(functions) or any(
+            not stock_cpp_identifier(f.value) or not f.extra.get('kuma_fixed_function_signature')
+            for f in functions):
+        return False
+
+    # A native overload in the selected header can affect an unqualified call.
+    # Check both parts of the monolithic math header, including its trailing Comb output.
+    if function_names.intersection(re.findall(r'[A-Za-z_]\w*', header)):
+        return False
+
+    def expression(node, names):
+        if node.kind == 'literal':
+            return True
+        if node.kind == 'name':
+            return node.value in names
+        if node.kind == 'call':
+            if matrix := node.extra.get('kuma_stock_matrix'):
+                if matrix.type.args[0].name != 'modint':
+                    return False
+            elif not (node.value in function_names | {'input', 'print'}
+                      or node.extra.get('kuma_fixed_modint_constructor') or node.extra.get('kuma_mixed_adaptor')):
+                return False
+            if node.value != 'input' and node.extra.get('types'):
+                return False
+            kwargs = node.extra.get('kwargs', {})
+            if kwargs and (node.value != 'input' or set(kwargs) != {'until'}
+                           or kwargs['until'].kind != 'name' or kwargs['until'].value != 'EOF'):
+                return False
+            if node.value == 'input' and any(
+                    not re.fullmatch(r'(?:i32|i64|ll|modint\s*<\s*[0-9]+\s*>)', t)
+                    for t in node.extra.get('types', ())):
+                return False
+        elif node.kind == 'method':
+            if (node.value not in {'val', 'at', 'size', 'push', 'popv'} or node.extra.get('types')
+                    or node.extra.get('pointer') or node.extra.get('kwargs')):
+                return False
+        elif node.kind == 'binary':
+            if node.value not in {'+', '-', '*'}:
+                return False
+        elif node.kind == 'unary':
+            if node.value not in {'+', '-'}:
+                return False
+        elif node.kind == 'postfix':
+            if node.value not in {'++', '--'}:
+                return False
+        elif node.kind not in {'index', 'array'}:
+            return False
+        return all(expression(child, names) for child in node.children)
+
+    identifier = r'[A-Za-z_][A-Za-z_0-9]*'
+    integer = r'-?[0-9]+'
+
+    def block(statements, names):
+        names = set(names)
+        adaptors = set()
+        for stmt in statements:
+            if stmt.kind == 'cpp_stmt':
+                # A plain push on a checked queue or stack remains a native statement.
+                push = re.fullmatch(rf'\s*({identifier})\.push\(\s*({integer}|{identifier})\s*\);\s*', stmt.value)
+                if push and push[1] in adaptors and (push[2] in names or re.fullmatch(integer, push[2])):
+                    continue
+                if stmt.extra.get('kuma_fixed_statement_edits'):
+                    lowered = stmt.extra['kuma_fixed_statement_candidate']
+                    if not block([lowered], names):
+                        return False
+                else:
+                    match = re.fullmatch(r'\s*return\s+([A-Za-z_][A-Za-z_0-9]*)\s*;\s*', stmt.value)
+                    if not match or match[1] not in names:
+                        return False
+                continue
+            if stmt.kind == 'declare':
+                if (len(stmt.children) != 1 or not all(stock_cpp_identifier(n) and n not in names
+                                                       for n in stmt.value)
+                        or not expression(stmt.children[0], names)):
+                    return False
+                if (stmt.extra.get('type') and not stmt.extra.get('kuma_matrix_decl_type')
+                        and not (stmt.extra.get('kuma_fixed_decl_type') and fixed_type(stmt.extra['type']))):
+                    return False
+                if stmt.children[0].extra.get('kuma_mixed_adaptor'):
+                    adaptors.update(stmt.value)
+                names.update(stmt.value)
+            elif stmt.kind == 'assign':
+                if (stmt.value != '=' or len(stmt.children) != 2 or stmt.children[0].kind != 'name'
+                        or stmt.children[0].value not in names or not expression(stmt.children[1], names)):
+                    return False
+            elif stmt.kind in {'exprstmt', 'return'}:
+                if len(stmt.children) != 1 or not expression(stmt.children[0], names):
+                    return False
+            else:
+                return False
+        return True
+
+    def fixed_type(spelling):
+        match = re.fullmatch(r'(const\s+)?((?:vec\s*<\s*){0,2})modint\s*<\s*[0-9]+\s*>((?:\s*>){0,2})\s*(&)?',
+                             spelling)
+        return match and match[2].count('<') == match[3].count('>') and (not match[1] or match[4])
+
+    for function in functions:
+        params = [name for name, _ in function.extra['params']]
+        if (len(set(params)) != len(params) or not all(stock_cpp_identifier(n) for n in params)
+                or not all(fixed_type(t) for _, t in function.extra['params'])
+                or not fixed_type(function.extra['result'])
+                or not block(function.extra['body'], params)):
+            return False
+    if not block(body, set()):
+        return False
+    allowed = {'MixedQueue', 'MixedStack', 'PrintOptions', 'checked_input_dimension', 'checked_input_shape', 'init',
+               'kuma_arithmetic_scalar', 'kuma_numeric_vector', 'kuma_vector_add',
+               'kuma_vector_mul', 'kuma_vector_rmul', 'kuma_vector_same_size', 'kuma_vector_sub',
+               'print', 'read', 'read_all', 'read_mat', 'read_vec', 'string_repeat'}
+    try:
+        tokens = [t for t in lex(emitted, cpp=True) if t.kind not in {'NEWLINE', 'EOF'}]
+    except KumaError:
+        return False
+    return all(i + 2 < len(tokens) and tokens[i + 1].text == '::' and tokens[i + 2].text in allowed
+               for i, t in enumerate(tokens) if t.kind == 'IDENT' and t.text == 'kuma_rt')
 
 
 def mixed_stock_matrix_functions(blocks, tokens):
@@ -9709,9 +9903,24 @@ def transpile_cpp(source: str, filename: str, *, emitter=None,
     if emitter.compact:
         used = {t.text for t in parser.tokens if t.kind == 'IDENT'}
         aliases = [(name, definition) for name, definition in aliases if name in used]
+        generated = '\n'.join(preamble) + emitted_body
+        if (uses_modint_matrix and uses_fixed_modint and not has_main and not explicit_init
+                and len(preamble) == len(functions) and directives.count('#include "ac_math.hpp"') == 1
+                and all(t.text in {'#include "ac.hpp"', '#include "ac_math.hpp"', '#include "ac_io.hpp"',
+                                   '#include <bits/stdc++.h>'} for t in parser.tokens if t.kind == 'CPP_DIRECTIVE')):
+            matrix_header = compact_fixed_matrix_header(parser, functions, body, generated,
+                                                        uses_adaptors=uses_adaptors)
+            if matrix_header is not None:
+                directives[directives.index('#include "ac_math.hpp"')] = matrix_header
+                if not uses_adaptors:
+                    runtime = runtime.replace('#include "kuma.hpp"\n',
+                        '#pragma push_macro("kuma_gen_enable_mixed_adaptors")\n'
+                        '#undef kuma_gen_enable_mixed_adaptors\n'
+                        '#define kuma_gen_without_mixed_sequence_adapters\n#include "kuma.hpp"\n'
+                        '#undef kuma_gen_without_mixed_sequence_adapters\n'
+                        '#pragma pop_macro("kuma_gen_enable_mixed_adaptors")\n')
         # Explicit native main needs no Kuma runtime when lowering emitted no
         # runtime operations. Keep the wrapper's init/exception support otherwise.
-        generated = '\n'.join(preamble) + emitted_body
         if (has_main and any(re.match(r'#\s*include\s*[<"]ac\.hpp[>"]', t.text) for t in parser.tokens)
                 and 'kuma_rt::' not in generated and not emitter.uses_power):
             runtime = ''

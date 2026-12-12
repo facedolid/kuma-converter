@@ -339,6 +339,16 @@ GRAPH_VALUE_FIELDS = {"n": I32, "directed": BOOL, "edges": Type("vec", (GRAPH_ED
                       "adj": Type("vec", (Type("vec", (GRAPH_EDGE,)),))}
 
 
+def matrix_graph_weight(type_: Type) -> Type:
+    if type_.name in ("vec", "array") and type_.args:
+        type_ = type_.args[0]
+        if type_.name not in ("vec", "array"):
+            return VOID
+    elif type_.name != "matrix":
+        return VOID
+    return type_.args[0] if type_.args and type_.args[0] in (I64, F64) else VOID
+
+
 def graph_value_fields(type_: Type) -> dict[str, Type]:
     if type_ == REAL_GRAPH_VALUE:
         edges = Type("vec", (Type("tuple", (I32, I32, F64, I32)),))
@@ -471,8 +481,23 @@ UNARY_PREDICATE_CALLS = frozenset({
     "any_of", "all_of", "none_of", "count_if", "is_partitioned", "partition", "stable_partition", "partition_copy",
 })
 SPLIT_CALLS = frozenset({"split", "split_into", "getline_vec", "getline_into"})
-TEXT_CALLS = SPLIT_CALLS | {"to_upper", "to_lower", "ctoi", "itoc", "is_chars",
-                          "is_digits", "is_hex_digits", "eq_ignore_case", "base_convert"}
+ASCII_CASE_CALLS = frozenset({"to_upper", "to_lower"})
+_ASCII_DIGIT = "'0' <= {c} && {c} <= '9'"
+_ASCII_UPPER = "'A' <= {c} && {c} <= 'Z'"
+_ASCII_LOWER = "'a' <= {c} && {c} <= 'z'"
+ASCII_CHAR_PREDICATES = {
+    "is_digit": _ASCII_DIGIT,
+    "is_upper": _ASCII_UPPER,
+    "is_lower": _ASCII_LOWER,
+    "is_alpha": f"({_ASCII_UPPER}) || ({_ASCII_LOWER})",
+    "is_alnum": f"({_ASCII_DIGIT}) || ({_ASCII_UPPER}) || ({_ASCII_LOWER})",
+    "is_hex_digit": f"({_ASCII_DIGIT}) || ('A' <= {{c}} && {{c}} <= 'F') || ('a' <= {{c}} && {{c}} <= 'f')",
+    "is_space": "{c} == ' ' || (9 <= {c} && {c} <= 13)",
+}
+PURE_SCALAR_CALLS = frozenset({"abs", *ASCII_CHAR_PREDICATES})
+TEXT_CALLS = SPLIT_CALLS | ASCII_CASE_CALLS | {
+    *ASCII_CHAR_PREDICATES, "ctoi", "itoc", "is_chars", "is_digits", "is_hex_digits", "eq_ignore_case", "base_convert",
+}
 NUMBER_HELPER_CALLS = frozenset({"wrap0", "wrap1", "same_parity", "is_even", "is_odd", "sgn", "eq",
                                  "chmax", "chmin", "delta_update"})
 FILL_CALLS = frozenset({"fill", "generate", "iota"})
@@ -489,6 +514,9 @@ PREDICATE_INDEX_CALLS = frozenset({
 })
 VALUE_INDEX_CALLS = frozenset({"find", "rfind", "find_idx", "rfind_idx", "find_last_idx"})
 BOUND_QUERY_CALLS = frozenset({"lower_bound_idx", "upper_bound_idx", "equal_range_idx", "binary_search"})
+SEARCH_INTERVAL_CALLS = frozenset({"find_idx", "lower_bound_idx"})
+SEARCH_INTERVAL_OPTIONS = ("start", "end")
+SEARCH_INTERVAL_RECEIVERS = frozenset({"vec", "array", "deque", "list", "string"})
 NUMERIC_SEGMENT_FACTORIES = {
     "make_sum_segtree": "+", "make_gcd_segtree": "gcd", "make_and_segtree": "&",
     "make_or_segtree": "|", "make_xor_segtree": "^",
@@ -585,6 +613,7 @@ SEQUENCE_REORDER_CALLS = SEQUENCE_SELECTION_CALLS | SEQUENCE_HEAP_CALLS | {
 }
 GRAPH_IO_CALLS = GRAPH_READ_CALLS | {"write_graph"}
 BUILTINS = {
+    "abs",
     *GRAPH_IO_CALLS,
     *GRAPH_CONVERSIONS,
     "is_tree",
@@ -1556,6 +1585,10 @@ def emit_comparison_chain(operands, operators, fresh) -> str:
 
 class Compiler(DeclarationSupport):
     pure_string_length = True
+    pure_string_palindrome = True
+    # Mixed C++ probes also instantiate Compiler. Only the pure frontend
+    # and its editor queries opt in to the additional scalar builtins.
+    pure_scalar_calls = False
 
     def __init__(self, filename: str, *, optimize: bool = True):
         self.filename = filename
@@ -1576,6 +1609,8 @@ class Compiler(DeclarationSupport):
         self.uses_point = False
         self.point_projection_helper = None
         self.uses_graph = False
+        self.matrix_graph_builder = None
+        self.search_interval_builder = None
         self.uses_acl_floor_sum = False
         self.uses_math = False
         self.uses_convolution998 = False
@@ -3320,6 +3355,82 @@ class Compiler(DeclarationSupport):
                                 snapshot=string_append)
         ret = "" if result == VOID else "return "
         return Value(f"([&]() {{ auto&& {recv} = {receiver.code}; {ret}{tail.code}; }}())", result)
+
+    def ensure_matrix_graph_builder(self) -> str:
+        if self.matrix_graph_builder is None:
+            self.matrix_graph_builder = self.fresh("graph_from_matrix")
+            self.function_definitions.append(f"""template<class Cost>
+static auto {self.matrix_graph_builder}(const auto& input, bool directed) {{
+    const int n = ::ac_graph_detail::checked_walk_size(input.size(), "to_graph_from_matrix");
+    const auto require_square = [n](auto size) {{
+        if (size != static_cast<decltype(size)>(n))
+            throw std::invalid_argument("to_graph_from_matrix: expected a square matrix");
+    }};
+    if constexpr (requires {{ input.column_count(); }}) require_square(input.column_count());
+    for (int row = 0; row < n; ++row) require_square(input[row].size());
+
+    ::ac_graph_detail::CheckedGraphAs<Cost> graph(n, directed);
+    for (int row = 0; row < n; ++row) {{
+        for (int col = directed ? 0 : row; col < n; ++col) {{
+            const Cost cost = input[row][col];
+            if (cost != Cost{{}}) graph.add_edge(row, col, cost);
+            if (!directed && col != row && cost != input[col][row])
+                throw std::invalid_argument("to_graph_from_matrix: expected a symmetric matrix");
+        }}
+    }}
+    return graph;
+}}""")
+        return self.matrix_graph_builder
+
+    def interval_index(self, node, sequence, target, callbacks):
+        if sequence.type.name not in SEARCH_INTERVAL_RECEIVERS:
+            self.fail("start/end は配列・deque・list・文字列に指定してください", node.children[0])
+        # find_idx snapshots the search value. lower_bound_idx keeps the
+        # existing borrow of non-scalar keys while evaluating the bounds.
+        if node.value == "find_idx":
+            target = Value(f"static_cast<{target.type.cpp()}>({target.code})", target.type)
+        operands = [sequence, target]
+        bounds = {}
+        with self.protect(sequence.origins | target.origins):
+            for key, arg in node.extra["kwargs"].items():
+                bound = self.expr(arg)
+                if bound.type not in INTEGER_TYPES:
+                    self.fail(f"{node.value} の端点は整数にしてください", arg)
+                bounds[key] = len(operands)
+                operands.append(Value(f"static_cast<{bound.type.cpp()}>({bound.code})", bound.type))
+
+        if self.search_interval_builder is None:
+            self.search_interval_builder = self.fresh("search_interval")
+            self.function_definitions.append(f"""template<class R, class Start, class End>
+static auto {self.search_interval_builder}(const R& values, Start start, End end) {{
+    auto first = std::begin(values);
+    const auto sentinel = std::end(values);
+    using Difference = std::iter_difference_t<decltype(first)>;
+    const auto limit = static_cast<std::size_t>(std::numeric_limits<Difference>::max());
+    const auto left = ::kuma_rt::checked_vector_index(start, limit, true, "search interval: start out of range");
+    if (std::ranges::advance(first, static_cast<Difference>(left), sentinel) != 0)
+        throw std::out_of_range("search interval: start out of range");
+    if constexpr (std::same_as<End, std::nullopt_t>) {{
+        return std::ranges::subrange(first, sentinel);
+    }} else {{
+        const auto right = ::kuma_rt::checked_vector_index(end, limit, true, "search interval: end out of range");
+        if (left > right) throw std::invalid_argument("search interval: start exceeds end");
+        auto last = first;
+        if (std::ranges::advance(last, static_cast<Difference>(right - left), sentinel) != 0)
+            throw std::out_of_range("search interval: end out of range");
+        return std::ranges::subrange(first, last);
+    }}
+}}""")
+
+        def search(ns):
+            start = ns[bounds["start"]] if "start" in bounds else "0"
+            end = ns[bounds["end"]] if "end" in bounds else "std::nullopt"
+            interval = self.fresh("interval")
+            arguments = ", ".join([interval, ns[1], *callbacks])
+            return (f"([&]() {{ const auto {interval} = {self.search_interval_builder}({ns[0]}, {start}, {end}); "
+                    f"return ::ac_detail::checked_range_index(static_cast<::i128>({start}) + "
+                    f"::{node.value}({arguments})); }}())")
+        return self.ordered(operands, I32, search, borrow=True)
 
     def graph_adjacency_operand(self, node: Node, *, empty_default=None) -> Value:
         def empty(row):
@@ -5340,7 +5451,8 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
     def call_spread(self, node: Node) -> Value:
         name = node.value
         symbol = next((scope[name] for scope in reversed(self.scopes) if name in scope), None)
-        if symbol is None or self.named_functions.get(name) is not symbol or name in BUILTINS:
+        if (symbol is None or self.named_functions.get(name) is not symbol
+                or (name in BUILTINS and name not in PURE_SCALAR_CALLS)):
             self.fail("... で呼び出せるのは型付きの名前付き関数だけです", node, code="KUMA_CALL_SPREAD")
         function = self.lookup(name, Node("name", node.extra["callee_token"], name)).function
         parameters = [self.parameter(annotation, None, node) for _, annotation in function.node.extra["params"]]
@@ -5380,6 +5492,21 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
     def call(self, node: Node, expected: Type | None) -> Value:
         name, args = node.value, node.children
         kwargs = node.extra.get("kwargs", {})
+        if self.pure_scalar_calls and node.kind in ("call", "method") and name == "abs":
+            if len(args) != 1 or kwargs or node.extra.get("types") or node.extra.get("pointer"):
+                self.fail("abs(x) または x.abs() と書いてください", node)
+            value = self.expr(args[0])
+            t = value.type
+            if t in (F64, LD):
+                return Value(f"std::fabs({value.code})", t)
+            if t in (*UNSIGNED_INTEGER, U128):
+                return Value(f"static_cast<{t.cpp()}>({value.code})", t)
+            if t not in (*INTEGER, I128):
+                self.fail("abs の引数は整数か実数にしてください", args[0])
+            return self.ordered([value], t, lambda ns:
+                f'({ns[0]} == std::numeric_limits<{t.cpp()}>::min() ? '
+                f'throw std::overflow_error("abs: result out of range") : {ns[0]} < 0 ? -{ns[0]} : {ns[0]})',
+                snapshot=True)
         if node.kind == "call" and name in ("Point", "Point2", "Point3") and node.extra.get("types") and name not in self.records:
             result = self.parse_type(name + "<" + ",".join(node.extra["types"]) + ">", node.token)
             scalar, extent = result.args
@@ -5456,6 +5583,17 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
             if receiver.type != STRING:
                 self.fail("length() は文字列に使ってください", node)
             return self.ordered([receiver], I64, lambda ns: f"static_cast<long long>({ns[0]}.size())", borrow=True)
+        if node.kind == "method" and name == "is_palindrome" and self.pure_string_palindrome:
+            if len(args) != 1 or kwargs or node.extra.get("types") or node.extra.get("pointer"):
+                self.fail("文字列の is_palindrome() は引数なしで呼び出してください", node)
+            receiver = self.expr(args[0])
+            if receiver.type != STRING:
+                self.fail("is_palindrome() は文字列に使ってください", node)
+            code = ("([](const std::string& text) { const auto n = text.size(); "
+                    "for (std::string::size_type i = 0; i < n / 2; ++i) "
+                    "if (text[i] != text[n - 1 - i]) return false; "
+                    f"return true; }}(({receiver.code})))")
+            return Value(code, BOOL)
         if node.kind == "method" and name in VECTOR_INDEX_ARITIES:
             receiver = self.expr(args[0])
             if (receiver.type.name not in ("vec", "deque", "list", "string") or len(args) != VECTOR_INDEX_ARITIES[name] or kwargs
@@ -5866,6 +6004,25 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
             result = self.ordered(values, graph_type, read_graph_value, snapshot=True)
             result.code = self.input_guard(result.code, node)
             return result
+        if node.kind == "method" and name == "to_graph_from_matrix":
+            if (len(args) > 2 or kwargs.keys() - {"directed"} or (len(args) == 2 and kwargs)
+                    or node.extra.get("types") or node.extra.get("pointer")):
+                self.fail("A.to_graph_from_matrix([directed]) と書いてください", node)
+            empty = Type("vec", (Type("vec", (I64,)),))
+            matrix = self.graph_adjacency_operand(args[0], empty_default=empty)
+            weight = matrix_graph_weight(matrix.type)
+            if weight == VOID:
+                self.fail("to_graph_from_matrix は i64・f64 の二次元配列または matrix に使ってください", args[0])
+            option = args[1] if len(args) == 2 else kwargs.get("directed")
+            with self.protect(matrix.origins):
+                directed = self.expr(option) if option is not None else Value("false", BOOL)
+            if directed.type != BOOL:
+                self.fail("directed は bool にしてください", option)
+            self.uses_graph = True
+            builder = self.ensure_matrix_graph_builder()
+            result = REAL_GRAPH_VALUE if weight == F64 else GRAPH_VALUE
+            return self.ordered([matrix, directed], result,
+                                lambda ns: f"{builder}<{weight.cpp()}>({ns[0]}, {ns[1]})", borrow=True)
         if (node.kind == "call" and (name in GRAPH_CONVERSIONS or name == "write_graph")
                 or node.kind == "method" and name in ("to_edge_list", "to_adjacency_list", "write_graph")):
             constructor = name in ("graph", "graph_from_edges", "to_graph")
@@ -6878,6 +7035,17 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
             left = self.expr(args[0])
             right = self.expr(args[1], left.type if name == "concat" else None)
             if name == "repeat":
+                if self.pure_scalar_calls and left.type == CHAR:
+                    if right.type not in INTEGER_TYPES or node.extra.get("pointer"):
+                        self.fail("repeat の回数は整数にしてください", node)
+                    # Check the original count before narrowing even a u128 to size_t.
+                    return self.ordered([left, right], STRING, lambda ns:
+                        f'({ns[1]} <= 0 ? std::string{{}} : '
+                        f'static_cast<unsigned __int128>({ns[1]}) > std::numeric_limits<std::size_t>::max() ? '
+                        f'throw std::length_error("string repeat count overflows size_t") : '
+                        f'static_cast<std::size_t>({ns[1]}) > std::string{{}}.max_size() ? '
+                        f'throw std::length_error("string repeat exceeds string max_size") : '
+                        f'std::string(static_cast<std::size_t>({ns[1]}), {ns[0]}))', snapshot=True)
                 if left.type != STRING and left.type.name != "vec":
                     self.fail("repeat は文字列か配列に使ってください", node)
                 if right.type not in INTEGER:
@@ -7726,7 +7894,8 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
                         or stmt.extra.get('type') not in (None, 'auto')):
                     self.fail(f"{name} の演算関数では検査可能な値のローカル宣言だけ使えます", op)
                 local = stmt.value[0]
-                if local in local_types or local in BUILTINS or local in self.records or local in self.named_functions:
+                if (local in local_types or local in self.records or local in self.named_functions
+                        or (local in BUILTINS and local not in PURE_SCALAR_CALLS)):
                     self.fail(f"{name} の演算関数で名前の重複は使えません", op)
                 initializer = stmt.children[0]
                 inferred = projection(initializer)
@@ -8757,6 +8926,8 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
             borrow = self.optimize and all(pure_expression(a) for a in args) and all(pure_expression(a) for a in kwargs.values())
             return self.ordered(values + [v for _, v in options], VOID, printing, borrow=borrow)
         if kwargs and not ((node.kind == "method" and name == "split")
+                           or (node.kind in ("call", "method") and name in SEARCH_INTERVAL_CALLS
+                               and not kwargs.keys() - SEARCH_INTERVAL_OPTIONS)
                            or (node.kind in ("call", "method") and name in ORDERED_SUBSEQUENCES - {"prefix_lis_query"})
                            or (node.kind == "call" and
                                (name in AXIS_REDUCTIONS or name in MATRIX_ELIMINATION
@@ -9854,7 +10025,7 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
             return self.ordered([grid], grid.type, prefix2d_code, borrow=True)
         if node.kind in ("call", "method") and name in VALUE_INDEX_CALLS:
             aliases = name in ("find", "rfind")
-            if (len(args) not in (2, 3) or kwargs
+            if (len(args) not in (2, 3)
                     or node.extra.get("types") or node.extra.get("pointer")):
                 self.fail(f"{name}(列, 値[, 射影]) と書いてください", node)
             empty = args[0].kind == "array" and not args[0].children
@@ -9915,6 +10086,8 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
             if not self.equality_owned_type_supported(element):
                 self.fail("比較できる値を返す射影を指定してください", node)
             target = self.coerce(target, element, node)
+            if kwargs:
+                return self.interval_index(node, sequence, target, [projection] if projection is not None else [])
             def search_value(ns):
                 actual = f"{ns[0]}.snapshot()" if kind == "SortedList" else f"std::as_const({ns[0]})"
                 needs_value_conversion = kind in INDEX_VIEW_TYPES or kind in ("dict", "multimap", *HASH_MAPS)
@@ -12152,7 +12325,8 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
                 self.fail("join には文字列の配列と string または char の区切りを指定してください", node)
             return self.ordered([parts, separator], STRING,
                                 lambda ns: f"::kuma_rt::join_strings({', '.join(ns)})", borrow=True)
-        if node.kind in ("call", "method") and name in TEXT_CALLS:
+        if (node.kind in ("call", "method") and name in TEXT_CALLS
+                and (self.pure_scalar_calls or name not in ASCII_CHAR_PREDICATES)):
             if name in SPLIT_CALLS:
                 from_line = name.startswith("getline_")
                 into = name.endswith("_into")
@@ -12213,6 +12387,19 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
             if len(args) not in arities or kwargs or node.extra.get("types") or node.extra.get("pointer"):
                 self.fail(f"{name} の引数を確認してください", node)
             value = self.expr(args[0])
+            if self.pure_scalar_calls and name in ASCII_CHAR_PREDICATES:
+                predicate = ASCII_CHAR_PREDICATES[name]
+                if node.kind == "method" and value.type == STRING:
+                    return self.ordered([value], BOOL, lambda ns:
+                        f"::is_chars({ns[0]}, [](unsigned char c) {{ return {predicate.format(c='c')}; }})",
+                        borrow=True)
+                if value.type != CHAR:
+                    if node.kind == "method":
+                        self.fail(f"{name}() は char または文字列に使ってください", args[0])
+                    self.fail(f"{name} の入力は char にしてください", args[0])
+                return self.ordered([value], BOOL, lambda ns: predicate.format(c=ns[0]), snapshot=True)
+            if self.pure_scalar_calls and value.type == CHAR and name in ASCII_CASE_CALLS:
+                return Value(f"::ac_detail::ascii::{name}({value.code})", CHAR)
             if name == "ctoi":
                 if value.type != CHAR:
                     self.fail("ctoi の入力は char にしてください", args[0])
@@ -12225,6 +12412,8 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
                      'throw std::invalid_argument("itoc: value must be in [0, 9]"); '
                      f'return ::itoc(static_cast<int>({ns[0]})); }}())'))
             if value.type != STRING:
+                if self.pure_scalar_calls and name in ASCII_CASE_CALLS:
+                    self.fail(f"{name} の入力には char または文字列を渡してください", args[0])
                 self.fail(f"{name} の入力には文字列を渡してください", args[0])
             if name == "is_chars":
                 with self.protect(value.origins):
@@ -12259,7 +12448,7 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
                             'throw std::invalid_argument("base_convert: bases must be in [2, 36]"); '
                             f'return ::base_convert({ns[0]}, static_cast<int>({ns[1]}), static_cast<int>({ns[2]})); }}())')
                 return self.ordered([value, *limits], STRING, convert_radix, borrow=True)
-            result = STRING if name in ("to_upper", "to_lower") else BOOL
+            result = STRING if name in ASCII_CASE_CALLS else BOOL
             return self.ordered([value], result, lambda ns: f"::{name}({ns[0]})", borrow=True)
         if node.kind == "call" and name == "count_multiples_union":
             if len(args) != 2 or kwargs or node.extra.get("types"):
@@ -12590,7 +12779,7 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
                 self.fail("prefix_sum は数値または数値の組の配列に対応しています", node)
             return self.ordered([sequence], sequence.type, lambda ns: f"::prefix_sum({ns[0]})", borrow=True)
         if node.kind in ("call", "method") and name in BOUND_QUERY_CALLS:
-            if not 2 <= len(args) <= 4 or kwargs or node.extra.get("types") or node.extra.get("pointer"):
+            if not 2 <= len(args) <= 4 or node.extra.get("types") or node.extra.get("pointer"):
                 self.fail(f"{name}(列, 値[, 比較[, 射影]]) と書いてください", node)
             empty = args[0].kind == "array" and not args[0].children
             target = self.expr(args[1]) if empty else None
@@ -12645,6 +12834,8 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
             if not (membership and key in INTEGER and target.type in INTEGER):
                 target = self.coerce(target, key, node)
             result_type = BOOL if membership else Type("pair", (I32, I32)) if name == "equal_range_idx" else I32
+            if kwargs:
+                return self.interval_index(node, sequence, target, callbacks)
             def search_bound(ns):
                 actual = f"{ns[0]}.snapshot()" if kind == "SortedList" else f"std::as_const({ns[0]})"
                 routine = f"::{name}"
@@ -12933,7 +13124,8 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
                     self.owned(right, node)
                 bitset_shift = left.type.name == "bitset" and node.value in ("<<=", ">>=")
                 right = self.coerce(right, I64 if bitset_shift else left.type, node)
-            if node.value != "=":
+            bool_bitwise = left.type == BOOL and node.value in ("&=", "|=", "^=")
+            if node.value != "=" and not bool_bitwise:
                 if left.type.name == "bitset":
                     if node.value not in ("|=", "&=", "^=", "<<=", ">>="):
                         self.fail("この型の複合代入には対応していません", node)
@@ -12947,8 +13139,10 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
             target, source = self.fresh(), self.fresh()
             zero_check = (self.modint_unit_check(left.type, source, "division by zero")
                           if left.type.is_modint and node.value == "/=" else "")
+            assignment = (f"{target} = static_cast<bool>({target}) {node.value[0]} {source}"
+                          if bool_bitwise else f"{target} {node.value} {source}")
             return prefix + (f"{{ auto&& {target} = {left.code}; {right.type.cpp()} {source} = {right.code}; "
-                             f"{zero_check}{target} {node.value} {source}; }}")
+                             f"{zero_check}{assignment}; }}")
         if kind == "read":
             if node.extra.get("index1"):
                 target = self.expr(node.children[0])
@@ -13078,7 +13272,7 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
 
 def transpile(source: str, filename: str = "input.kuma", *, optimize: bool = True,
               mode: str = "auto", compile_commands=None, compact: bool = False) -> str:
-    from .native_cpp import native_cpp
+    from .native_cpp import native_cpp, source_mode
     from .cpp_interop import uses_cpp, transpile_cpp, CppEmitter
     from .source_archive import original_source_comment
     archive = original_source_comment(source, filename) if compact else ""
@@ -13097,6 +13291,10 @@ def transpile(source: str, filename: str = "input.kuma", *, optimize: bool = Tru
                                              marker=emitter.implicit_marker,
                                              vector_marker=emitter.vector_input_marker)
     compiler = Compiler(Path(filename).name if compact else filename, optimize=optimize)
+    compiler.pure_string_palindrome = source_mode(source, mode) == "auto"
+    # Unmarked pure programs also reach this compiler via the standalone
+    # converter's default mixed mode. C++ interop already returned above.
+    compiler.pure_scalar_calls = source_mode(source) == "auto"
     compiler.line_directives = not compact
     nodes = parse(source, mode=mode)
     compiler.infer_adjacent_sets = allows_adjacent_empty_sets(source, mode)
