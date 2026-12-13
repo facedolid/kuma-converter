@@ -110,6 +110,8 @@ def readonly_arrow(compiler, node, element):
 
 
 def pattern_types(pattern, type_, names):
+    if 'rest_index' in pattern.extra:
+        return False
     if pattern.kind == 'bind_name':
         names[pattern.value] = type_
         return True
@@ -134,7 +136,7 @@ def iteration_source(compiler, node, *, short_circuit=False):
     Nested/effectful arguments deliberately retain snapshot construction. Eager
     adapters before any/all must still be fully evaluated, even after a match.
     """
-    from .compiler import Value, Type, I64, BOOL, INTEGER
+    from .compiler import Value, Type, I64, BOOL, INTEGER_TYPES
     from .pipelines import pure_expression
     if node.kind not in ('call', 'method') or node.value not in ('zip', 'enumerate', 'zip_view', 'enumerate_view'):
         return compiler.expr(node)
@@ -152,9 +154,9 @@ def iteration_source(compiler, node, *, short_circuit=False):
             return compiler.expr(node)
         element = compiler.iter_element(values[0].type, node)
         start = compiler.expr(args[1] if len(args) == 2 else kwargs['start']) if len(args) == 2 or kwargs else Value('0LL', I64)
-        if start.type not in INTEGER:
+        if start.type not in INTEGER_TYPES:
             return compiler.expr(node)
-        values.append(compiler.coerce(start, I64, node))
+        values.append(compiler.enumerate_start(start, node))
         item = Type('tuple', (I64, element))
         factory = lambda ns: f'kuma_rt::borrow_enumerate<{element.cpp()}>({ns[0]}, {ns[1]})'
     else:
@@ -242,9 +244,12 @@ def lower_sum(compiler, node):
         result_type = current_type
     if result_type not in NUMBER:
         return None
-    source, setup = unpack_source(iteration_source(compiler, source_node))
+    range_loop = compiler.compact_range_loop(source_node) if comp else None
+    setup = ''
+    if range_loop is None:
+        source, setup = unpack_source(iteration_source(compiler, source_node))
     element = compiler.iter_element(source.type, node)
-    item, seq, output = (compiler.fresh(n) for n in ('fused_item', 'fused_source', 'fused_sum'))
+    item, output = (compiler.fresh(n) for n in ('fused_item', 'fused_sum'))
     statements = []
     with compiler.protect(source.origins), observing(compiler):
         if comp:
@@ -272,7 +277,18 @@ def lower_sum(compiler, node):
                     statements.append(f'{result.cpp()} {mapped} = ({code})({current});')
                     current, current_type = mapped, result
         result = F64 if current_type == F64 else I64
-        statements.append(f'{output} += {current};')
-    return Value(f'([&]() {{ {setup} auto&& {seq} = {source.code}; {result.cpp()} {output}{{}};\n'
-                 f'for (const auto& {item} : {seq}) {{\n' + '\n'.join(statements)
+        if result == I64:
+            statements.append(f'if (__builtin_add_overflow({output}, {current}, &{output})) '
+                              'throw ::std::overflow_error("sum: result does not fit the element type");')
+        else:
+            statements.append(f'{output} += {current};')
+    if range_loop is not None:
+        setup, head, cursor = range_loop
+        statements.insert(0, f'const long long {item} = {cursor};')
+    else:
+        seq = compiler.fresh('fused_source')
+        setup += f' auto&& {seq} = {source.code};'
+        head = f'for (const auto& {item} : {seq})'
+    return Value(f'([&]() {{ {setup} {result.cpp()} {output}{{}};\n'
+                 f'{head} {{\n' + '\n'.join(statements)
                  + f'\n}} return {output}; }}())', result)

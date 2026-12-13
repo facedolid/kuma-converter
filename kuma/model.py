@@ -28,7 +28,7 @@ def arrow_patterns(node: Node) -> dict[int, Node]:
     if patterns := node.extra.get("param_patterns"):
         return patterns
     if pattern := node.extra.get("param_pattern"):
-        return {node.extra.get("param_pattern_index", 0): pattern}
+        return {0: pattern}
     return {}
 
 
