@@ -3,133 +3,6 @@ from __future__ import annotations
 import re
 
 
-def allows_adjacent_empty_sets(source, mode='auto'):
-    from .cpp_interop import uses_cpp
-    from .native_cpp import source_mode
-    return source_mode(source, mode) == 'auto' and not uses_cpp(source)
-
-
-def adjacent_empty_set_initializers(nodes):
-    """Keep the stock mixed-set proof on its existing integer-only path."""
-    return (node_id for node_id, _ in adjacent_empty_collection_initializers(nodes, 'set'))
-
-
-def adjacent_empty_collection_initializers(nodes, family, *, pure_set=False):
-    """Prove the initializing mutation without changing source locations."""
-    from .model import Node
-
-    def mentions(value, name):
-        if isinstance(value, Node):
-            return ((value.kind in ('name', 'call') and value.value == name)
-                    or value.kind == 'declare' and name in value.value
-                    or mentions(value.children, name) or mentions(value.extra, name))
-        if isinstance(value, (list, tuple)):
-            return any(mentions(item, name) for item in value)
-        if isinstance(value, dict):
-            return any(mentions(item, name) for item in value.values())
-        return False
-
-    def expression(statement):
-        if statement.kind == 'exprstmt' and len(statement.children) == 1:
-            return statement.children[0]
-        return None
-
-    def direct_name(expr, name):
-        return expr.kind == 'name' and expr.value == name
-
-    def read_only(statement, name, key_type=None):
-        expr = expression(statement)
-        if not expr or expr.kind != 'call' or expr.value != 'print' or expr.extra.get('kwargs'):
-            return False
-        observers = ('size', 'empty', 'front', 'back') if family in ('list', 'deque') else ('size', 'empty')
-        lookups = ('at', 'contains') if family == 'dict' else ('contains', 'count')
-        def safe(arg):
-            if not mentions(arg, name) or direct_name(arg, name):
-                return True
-            if (key_type is not None and arg.kind == 'method' and arg.value in lookups
-                    and len(arg.children) == 2 and direct_name(arg.children[0], name)):
-                return (not any(arg.extra.get(key) for key in ('types', 'kwargs', 'pointer'))
-                        and literal_type(arg.children[1], dict_literal=family == "dict" or pure_set) == key_type)
-            if len(arg.children) != 1 or not direct_name(arg.children[0], name):
-                return False
-            return (not arg.extra.get('kwargs') and not arg.extra.get('types')
-                    and ((arg.kind == 'call' and arg.value == 'len')
-                         or (arg.kind == 'method' and arg.value in observers
-                             and not arg.extra.get('pointer'))))
-        return all(safe(arg) for arg in expr.children)
-
-    def literal_type(arg, *, dict_literal=False):
-        if dict_literal and arg.kind == 'literal' and arg.extra.get('type') in ('char', 'string'):
-            return arg.extra['type']
-        negative = arg.kind == 'unary' and arg.value == '-'
-        literal = arg.children[0] if negative else arg
-        digits = literal.token.text
-        limit = 2**63 if negative else 2**63 - 1
-        if (literal.kind == 'literal' and literal.extra.get('type') == 'i64'
-                and re.fullmatch(r'0|[1-9][0-9]{0,18}', digits) and int(digits) <= limit):
-            return 'i64'
-        return None
-
-    def dict_write_types(statement, name):
-        if statement.kind != 'assign' or statement.value != '=' or len(statement.children) != 2:
-            return None
-        target, value = statement.children
-        if (target.kind != 'index' or len(target.children) != 2
-                or not direct_name(target.children[0], name)):
-            return None
-        types = tuple(literal_type(arg, dict_literal=True) for arg in (target.children[1], value))
-        return types if None not in types else None
-
-    def sequence_push_types(statement, name):
-        call = expression(statement)
-        if (not call or call.kind != 'method' or call.value not in ('push_back', 'push_front')
-                or len(call.children) != 2 or not direct_name(call.children[0], name)
-                or any(call.extra.get(key) for key in ('types', 'kwargs', 'pointer'))):
-            return None
-        if literal_type(call.children[1], dict_literal=True) == 'string':
-            return ('string',)
-        return None
-
-    def set_insert_types(statement, name):
-        insert = expression(statement)
-        if (not insert or insert.kind != 'method' or insert.value != 'insert'
-                or len(insert.children) != 2 or not direct_name(insert.children[0], name)
-                or any(insert.extra.get(key) for key in ('kwargs', 'types', 'pointer'))):
-            return None
-        type_ = literal_type(insert.children[1], dict_literal=pure_set)
-        return (type_,) if type_ in ('i64', 'string') else None
-
-    for i, (decl, following) in enumerate(zip(nodes, nodes[1:])):
-        if (decl.kind != 'declare' or decl.extra.get('type') or len(decl.value) != 1
-                or len(decl.children) != 1 or following.token.line != decl.token.line + 1):
-            continue
-        init = decl.children[0]
-        if (init.kind != 'call' or init.value != family or init.children
-                or init.extra.get('types') or init.extra.get('kwargs')):
-            continue
-        name = decl.value[0]
-        if family == 'dict':
-            types = dict_write_types(following, name)
-            if types is None:
-                continue
-        elif family in ('list', 'deque'):
-            types = sequence_push_types(following, name)
-            if types is None:
-                continue
-        else:
-            types = set_insert_types(following, name)
-            if types is None:
-                continue
-        key_type = types[0] if family == 'dict' or (family == 'set' and pure_set) else None
-        if any(mentions(rest, name) and not read_only(rest, name, key_type)
-               and not (family == 'dict' and dict_write_types(rest, name) == types)
-               and not (family in ('list', 'deque') and sequence_push_types(rest, name) == types)
-               and not (family == 'set' and pure_set and set_insert_types(rest, name) == types)
-               for rest in nodes[i + 2:]):
-            continue
-        yield id(init), types
-
-
 class DeclarationSupport:
     def parse_type(self, text, token):
         from .compiler import parse_type
@@ -148,7 +21,7 @@ class DeclarationSupport:
 
     def prepare(self, nodes):
         """Register all signatures before checking bodies (mutual recursion is allowed)."""
-        from .compiler import FUNCTION, Function, I32, RESERVED, Type, VOID
+        from .compiler import FUNCTION, Function, RESERVED, Type, VOID
         entries = [node for node in nodes if node.kind == 'main_entry']
         if len(entries) > 1:
             self.fail('main: は1つだけ書いてください', entries[1])
@@ -158,16 +31,6 @@ class DeclarationSupport:
                     self.fail('main という関数と main: は併用できません', node)
                 if node.kind not in ('function', 'record', 'main_entry'):
                     self.fail('main: があるとき、他のトップレベルの実行文は書けません', node)
-        # Only straight-line entry blocks participate; no nested or named function inference.
-        entry_nodes = entries[0].extra['body'] if entries else nodes
-        self.adjacent_empty_sets = (dict(adjacent_empty_collection_initializers(entry_nodes, 'set', pure_set=True))
-                                    if self.infer_adjacent_sets else {})
-        self.adjacent_empty_dicts = (dict(adjacent_empty_collection_initializers(entry_nodes, 'dict'))
-                                     if self.infer_adjacent_sets else {})
-        self.adjacent_string_sequences = {
-            node_id for family in ('list', 'deque')
-            for node_id, _ in adjacent_empty_collection_initializers(entry_nodes, family)
-        } if self.infer_adjacent_sets else set()
         self.top_definitions = {id(node) for node in nodes if node.kind in ('function', 'record', 'main_entry')}
         for node in nodes:
             if node.kind != 'record':
@@ -190,6 +53,7 @@ class DeclarationSupport:
             cpp = Type('record:' + name).cpp()
             body = '\n'.join(f'{t.cpp()} kuma_field_{n}{{}};' for n, t, _ in fields)
             names = ', '.join('v.kuma_field_' + n for n, _, _ in fields)
+            descriptions = ' '.join(f'field("{n}", v.kuma_field_{n});' for n, _, _ in fields)
             self.record_definitions.append(
                 f'struct {cpp} {{\n{body}\n'
                 f'using kuma_gen_owned_record = void;\n'
@@ -197,6 +61,11 @@ class DeclarationSupport:
                 f'auto kuma_gen_value_fields() const {{ return std::tie(' + ', '.join('kuma_field_' + n for n, _, _ in fields) + '); }\n'
                 f'friend auto kuma_fields({cpp}& v) {{ return std::tie({names}); }}\n'
                 f'friend auto kuma_fields(const {cpp}& v) {{ return std::tie({names}); }}\n'
+                '#ifdef kuma_gen_struct_format\n'
+                f'template<class F> friend void kuma_describe(const {cpp}& v, F&& visit) {{\n'
+                f'visit("{name}", [&](auto field) {{ {descriptions} }});\n'
+                '}\n'
+                '#endif\n'
                 f'bool operator==(const {cpp}&) const = default;\n'
                 f'auto operator<=>(const {cpp}&) const = default;\n'
                 '};')
@@ -229,8 +98,6 @@ class DeclarationSupport:
             self.function_definitions.append(self.lower_named(symbol.function))
         # Top-level execution is main-local. Named functions cannot capture it.
         self.scopes.append({})
-        if not entries:
-            self.return_types, self.return_expected = [], I32
 
     def lower_named(self, function):
         from .compiler import VOID
@@ -252,21 +119,34 @@ class DeclarationSupport:
         finally:
             self.scopes, self.return_types, self.return_expected, self.loop_depth, self.protected_roots = saved
 
-    def construct_record(self, node):
-        from .compiler import Type
+    def construct_record(self, node, *, convert=None, direct=False):
+        from .compiler import Type, Value
         fields = self.records[node.value]
-        if node.extra.get('kwargs') or len(node.children) != len(fields):
+        if direct and len(node.children) > len(fields):
+            self.fail(f'{node.value}の初期値は宣言順に{len(fields)}個まで指定できます', node)
+        if node.extra.get('kwargs') or (not direct and len(node.children) != len(fields)):
             self.fail(f'{node.value}には宣言順に{len(fields)}個の値が必要です', node)
-        values = [self.coerce(self.expr(child, t), t, child) for child, (_, t, _) in zip(node.children, fields)]
-        for value in values:
-            self.owned(value, node)
+        convert = convert or self.coerce
         target = Type('record:' + node.value)
+        copy_type = target if direct and len(node.children) == 1 else None
+        values = []
+        for child, (_, t, _) in zip(node.children, fields):
+            value = self.expr(child, t, copy_type=copy_type)
+            if value.type == copy_type:
+                self.owned(value, node)
+                return value
+            value = convert(value, t, child)
+            self.owned(value, node)
+            values.append(value)
+        if direct:
+            return Value(target.cpp() + '{' + ', '.join(value.code for value in values) + '}', target)
         return self.ordered(values, target, lambda ns: target.cpp() + '{' + ', '.join(ns) + '}')
 
     def member(self, node, owner=None):
         from .compiler import (Value, graph_value_fields, GRAPH_RESULT_ACCESSORS, MATRIX_RESULT_TYPES,
-                               graph_result_fields, matrix_result_fields)
-        owner = self.expr(node.children[0]) if owner is None else owner
+                               DP_OPTIONS, dp_options_fields, graph_result_fields, matrix_result_fields)
+        if owner is None:
+            owner = self.expr(node.children[0], allow_dictionary_entry=True)
         # Point accessors are read-only; the shorthand shares the checks
         # and copy semantics of the explicit call.
         if owner.type.name == "Point" and node.value in ("x", "y", "z", "size"):
@@ -278,6 +158,14 @@ class DeclarationSupport:
             if node.value not in ("top", "bottom", "left", "right") or node.extra.get("pointer"):
                 self.fail(f"rectangle の境界がありません: {node.value}", node)
             return Value(f"static_cast<long long>(({owner.code}).{node.value})", I64)
+        if owner.type.name == DP_OPTIONS.name:
+            field = dp_options_fields(owner.type).get(node.value)
+            if field is None or node.extra.get("pointer"):
+                self.fail(f"dp_options のフィールドがありません: {node.value}", node)
+            access = f"({owner.code}).{node.value}"
+            if node.value == "method":
+                return Value(f"::ac_detail::dp::kuma_method_name({access})", field)
+            return Value(f"static_cast<{field.cpp()}>({access})", field)
         if owner.type.name == "graph":
             field = graph_value_fields(owner.type).get(node.value)
             if field is not None and not node.extra.get("pointer"):
@@ -302,6 +190,37 @@ class DeclarationSupport:
             if field is None or node.extra.get("pointer"):
                 self.fail(f"{owner.type} のフィールドがありません: {node.value}", node)
             method = GRAPH_RESULT_ACCESSORS.get(owner.type.name, {}).get(node.value)
+            if owner.type.name == "grid_bfs_result" and node.value == "dist":
+                return Value(f"([&]() {{ const auto& result = {owner.code}; const auto& path = result.native(); "
+                             "std::vector<std::pair<bool,long long>> out; out.reserve(path.dist.size()); "
+                             "for (auto d : path.dist) if (d == path.inf) out.emplace_back(false, 0); "
+                             "else out.emplace_back(true, d); return out; }())", field)
+            if owner.type.name == "floyd_warshall_result" and owner.type.args:
+                distance_type = owner.type.args[0]
+                return Value(f"([&]() {{ const auto& matrix = ({owner.code}).second; "
+                             f"{field.cpp()} out; out.reserve(matrix.size()); "
+                             "for (const auto& row : matrix) { auto& target = out.emplace_back(); target.reserve(row.size()); "
+                             "for (const auto& cell : row) if (cell.first == 1) "
+                             f'target.emplace_back(true, cell.second.value("floyd_warshall: distance does not fit in {distance_type}")); '
+                             "else target.emplace_back(false, 0); } return out; }())", field)
+            if owner.type.name == "bellman_ford_result" and owner.type.args:
+                if node.value == "dist":
+                    distance_type = owner.type.args[0]
+                    return Value(f"([&]() {{ const auto& result = {owner.code}; "
+                                 f"{field.cpp()} out; out.reserve(result.second.size()); "
+                                 "for (int v = 0; v < result.first.size(); ++v) { "
+                                 "if (!result.first.well_defined(v)) out.emplace_back(false, 0); "
+                                 f'else out.emplace_back(true, result.second[v]->value("bellman_ford: distance does not fit in {distance_type}")); '
+                                 "} return out; }())", field)
+                return Value(f"({owner.code}).first.{method}()", field)
+            if owner.type.name == "lowest_common_ancestor" and owner.type.args:
+                if node.value == "root_distance":
+                    distance_type = owner.type.args[0]
+                    return Value(f"([&]() {{ const auto& table = ({owner.code}).second; "
+                                 f"{field.cpp()} out; out.reserve(table.size()); "
+                                 f'for (const auto& sum : table) out.push_back(sum.value("lowest_common_ancestor: distance does not fit in {distance_type}")); '
+                                 "return out; }())", field)
+                return Value(f"({owner.code}).first.{method}()", field)
             if method:
                 return Value(f"({owner.code}).{method}()", field)
             return Value(f"static_cast<{field.cpp()}>(({owner.code}).{node.value})", field)
@@ -313,7 +232,9 @@ class DeclarationSupport:
             if not owner.lvalue:
                 code = f'static_cast<{field.cpp()}>({code})'
             return Value(code, field, lvalue=owner.lvalue,
-                         origins=owner.origins if owner.lvalue else frozenset(), readonly=owner.readonly)
+                         origins=owner.origins if owner.lvalue else frozenset(),
+                         readonly=owner.readonly or (owner.dictionary_entry and i == 0),
+                         iterator_owner=owner.iterator_owner if owner.lvalue else None)
         if owner.type.name == 'dfs_result':
             if node.value not in {'preorder', 'postorder', 'parent', 'parent_edge', 'depth', 'root', 'component',
                                   'entry_time', 'exit_time', 'roots'}:
@@ -346,7 +267,21 @@ class DeclarationSupport:
         if not owner.lvalue:
             # A reference into a temporary record must never escape this expression.
             code = f'([&]() -> {field.cpp()} {{ return {code}; }}())'
-        return Value(code, field, lvalue=owner.lvalue, origins=owner.origins if owner.lvalue else frozenset(), readonly=owner.readonly)
+        return Value(code, field, lvalue=owner.lvalue, origins=owner.origins if owner.lvalue else frozenset(),
+                     readonly=owner.readonly, iterator_owner=owner.iterator_owner if owner.lvalue else None)
+
+    def borrow_argument(self, argument, value, mode, borrowed, mutable):
+        if mode == 'ref':
+            self.writable(value, argument)
+            # Mutable references to subobjects require a finer lifetime model.
+            if argument.kind != 'name' or not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', value.code):
+                self.fail('変更可能な参照には変数全体を渡してください。要素・フィールド参照は未対応です', argument)
+            if value.origins & borrowed:
+                self.fail('同じ所有元を変更可能な参照引数と共有できません', argument)
+            mutable |= value.origins
+        elif value.origins & mutable:
+            self.fail('const参照と変更可能な参照の所有元が重複しています', argument)
+        return borrowed | value.origins, mutable
 
     def invoke(self, callee, arguments, node):
         from .compiler import FUNCTION, LAZY_SEGMENT_TREE, Value, VOID
@@ -366,7 +301,13 @@ class DeclarationSupport:
             with self.protect(borrowed):
                 value = self.reference_source(argument) if reference else self.expr(argument, expected)
             if reference:
-                expected, mode = value.type, 'const' if value.readonly else 'ref'
+                # Reuse reference-argument overlap checks. Mutable subobjects
+                # are excluded by the same rule as typed mutable arguments.
+                borrowed, mutable = self.borrow_argument(
+                    argument, value, 'const' if value.readonly else 'ref', borrowed, mutable)
+                values.append(value)
+                modes.append('const' if value.readonly else 'ref')
+                continue
             if value.type == FUNCTION:
                 if annotation:
                     self.fail('型注釈付きの引数には関数値を渡せません', argument)
@@ -383,18 +324,7 @@ class DeclarationSupport:
             else:
                 if value.type != expected:
                     self.fail('参照引数の型は完全に一致させてください', argument)
-                if mode == 'ref':
-                    self.writable(value, argument)
-                    # Restrict mutable references to complete variables. Subobjects and
-                    # vector<bool> proxies need a finer-grained lifetime/effect model.
-                    if argument.kind != 'name' or not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', value.code):
-                        self.fail('変更可能な参照には変数全体を渡してください。要素・フィールド参照は未対応です', argument)
-                    if value.origins & borrowed:
-                        self.fail('同じ所有元を変更可能な参照引数と共有できません', argument)
-                    mutable |= value.origins
-                elif value.origins & mutable:
-                    self.fail('const参照と変更可能な参照の所有元が重複しています', argument)
-                borrowed |= value.origins
+                borrowed, mutable = self.borrow_argument(argument, value, mode, borrowed, mutable)
             values.append(value)
             modes.append(mode)
         const_roots = frozenset().union(*(v.origins for v, m in zip(values, modes) if m == 'const'))

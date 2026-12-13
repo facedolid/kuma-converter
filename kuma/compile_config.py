@@ -32,6 +32,7 @@ _STOCK_ACL_ROOT_DIRS = frozenset({
 
 
 def stock_package_root() -> Path:
+    """Source checkout root, or the relocated standalone converter root."""
     return Path(__file__).resolve().parents[1]
 
 
@@ -106,8 +107,6 @@ def stock_compiler_preprocessing(filename: str | Path, compile_commands=None) ->
         r'/(?:opt/homebrew|usr/local)/Cellar/(?:gcc|llvm)(?:@\d+)?/[^/]+/bin/)'
         r'(?:clang(?:\+\+)?|g\+\+)(?:-\d+)?', path
     )) and stock_cpp_flags((*flags, *arguments))
-
-
 @dataclass(frozen=True)
 class CompileConfig:
     flags: tuple[str, ...] = ()

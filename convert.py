@@ -11,7 +11,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("-o", "--output", type=Path, required=True)
-    parser.add_argument("--mode", choices=("auto", "cpp", "mixed"), default="mixed")
+    parser.add_argument("--mode", choices=("auto", "cpp", "mixed"))
     parser.add_argument("--compile-commands", type=Path)
     args = parser.parse_args()
     if args.source.resolve() == args.output.resolve():
@@ -20,8 +20,9 @@ def main():
     try:
         with args.source.open(encoding="utf-8", newline="") as stream:
             source = stream.read()
-        result = transpile(source, str(args.source), mode=args.mode,
-                           compile_commands=args.compile_commands, compact=True)
+        result = transpile(source, str(args.source), mode=args.mode or "auto",
+                           compile_commands=args.compile_commands, compact=True,
+                           probe_native=args.mode is not None)
         with args.output.open("x", encoding="utf-8", newline="") as stream:
             stream.write(result)
     except KumaError as error:

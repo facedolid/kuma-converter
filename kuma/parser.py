@@ -10,14 +10,36 @@ from .native_cpp import source_mode
 
 
 _SCALARS = {
-    "i64", "i32", "ll", "int", "long", "double", "f64", "bool",
+    "i64", "i32", "i128", "u32", "u64", "u128", "ll", "int", "long", "double", "f64", "ld", "bool",
     "str", "string", "char", "void",
 }
-POINT_NUMERIC_TYPES = frozenset({"i128", "u32", "u64", "u128", "ld"})
 _CONSTRUCTORS = {"set", "dict", "map", "pair"}
+_DIRECT_INIT_SCALARS = _SCALARS - {"void", "long"} | {"long long"}
+_COUNTED_SEQUENCES = {"vec", "vector", "deque", "list"}
 FIXED_MODULI = {"mint998244353": 998244353, "mint1000000007": 1000000007}
 QUEUE_STACK = frozenset({"queue", "stack"})
-VECTOR_INDEX_ARITIES = {"insert_at": 3, "erase_at": 2, "erase_range": 3, "pop_at": 2}
+_DIRECT_INIT_SEQUENCES = QUEUE_STACK | {"deque", "list", "min_heap", "max_heap", "setpq"}
+_DIRECT_INIT_AGGREGATES = _DIRECT_INIT_SEQUENCES | {"vec", "vector", "pair", "tuple", "Point", "Point2", "Point3"}
+_DIRECT_INIT_MODINTS = set(FIXED_MODULI) | {"modint", "dynamic_modint"}
+_DIRECT_INIT_ASSOCIATIVE = {"set", "dict", "map", "multiset", "multimap", "unordered_set", "unordered_map",
+                            "unordered_multiset", "unordered_multimap"}
+_DIRECT_INIT_NESTED_BRACES = _DIRECT_INIT_ASSOCIATIVE | {
+    "vec", "vector", "pair", "tuple", "matrix", "optional", "fenwick", "range_fenwick", "segment_tree",
+    "sparse_table", "disjoint_sparse_table", "sliding_window_aggregation", "lazy_segment_tree",
+}
+_DIRECT_INIT_BRACES = _DIRECT_INIT_AGGREGATES | _DIRECT_INIT_MODINTS | _DIRECT_INIT_NESTED_BRACES | {
+    "array", "auto", "comb", "graph", "union_find", "weighted_union_find",
+    "scc_graph", "two_sat", "max_flow", "min_cost_flow",
+}
+_DIRECT_INIT_PARENS = _DIRECT_INIT_BRACES | _DIRECT_INIT_SCALARS
+VECTOR_INDEX_ARITIES = {"insert_at": 3, "erase_at": 2, "erase_range": 3, "pop_at": 2, "emplace_at": None}
+
+
+def vector_index_arity(method: str, count: int) -> bool:
+    arity = VECTOR_INDEX_ARITIES[method]
+    return count >= 2 if arity is None else count == arity
+
+
 _TYPE_NAMES = _SCALARS | {"vec", "vector", "tuple", "auto", "prefix2d", *_CONSTRUCTORS}
 _BARE_CALLS = {
     "input", "print", "debug", "sort", "reverse", "sum", "len", "size",
@@ -45,8 +67,9 @@ _BINDING_POWER = {
 class Parser:
     def __init__(self, source: str, *, cpp: bool = False, mode: str = "auto"):
         self.cpp = cpp
-        self.type_names = _TYPE_NAMES if cpp else _TYPE_NAMES | POINT_NUMERIC_TYPES
-        self.allow_array_spread = not cpp and source_mode(source, mode) == "auto"
+        self.source_lines = source.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        self.pure_mode = not cpp and source_mode(source, mode) == "auto"
+        self.allow_array_spread = self.pure_mode
         self.allow_dict_spread = self.allow_array_spread
         self.allow_call_spread = self.allow_array_spread
         self.has_ellipsis = "..." in source
@@ -59,8 +82,9 @@ class Parser:
         self.record_depth = 0
         self.main_entry_depth = 0
         # Recognize type spellings before parsing; the resolver validates their definitions.
-        self.user_types = {self.tokens[i + 1].text for i, t in enumerate(self.tokens[:-1])
-                           if t.text == "struct" and self.tokens[i + 1].kind == "IDENT"}
+        self.record_types = {self.tokens[i + 1].text for i, t in enumerate(self.tokens[:-1])
+                             if t.text == "struct" and self.tokens[i + 1].kind == "IDENT"}
+        self.user_types = self.record_types.copy()
         if not cpp:
             self.user_types.update((*FIXED_MODULI, "modint", "dynamic_modint", "range_add_range_sum", "range_add_range_min", "range_add_range_max",
                                     "range_assign_range_min", "max_flow",
@@ -205,17 +229,18 @@ class Parser:
             self.separators()
         return result
 
-    def end_statement(self) -> None:
-        if self.current.kind in {"NEWLINE", "EOF"} or self.current.text in {";", "}"}:
+    def end_statement(self, *, end_at: tuple[str, ...] = ()) -> None:
+        if self.current.kind in {"NEWLINE", "EOF"} or self.current.text in (";", "}", *end_at):
             return
         if self.current.kind == "IDENT":
             raise KumaError("文の続きが解釈できません", self.current,
                             hint="入れ子の呼び出しは print max(a,b) のように () を残してください。同じ行の別の文は ; で区切ります。")
         raise KumaError("文末には改行または ; が必要です", self.current)
 
-    def statement(self) -> Node:
+    def statement(self, *, check_indent: bool = True, end_at: tuple[str, ...] = ()) -> Node:
         start = self.current
-        self.structural_indent(start)
+        if check_indent:
+            self.structural_indent(start)
         if self.record_depth:
             field_type = self.type_name()
             names = [self.identifier().text]
@@ -244,10 +269,13 @@ class Parser:
             return self.parse_main_entry(start)
         if start.text == "if":
             return self.if_statement()
+        if not self.cpp and start.text == "switch" and self.switch_ahead():
+            return self.switch_statement()
         if start.text == "while":
             self.take()
-            condition = self.control_condition()
-            return Node("while", start, children=[condition], extra={"body": self.block(start)})
+            initializer, condition = self.control_header("while")
+            return Node("while", start, children=[condition],
+                        extra={"body": self.block(start), "initializer": initializer})
         if start.text == "rep":
             return self.rep_statement()
         if start.text == "for":
@@ -281,13 +309,11 @@ class Parser:
             self.end_statement()
             return Node("write", start, children=arguments)
         if start.text == "return":
-            # Pure top-level execution belongs to the implicit entry.
-            if self.cpp and not self.lambda_depth and not self.main_entry_depth:
-                raise KumaError("return は関数の本体で使用してください", start)
             self.take()
             values = [] if self.at_end() else [self.rhs()]
             self.end_statement()
-            return Node("return", start, children=values)
+            kind = "return" if self.cpp or self.lambda_depth else "entry_return"
+            return Node(kind, start, children=values)
         if start.text == "else":
             raise KumaError("対応する if がありません。else の字下げを確認してください", start)
         if start.text in {"function", "struct", "class", "namespace", "using", "template"}:
@@ -300,32 +326,48 @@ class Parser:
             self.end_statement()
             return Node("ref_declare", start, children=[value], extra={"pattern": reference})
 
+        if pattern := self.structured_pattern():
+            value = self.binding_initializer("構造化束縛", "初期値")
+            self.end_statement()
+            return Node("structured_declare", start, children=[value], extra={"pattern": pattern})
+
         # A short declaration can bind several names, but is never an assignment.
         position = self.position
-        if start.kind == "IDENT":
-            first = self.take()
+        if start.kind == "IDENT" or not self.cpp and start.text == "*":
+            rests = [0] if not self.cpp and self.accept("*") else []
+            first = self.identifier()
             names = [first.text]
             name_tokens = [first]
+            complete_names = True
             while self.accept(","):
                 self.newlines()
+                if not self.cpp and self.accept("*"):
+                    rests.append(len(names))
+                if "," in end_at and self.current.kind != "IDENT":
+                    complete_names = False
+                    break
                 token = self.identifier()
                 names.append(token.text)
                 name_tokens.append(token)
-            if self.accept(":="):
+            if complete_names and self.accept(":="):
+                if len(rests) > 1:
+                    raise KumaError("残りの要素を受け取る * は宣言に1つだけ指定してください", start)
                 self.newlines()
                 value = self.rhs()
                 self.end_statement()
                 # A known scalar type in a zero-dimensional input applies to
                 # each name. Compound and unknown C++ types retain their
                 # existing structured-binding meaning.
-                if (len(names) > 1 and value.kind == "call" and value.value == "input"
+                if (not rests and len(names) > 1 and value.kind == "call" and value.value == "input"
                         and not value.children and not value.extra.get("kwargs")):
                     types = value.extra.get("types", [])
                     if len(types) > 1 and len(types) != len(names):
                         raise KumaError("inputの型の数と分割宣言の名前の数を揃えてください", value.token)
-                    if len(types) == 1 and types[0] in {"i32", "int", "i64", "ll", "long long", "f64", "double", "bool", "char", "string", "str", "std::string"}:
+                    if len(types) == 1 and types[0] in {"i32", "int", "i64", "ll", "long long", "i128", "u32", "u64", "u128", "f64", "ld", "double", "bool", "char", "string", "str", "std::string"}:
                         value.extra["types"] = types * len(names)
                 extra = {"type": None}
+                if rests:
+                    extra["rest_index"] = rests[0]
                 if len(names) > 1:
                     extra["name_tokens"] = name_tokens
                 return Node("declare", start, names, [value], extra)
@@ -335,9 +377,15 @@ class Parser:
                              and self.queue_stack_type_head(self.current, self.tokens[self.position + 1]))
         lazy_type_head = (not self.cpp and self.current.text == "lazy_segment_tree"
                           and self.tokens[self.position + 1].text == "<"
-                          and self.tokens[self.position + 2].text in self.type_names | self.user_types | {"("})
+                          and self.tokens[self.position + 2].text in _TYPE_NAMES | self.user_types | {"("})
         point_type_head = self.point_type_head()
-        if ((self.current.text in self.type_names | self.user_types and self.tokens[self.position + 1].text != "(")
+        point_container_type_head = (not self.cpp and self.current.text in {"deque", "min_heap", "max_heap"}
+                                     and self.current.text not in self.user_types
+                                     and self.tokens[self.position + 1].text == "<"
+                                     and self.tokens[self.position + 2].text in {"Point", "Point2", "Point3"}
+                                     and self.tokens[self.position + 3].text == "<")
+        readonly = self.pure_mode and start.text == "const" and self.tokens[self.position + 1].kind == "IDENT"
+        if (readonly or (self.current.text in _TYPE_NAMES | self.user_types and self.tokens[self.position + 1].text != "(")
                 or (not self.cpp and self.current.text == "random_engine"
                     and self.tokens[self.position + 1].kind == "IDENT")
                 or (self.current.text == "bitset" and self.current.text not in self.user_types
@@ -349,67 +397,160 @@ class Parser:
                                            "subset_sum_counter"})
                     and self.current.text not in self.user_types
                     and self.tokens[self.position + 1].text == "<"
-                    and (self.tokens[self.position + 2].text in self.type_names | self.user_types or self.tokens[self.position + 2].text == "("))
-                or adaptor_type_head or lazy_type_head or point_type_head
+                    and (self.tokens[self.position + 2].text in _TYPE_NAMES | self.user_types or self.tokens[self.position + 2].text == "("))
+                or adaptor_type_head or lazy_type_head or point_type_head or point_container_type_head
                 or (self.current.text in {"max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "union_find", "dfs_result"} and self.tokens[self.position + 1].kind == "IDENT"
-                    and self.tokens[self.position + 2].text in {"=", "{"})
+                    and (self.tokens[self.position + 2].text in {"=", "{"}
+                         or self.pure_mode and self.current.text == "union_find"
+                         and self.tokens[self.position + 2].text == "("))
                 or self.current.text == "("):
             position = self.position
             depth = self.group_depth
             split_mark = len(self.type_splits)
             try:
+                if readonly:
+                    self.take()
                 declared_type = self.type_name()
             except KumaError:
                 # A tuple or contextual adaptor prefix may instead be an expression.
-                if start.text != "(" and not adaptor_type_head and not lazy_type_head and not point_type_head:
+                if start.text != "(" and not (adaptor_type_head or lazy_type_head or point_type_head or point_container_type_head):
                     raise
                 self.restore_type_trial(position, depth, split_mark)
             else:
+                if self.pure_mode and not check_indent:
+                    self.soft_newlines()
+                if self.pure_mode and self.accept("&"):
+                    name = self.identifier()
+                    value = self.binding_initializer("参照の宣言", "参照元")
+                    self.end_statement()
+                    pattern = Node("bind_name", name, name.text,
+                                   extra={"reference": True, "readonly": readonly})
+                    return Node("ref_declare", start, children=[value],
+                                extra={"pattern": pattern, "type": None if declared_type == "auto" else declared_type})
                 # For these new contextual spellings a declaration needs a
                 # named initializer; queue<T>value alone can be a comparison.
+                spaced_adaptor_initializer = (self.pure_mode and adaptor_type_head
+                                              and self.tokens[self.position + 1].text == "("
+                                              and not self.joined(self.tokens[self.position - 1], self.current))
                 if (self.current.kind == "IDENT" and (not adaptor_type_head
+                        or spaced_adaptor_initializer
                         or self.tokens[self.position + 1].text in {"=", "{"})):
                     name = self.take()
+                    family = declared_type.split("<", 1)[0]
                     if self.current.text == "(":
-                        params = self.parameters(typed=True)
-                        return self.function_body(start, name, params, declared_type)
-                    if self.accept("{"):
-                        self.newlines()
-                        if self.current.text != "}" and not self.cpp and declared_type in {
-                                "i32", "int", "i64", "ll", "long long", "f64", "double", "bool", "char", "string", "str"}:
-                            self.group_depth += 1
-                            try:
-                                value = self.rhs()
-                                self.newlines()
-                                self.expect("}", "波括弧の初期値は1つだけ指定してください")
-                            finally:
-                                self.group_depth -= 1
-                            self.end_statement()
-                            return Node("declare", start, [name.text], [value], {"type": declared_type})
-                        self.expect("}", "この型の値初期化は空の {} を使ってください")
-                        if declared_type in {"auto", "void"}:
-                            raise KumaError("空の {} で初期化できる具体的な型が必要です", start)
-                        self.end_statement()
-                        value = Node("default_init", start, declared_type)
-                        return Node("declare", start, [name.text], [value], {"type": declared_type})
-                    self.expect("=", "型付き宣言には初期値が必要です。例: i64 x = 0")
-                    self.newlines()
-                    value = self.rhs()
-                    self.end_statement()
-                    return Node("declare", start, [name.text], [value], {"type": None if declared_type == "auto" else declared_type})
+                        position = self.position
+                        depth = self.group_depth
+                        split_mark = len(self.type_splits)
+                        try:
+                            params = self.parameters(typed=True)
+                        except KumaError:
+                            if not self.pure_mode or (family not in _DIRECT_INIT_PARENS
+                                                     and family not in self.record_types):
+                                raise
+                            self.restore_type_trial(position, depth, split_mark)
+                        else:
+                            if readonly:
+                                raise KumaError("const は変数宣言に指定してください", start)
+                            return self.function_body(start, name, params, declared_type)
+                    return self.typed_declaration(start, name, declared_type, readonly=readonly)
                 self.restore_type_trial(position, depth, split_mark)
 
+        return self.assignment_or_expression(start, end_at=end_at)
+
+    def binding_initializer(self, label: str, source: str) -> Node:
+        opening = self.current
+        if opening.text in ("(", "{"):
+            arguments, keywords = self.arguments(opening=opening.text)
+            if len(arguments) != 1 or keywords:
+                raise KumaError(f"{label}には{source}を1つ指定してください", opening)
+            return arguments[0]
+        self.expect("=", f"{label}には{source}を指定してください")
+        self.newlines()
+        return self.rhs()
+
+    def assignment_or_expression(self, start: Token, *, end_at: tuple[str, ...] = ()) -> Node:
         left = self.rhs()
         if self.current.text in _ASSIGNMENTS:
             operator = self.take()
-            if left.kind not in {"name", "index", "member", "slice"}:
+            accessor = not self.cpp and left.kind == "method" and left.value in ("at", "front", "back", "top")
+            dereference = self.pure_mode and left.kind == "unary" and left.value == "*"
+            matrix_cell = self.pure_mode and left.kind in ("call", "invoke")
+            if not (accessor or dereference or matrix_cell) and left.kind not in {"name", "index", "member", "slice"}:
                 raise KumaError("代入先は変数または配列要素である必要があります", left.token)
             self.newlines()
             right = self.rhs()
-            self.end_statement()
+            self.end_statement(end_at=end_at)
             return Node("assign", start, operator.text, [left, right], {"operator_token": operator})
-        self.end_statement()
+        self.end_statement(end_at=end_at)
         return Node("exprstmt", start, children=[left])
+
+    def typed_declaration(self, start: Token, name: Token, type_: str, *, readonly: bool) -> Node:
+        declaration = {"type": None if type_ == "auto" else type_, "readonly": readonly}
+        declarators = [Node("declare", start, [name.text], [self.typed_initial_value(type_)], declaration)]
+        while self.pure_mode and self.accept(","):
+            self.newlines()
+            name = self.identifier()
+            declarators.append(Node("declare", name, [name.text], [self.typed_initial_value(type_)], declaration.copy()))
+        self.end_statement()
+        if len(declarators) == 1:
+            return declarators[0]
+        return Node("declare_group", start, children=declarators)
+
+    def typed_initial_value(self, type_: str) -> Node:
+        copy_list = self.pure_mode and type_ != "auto" and bool(self.accept("="))
+        if copy_list:
+            self.newlines()
+            if self.current.text != "{":
+                return self.rhs(declarator=True)
+        opening = self.current
+        family = type_.split("<", 1)[0]
+        parenthesized = opening.text == "(" and (family in _DIRECT_INIT_PARENS or family in self.record_types)
+        listed = opening.text == "{" and (family in _DIRECT_INIT_BRACES or family in self.record_types)
+        listed |= copy_list and family in _DIRECT_INIT_SCALARS
+        if self.pure_mode and (parenthesized or listed):
+            mark, depth, split = self.position, self.group_depth, len(self.type_splits)
+            brace_elements = None
+            if family == "array" or family in self.record_types or (listed and family in _DIRECT_INIT_NESTED_BRACES):
+                brace_elements = "direct_init"
+            elif listed and family in _DIRECT_INIT_SEQUENCES:
+                brace_elements = "adaptor_init"
+            try:
+                arguments, keywords = self.arguments(opening=opening.text, brace_elements=brace_elements,
+                                                      fill_braces=parenthesized and family in _COUNTED_SEQUENCES)
+            except KumaError:
+                if not copy_list:
+                    raise
+                # Dictionary spreads and comprehensions are ordinary RHS expressions.
+                self.restore_type_trial(mark, depth, split)
+            else:
+                if keywords:
+                    raise KumaError("型付き変数の初期値には位置引数を指定してください", opening)
+                if not arguments and opening.text == "(":
+                    raise KumaError("変数の値初期化には空の {} を使ってください", opening)
+                if not arguments and type_ == "auto":
+                    raise KumaError("空の {} で初期化できる具体的な型が必要です", opening)
+                return (Node("direct_init", opening, opening.text, arguments) if arguments
+                        else Node("default_init", opening, type_))
+        if copy_list:
+            return self.rhs(declarator=True)
+        if self.accept("{"):
+            self.newlines()
+            if self.current.text != "}" and not self.cpp and type_ in _DIRECT_INIT_SCALARS:
+                self.group_depth += 1
+                try:
+                    value = self.rhs()
+                    self.newlines()
+                    self.expect("}", "波括弧の初期値は1つだけ指定してください")
+                finally:
+                    self.group_depth -= 1
+                return value
+            self.expect("}", "この型の値初期化は空の {} を使ってください")
+            if type_ in {"auto", "void"}:
+                raise KumaError("空の {} で初期化できる具体的な型が必要です", opening)
+            return Node("default_init", opening, type_)
+        self.expect("=", "型付き宣言には初期値が必要です。例: i64 x = 0")
+        self.newlines()
+        return self.rhs(declarator=self.pure_mode)
 
     def block(self, header: Token) -> list[Node]:
         if self.current.kind == "NEWLINE":
@@ -470,9 +611,25 @@ class Parser:
     def control_condition(self) -> Node:
         return self.expression()
 
+    def parenthesized_semicolon_ahead(self) -> bool:
+        if self.current.text != "(" or self.cpp:
+            return False
+        depth = 0
+        for index in range(self.position + 1, len(self.tokens)):
+            token = self.tokens[index]
+            if token.kind in {"(", "[", "{"}:
+                depth += 1
+            elif token.kind in {")", "]", "}"}:
+                if depth == 0:
+                    break
+                depth -= 1
+            elif token.kind == ";" and depth == 0:
+                return True
+        return False
+
     def if_statement(self) -> Node:
         start = self.expect("if")
-        condition = self.control_condition()
+        initializer, condition = self.control_header("if")
         body = self.block(start)
         after_body = self.position
         self.newlines()
@@ -489,7 +646,120 @@ class Parser:
                 otherwise = self.block(alternative)
         else:
             self.position = after_body
-        return Node("if", start, children=[condition], extra={"body": body, "else": otherwise})
+        return Node("if", start, children=[condition],
+                    extra={"body": body, "else": otherwise, "initializer": initializer})
+
+    def control_header(self, keyword: str) -> tuple[Node | None, Node]:
+        initialized = (keyword != "while" and (keyword == "if" or self.pure_mode)
+                       and self.parenthesized_semicolon_ahead())
+        if keyword != "switch" and not initialized and (not self.pure_mode or self.current.text != "("):
+            return None, self.control_condition()
+        mark, depth, split = self.position, self.group_depth, len(self.type_splits)
+        self.expect("(")
+        self.group_depth += 1
+        try:
+            initializer = self.control_initializer(keyword) if initialized else None
+            declared = self.condition_declaration() if self.pure_mode else None
+            if declared is not None:
+                condition_initializer, condition = declared
+                initializer = (condition_initializer if initializer is None else
+                               Node("control_initializers", initializer.token,
+                                    children=[initializer, condition_initializer]))
+            elif initialized or keyword == "switch":
+                condition = self.control_condition()
+            else:
+                self.restore_type_trial(mark, depth, split)
+                return None, self.control_condition()
+            self.soft_newlines()
+            self.expect(")")
+            return initializer, condition
+        finally:
+            self.group_depth = depth
+
+    def condition_declaration(self) -> tuple[Node, Node] | None:
+        self.soft_newlines()
+        start = self.current
+        mark, depth, split = self.position, self.group_depth, len(self.type_splits)
+        readonly = bool(self.accept("const"))
+        try:
+            type_ = self.type_name()
+            self.soft_newlines()
+            name = self.identifier()
+            self.soft_newlines()
+        except KumaError:
+            self.restore_type_trial(mark, depth, split)
+            return None
+        if self.current.text not in ("=", "{"):
+            self.restore_type_trial(mark, depth, split)
+            return None
+        value = self.typed_initial_value(type_)
+        declaration = Node("declare", start, [name.text], [value],
+                           {"type": None if type_ == "auto" else type_, "readonly": readonly})
+        return declaration, Node("name", name, name.text)
+
+    def control_initializer(self, keyword: str) -> Node | None:
+        self.soft_newlines()
+        if self.pure_mode:
+            initializers = self.pure_control_initializers(keyword)
+            if len(initializers) > 1:
+                initializer = Node("control_initializers", initializers[0].token, children=initializers)
+            else:
+                initializer = initializers[0] if initializers else None
+        else:
+            initializer = self.statement(check_indent=False)
+            if initializer.kind not in {"declare", "declare_group", "ref_declare", "structured_declare"}:
+                raise KumaError(f"{keyword} の ; の前には初期値を持つ宣言を書いてください", initializer.token)
+        self.soft_newlines()
+        self.expect(";")
+        self.soft_newlines()
+        return initializer
+
+    def switch_ahead(self) -> bool:
+        if self.tokens[self.position + 1].text != "(":
+            return False
+        depth = 0
+        for index in range(self.position + 1, len(self.tokens)):
+            kind = self.tokens[index].kind
+            if kind == "(":
+                depth += 1
+            elif kind == ")":
+                depth -= 1
+                if depth == 0:
+                    index += 1
+                    while self.tokens[index].kind == "NEWLINE":
+                        index += 1
+                    return self.tokens[index].text == "{"
+        return False
+
+    def switch_statement(self) -> Node:
+        start = self.expect("switch")
+        initializer, subject = self.control_header("switch")
+        self.newlines()
+        self.expect("{", "switch の本体は { ... } で囲んでください")
+        cases = []
+        self.separators()
+        while self.current.text != "}":
+            label = self.current
+            if label.kind == "EOF":
+                raise KumaError("switch を閉じる } がありません", label)
+            if label.text not in {"case", "default"}:
+                raise KumaError("switch の本体には case または default が必要です", label)
+            self.structural_indent(label)
+            self.take()
+            values = [self.expression()] if label.text == "case" else []
+            self.expect(":")
+            self.separators()
+            body = []
+            while self.current.kind != "EOF" and self.current.text not in {"case", "default", "}"}:
+                if self.current.text == "{":
+                    body.append(Node("case_block", self.current, extra={"body": self.block(label)}))
+                else:
+                    body.append(self.statement())
+                self.separators()
+            cases.append(Node("switch_label", label, children=values, extra={"body": body}))
+        closing = self.take()
+        self.structural_indent(closing)
+        return Node("switch", start, children=[subject], extra={"cases": cases, "initializer": initializer})
 
     def rep_statement(self) -> Node:
         start = self.expect("rep")
@@ -558,58 +828,100 @@ class Parser:
         pattern.extra["reference"] = True
         return pattern
 
-    def binding_pattern(self) -> Node:
+    def binding_pattern(self, *, allow_rest=False) -> Node:
         """Names or recursively nested tuple patterns."""
+
+        def atom():
+            self.soft_newlines()
+            if self.current.text in {"(", "["}:
+                opening = self.take().text
+                self.group_depth += 1
+                pattern = self.binding_pattern(allow_rest=allow_rest)
+                self.soft_newlines()
+                self.expect(")" if opening == "(" else "]")
+                self.group_depth -= 1
+                return pattern
+            rest = allow_rest and not self.cpp and self.accept("*")
+            name = self.identifier()
+            return Node("bind_name", name, name.text, extra={"rest_index": 0} if rest else {})
+
         self.soft_newlines()
         start = self.current
-        if self.current.text in {"(", "["}:
-            opening = self.take().text
-            self.group_depth += 1
-            pattern = self.binding_pattern()
-            self.soft_newlines()
-            self.expect(")" if opening == "(" else "]")
-            self.group_depth -= 1
-        else:
-            name = self.identifier()
-            pattern = Node("bind_name", name, name.text)
+        pattern = atom()
         self.soft_newlines()
         if self.accept(","):
             items = [pattern]
             while True:
-                self.soft_newlines()
-                # Parse one atom so this level owns the comma-separated list.
-                if self.current.text in {"(", "["}:
-                    opening = self.take().text
-                    self.group_depth += 1
-                    child = self.binding_pattern()
-                    self.soft_newlines()
-                    self.expect(")" if opening == "(" else "]")
-                    self.group_depth -= 1
-                else:
-                    name = self.identifier()
-                    child = Node("bind_name", name, name.text)
-                items.append(child)
+                items.append(atom())
                 self.soft_newlines()
                 if not self.accept(","):
                     break
-            pattern = Node("bind_tuple", start, children=items)
+            rest = [index for index, item in enumerate(items)
+                    if item.kind == "bind_name" and "rest_index" in item.extra]
+            if len(rest) > 1 or rest and any(item.kind != "bind_name" for item in items):
+                raise KumaError("* を使う分割束縛には入れ子のない名前と1つの * を指定してください", start)
+            pattern = Node("bind_tuple", start, children=items, extra={"rest_index": rest[0]} if rest else {})
         return pattern
+
+    def structured_pattern(self) -> Node | None:
+        if not self.pure_mode or self.current.text not in {"auto", "const"}:
+            return None
+        index = self.position
+        readonly = self.current.text == "const"
+        index += readonly
+        if self.tokens[index].text != "auto":
+            return None
+        index += 1
+        reference = self.tokens[index].text == "&"
+        index += reference
+        if self.tokens[index].text != "[":
+            return None
+        self.position = index
+        start = self.take()
+        self.group_depth += 1
+        try:
+            self.soft_newlines()
+            names = []
+            while True:
+                name = self.identifier()
+                names.append(Node("bind_name", name, name.text))
+                self.soft_newlines()
+                if not self.accept(","):
+                    break
+                self.soft_newlines()
+            self.expect("]", "構造化束縛の名前を ] で閉じてください")
+        finally:
+            self.group_depth -= 1
+        return Node("bind_tuple", start, children=names,
+                    extra={"reference": reference, "readonly": readonly, "structured": True})
 
     def for_statement(self) -> Node:
         start = self.expect("for")
+        if self.pure_mode and self.parenthesized_semicolon_ahead():
+            return self.counted_for_statement(start)
         declared_type = None
         if self.accept("("):
             self.group_depth += 1
             self.soft_newlines()
-            if (self.current.text in self.type_names | self.user_types or self.point_type_head()
+            pattern = self.structured_pattern()
+            readonly = self.pure_mode and pattern is None and bool(self.accept("const"))
+            cpp_reference = False
+            if pattern is None and (readonly or self.current.text in _TYPE_NAMES | self.user_types or self.point_type_head()
                     or not self.cpp and self.current.text == "random_engine"):
                 declared_type = self.type_name()
                 if declared_type == "auto":
                     declared_type = None
-            reference = self.reference_pattern({":", ")"})
-            if reference and declared_type:
-                raise KumaError("ref の範囲forでは要素型の注釈を省いてください", reference.token, code="KUMA_BORROW")
-            pattern = reference or self.binding_pattern()
+                cpp_reference = self.pure_mode and bool(self.accept("&"))
+                if readonly or cpp_reference:
+                    name = self.identifier()
+                    pattern = Node("bind_name", name, name.text,
+                                   extra={"reference": cpp_reference, "readonly": readonly,
+                                          "cpp_reference": cpp_reference})
+            if pattern is None:
+                reference = self.reference_pattern({":", ")"})
+                if reference and declared_type:
+                    raise KumaError("ref の範囲forでは要素型の注釈を省いてください", reference.token, code="KUMA_BORROW")
+                pattern = reference or self.binding_pattern(allow_rest=True)
             self.soft_newlines()
             if self.accept(":"):
                 self.newlines()
@@ -618,18 +930,68 @@ class Parser:
                 self.expect(")")
                 self.group_depth -= 1
             else:
-                if declared_type:
+                if declared_type or readonly or cpp_reference:
                     raise KumaError("型付き範囲forは for (型 x : iterable) と書いてください", self.current)
                 self.expect(")", "C形式のforは未対応です。範囲forまたはrepを使ってください")
                 self.group_depth -= 1
                 self.expect("in")
                 iterable = self.for_iterable()
         else:
-            pattern = self.reference_pattern({"in"}) or self.binding_pattern()
+            pattern = self.reference_pattern({"in"}) or self.binding_pattern(allow_rest=True)
             self.expect("in", "範囲forは for x in iterable と書いてください")
             iterable = self.for_iterable()
         return Node("for", start, pattern.value, [iterable],
                     {"body": self.block(start), "type": declared_type, "pattern": pattern})
+
+    def counted_for_statement(self, start: Token) -> Node:
+        self.expect("(")
+        self.group_depth += 1
+        try:
+            self.soft_newlines()
+            initializers = self.pure_control_initializers("for")
+            self.soft_newlines()
+            self.expect(";")
+            self.soft_newlines()
+            declared = None if self.current.text == ";" else self.condition_declaration()
+            if declared is not None:
+                declaration, value = declared
+                condition = [value]
+            else:
+                declaration = None
+                condition = [] if self.current.text == ";" else [self.control_condition()]
+            self.soft_newlines()
+            self.expect(";")
+            self.soft_newlines()
+            updates = [] if self.current.text == ")" else self.control_operations(")")
+            self.soft_newlines()
+            self.expect(")")
+        finally:
+            self.group_depth -= 1
+        return Node("counted_for", start, children=condition,
+                    extra={"initializers": initializers, "condition_declaration": declaration,
+                           "updates": updates, "body": self.block(start)})
+
+    def pure_control_initializers(self, keyword: str) -> list[Node]:
+        if self.current.text == ";":
+            return []
+        initializer = self.statement(check_indent=False, end_at=(",",))
+        if initializer.kind not in {
+                "declare", "declare_group", "ref_declare", "structured_declare", "assign", "exprstmt"}:
+            raise KumaError(f"{keyword} の初期化には宣言・代入・式を指定してください", initializer.token)
+        self.soft_newlines()
+        if initializer.kind in {"assign", "exprstmt"} and self.accept(","):
+            self.soft_newlines()
+            return [initializer, *self.control_operations(";")]
+        return [initializer]
+
+    def control_operations(self, end: str) -> list[Node]:
+        operations = []
+        while True:
+            operations.append(self.assignment_or_expression(self.current, end_at=(",", end)))
+            self.soft_newlines()
+            if not self.accept(","):
+                return operations
+            self.soft_newlines()
 
     def for_iterable(self) -> Node:
         return self.expression()
@@ -684,16 +1046,22 @@ class Parser:
                 or (not self.cpp and name.text in {"range_min_static", "wavelet_matrix", "weighted_wavelet_matrix"})
                 or (not self.cpp and name.text in {"coordinate_compressor", "fenwick", "range_fenwick", "imos", "imos2d", "optional", "setpq", "list", "matrix", "multiset", "multimap", "unordered_set", "unordered_multiset", "unordered_map", "unordered_multimap", "segment_tree", "disjoint_sparse_table",
                                                   "sliding_window_aggregation", "sparse_table", "subset_sum_counter", "comb",
-                                                  "weighted_union_find", "interval_set", "k_smallest_sum", "max_flow", "min_cost_flow",
+                                                  "weighted_union_find", "interval_set", "k_smallest_sum", "rolling_hash", "max_flow", "min_cost_flow",
+                                                  "range_add_range_sum", "range_add_range_min", "range_add_range_max",
+                                                  "range_assign_range_min", "range_assign_range_sum",
                                                   "gauss_jordan_result", "shaped_gauss_jordan_result", "linear_system_result",
-                                                  "minimum_spanning_forest", "graph", "shortest_path_result",
-                                                  "bellman_ford_result", "tree_diameter_result", "lowest_common_ancestor"}
+                                                  "minimum_spanning_forest", "shortest_path_result", "tree_diameter_result",
+                                                  "lowest_common_ancestor", "bellman_ford_result", "floyd_warshall_result", "graph", "dp_options"}
                     and self.current.text == "<")):
             self.expect("<")
             arguments = self.type_arguments_after_open()
-            arity = 2 if name.text in ("multimap", "unordered_map", "unordered_multimap", "min_cost_flow") else 1
-            if len(arguments) != arity:
-                raise KumaError(f"型引数は{arity}個にしてください", name)
+            if name.text == "interval_set":
+                if len(arguments) not in (1, 2):
+                    raise KumaError("interval_set の型引数は端点型と省略可能な件数型です", name)
+            else:
+                arity = 2 if name.text in ("multimap", "unordered_map", "unordered_multimap", "min_cost_flow") else 1
+                if len(arguments) != arity:
+                    raise KumaError(f"型引数は{arity}個にしてください", name)
             return name.text + "<" + ",".join(arguments) + ">"
         if name.text == "bitset" and name.text not in self.user_types and self.current.text == "<":
             self.expect("<")
@@ -711,8 +1079,6 @@ class Parser:
             return f"dynamic_modint<{self.modint_id_argument()}>"
         if not self.cpp and name.text == "random_engine":
             return name.text
-        if not self.cpp and name.text in POINT_NUMERIC_TYPES:
-            return name.text
         if name.text in _SCALARS | {"auto", "max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "union_find", "dfs_result"} | self.user_types:
             return name.text
         if name.text in {"vec", "vector", "tuple", "prefix2d", *_CONSTRUCTORS}:
@@ -724,18 +1090,13 @@ class Parser:
             return name.text + "<" + ",".join(arguments) + ">"
         raise KumaError(f"現時点では未対応の型です: {name.text}", name)
 
-    def bitset_width_literal(self, token: Token, *, multiline=False) -> str:
-        if multiline:
-            self.newlines()
+    def bitset_width_literal(self, token: Token) -> str:
         if self.current.kind != "NUMBER" or "." in self.current.text:
             raise KumaError("bitset の幅は 0 以上の10進整数リテラルにしてください", self.current)
         width = self.take().text
         if not re.fullmatch(r"[0-9]+", width):
             raise KumaError("bitset の幅は 0 以上の10進整数リテラルにしてください", token)
-        if multiline:
-            self.newlines()
-        else:
-            self.soft_newlines()
+        self.soft_newlines()
         if self.current.text == ">>":
             marker = self.current
             self.type_splits.append((self.position, marker))
@@ -754,11 +1115,11 @@ class Parser:
         self.close_type_arguments()
         return ("-" if negative else "") + identifier.text
 
-    def modulus_argument(self) -> str:
+    def modulus_argument(self, name: str = "modint") -> str:
         self.newlines()
         modulus = self.take()
         if modulus.kind != "NUMBER" or not re.fullmatch(r"[0-9]+", modulus.text):
-            raise KumaError("modint の法には正の10進整数リテラルを使ってください", modulus)
+            raise KumaError(f"{name} の法には正の10進整数リテラルを使ってください", modulus)
         self.newlines()
         self.close_type_arguments()
         return modulus.text
@@ -767,7 +1128,7 @@ class Parser:
         return (not self.cpp and self.current.text in {"Point", "Point2", "Point3"}
                 and self.current.text not in self.user_types
                 and self.tokens[self.position + 1].text == "<"
-                and self.tokens[self.position + 2].text in _SCALARS | POINT_NUMERIC_TYPES)
+                and self.tokens[self.position + 2].text in _SCALARS)
 
     def point_type_arguments(self, name: str) -> list[str]:
         if name == "Point":
@@ -806,10 +1167,10 @@ class Parser:
         self.close_type_arguments()
         return arguments
 
-    def _grouped_print_argument(self, start: Token, *, allow_cpp=False) -> bool:
+    def _grouped_print_argument(self, start: Token) -> bool:
         # A spaced group with a postfix is an argument, not the call to print.
         opening = self.current
-        if ((self.cpp and not allow_cpp) or start.text != "print" or opening.line != start.line
+        if (self.cpp or start.text != "print" or opening.line != start.line
                 or opening.column <= start.column + len(start.text)):
             return False
         closers = {"(": ")", "[": "]", "{": "}"}
@@ -832,7 +1193,7 @@ class Parser:
                     return following.kind == "." and self.tokens[index + 2].kind == "IDENT"
         return False
 
-    def rhs(self) -> Node:
+    def rhs(self, *, declarator=False) -> Node:
         """Bare calls are allowed only for an entire RHS or statement."""
         start = self.current
         if start.kind == "IDENT" and self.tokens[self.position + 1].text == "=>":
@@ -840,6 +1201,10 @@ class Parser:
         if start.kind != "IDENT" or start.text not in _BARE_CALLS | self.bare_functions:
             return self.expression()
         following = self.tokens[self.position + 1]
+        # Explicit debug:: helper calls belong to the C++ namespace, not the Kuma builtin.
+        if (self.cpp and start.text == "debug" and following.text == "::" and following.line == start.line
+                and following.column == start.column + len(start.text)):
+            return self.expression()
         # A bare-call name can also begin an assignment or comparison.
         if (following.text in _ASSIGNMENTS
                 or (start.text != "input" and following.text in {"==", "!=", "<", ">", "<=", ">="})):
@@ -859,12 +1224,21 @@ class Parser:
             return self.expression_tail(node, 0)
         if start.text == "input" and self.current.text in _BINDING_POWER:
             raise KumaError("input を計算に使う場合は input()、個数を指定する場合は input(...) と書いてください", self.current)
+        def next_initializer():
+            if not declarator or self.current.text != ",":
+                return False
+            position = self.position + 1
+            while self.tokens[position].kind == "NEWLINE":
+                position += 1
+            return (self.tokens[position].kind == "IDENT"
+                    and self.tokens[position + 1].text in ("=", "{"))
+
         arguments = []
-        if not self.at_end():
+        if not self.at_end() and not next_initializer():
             if self.current.kind == "IDENT" and self.tokens[self.position + 1].text == "=":
                 raise KumaError("オプション付きの呼び出しには () が必要です", self.current)
             arguments.append(self.expression())
-            while self.accept(","):
+            while not next_initializer() and self.accept(","):
                 self.newlines()
                 if self.current.kind == "IDENT" and self.tokens[self.position + 1].text == "=":
                     raise KumaError("オプション付きの呼び出しには () が必要です", self.current)
@@ -886,6 +1260,10 @@ class Parser:
             self.take()
             self.newlines()
             left = Node("unary", start, start.text, [self.expression(13)])
+        elif self.pure_mode and start.text == "*":
+            self.take()
+            self.newlines()
+            left = Node("unary", start, start.text, [self.expression(15)])
         else:
             left = self.primary()
         return self.expression_tail(left, minimum)
@@ -917,7 +1295,10 @@ class Parser:
                     if spread is not None:
                         left = spread
                         continue
-                    arguments, keywords = self.arguments()
+                    if not self.cpp and left.kind == "name" and left.value == "trace":
+                        arguments, keywords = self.arguments(trace_names=True)
+                    else:
+                        arguments, keywords = self.arguments()
                     if left.kind == "name":
                         left = Node("call", left.token, left.value, arguments, {"types": [], "kwargs": keywords})
                     else:
@@ -950,12 +1331,45 @@ class Parser:
                 method = self.identifier()
                 if method.text in _LATER_CALLS:
                     raise KumaError(f"{method.text} は現時点では未対応です", method)
+                if (not self.cpp and method.text in ("to_edge_list", "write_graph")
+                        and self.current.text == "<" and self.tokens[self.position + 1].text in _TYPE_NAMES):
+                    self.take()
+                    types = self.type_arguments_after_open()
+                    arguments, keywords = self.arguments()
+                    left = Node("method", method, method.text, [left, *arguments], {"types": types, "kwargs": keywords})
+                    continue
                 if self.current.text != "(":
                     left = Node("member", method, method.text, [left], {"pointer": token.text == "->"})
                     continue
-                arguments, keywords = self.arguments()
+                if not self.cpp and method.text in ("push", "push_front", "push_back"):
+                    arguments, keywords = self.arguments(adaptor_push=True)
+                elif self.pure_mode and method.text in ("resize", "assign"):
+                    arguments, keywords = self.arguments(fill_braces=True)
+                else:
+                    arguments, keywords = self.arguments()
                 left = Node("method", method, method.text, [left, *arguments], {"kwargs": keywords, "pointer": token.text == "->"})
                 continue
+            if (not self.cpp and token.text == "<" and left.kind in ("name", "member")
+                    and left.value == "range_sum"):
+                start = self.position
+                self.take()
+                edges = []
+                while self.current.text in ("true", "false"):
+                    edges.append(self.take().text == "true")
+                    if self.accept(","):
+                        continue
+                    if self.accept(">") and self.current.text == "(":
+                        arguments, keywords = self.arguments()
+                        kind = "call" if left.kind == "name" else "method"
+                        left = Node(kind, left.token, left.value, [*left.children, *arguments],
+                                    {"kwargs": keywords, "range_edges": edges})
+                        break
+                    self.position = start
+                    break
+                else:
+                    self.position = start
+                if self.position != start:
+                    continue
             if token.text == "?" and minimum <= 1:
                 self.take()
                 self.newlines()
@@ -1053,8 +1467,24 @@ class Parser:
                 arguments, keywords = self.arguments()
                 arguments.insert(1 if arguments else 0, Node("literal", width, width.text, extra={"type": "i64"}))
                 return Node("call", token, token.text, arguments, {"kwargs": keywords})
+            if self.queue_stack_type_head(token, self.current):
+                mark, depth, split = self.position, self.group_depth, len(self.type_splits)
+                self.take()
+                try:
+                    types = self.type_arguments_after_open()
+                except KumaError:
+                    self.restore_type_trial(mark, depth, split)
+                else:
+                    # A bare user type in queue<T>(x) may be a value in a chained comparison.
+                    payload = types[0]
+                    known_type = (payload in _SCALARS or payload in FIXED_MODULI
+                                  or payload == "long long" or "<" in payload)
+                    if self.current.text == "(" and (known_type or self.tokens[self.position + 1].text == ")"):
+                        arguments, keywords = self.arguments()
+                        return Node("call", token, token.text, arguments, {"types": types, "kwargs": keywords})
+                    self.restore_type_trial(mark, depth, split)
             if (not self.cpp and token.text in {"Point", "Point2", "Point3"} and token.text not in self.user_types
-                    and self.current.text == "<" and self.tokens[self.position + 1].text in _SCALARS | POINT_NUMERIC_TYPES):
+                    and self.current.text == "<" and self.tokens[self.position + 1].text in _SCALARS):
                 mark, depth, split = self.position, self.group_depth, len(self.type_splits)
                 self.take()
                 try:
@@ -1074,58 +1504,56 @@ class Parser:
                 modulus = self.modulus_argument()
                 arguments, keywords = self.arguments()
                 return Node("call", token, token.text, arguments, {"types": [modulus], "kwargs": keywords})
+            if (not self.cpp and token.text == "convolution" and self.current.text == "<"
+                    and self.tokens[self.position + 1].kind == "NUMBER"
+                    and self.tokens[self.position + 2].text == ">"
+                    and self.tokens[self.position + 3].text == "("):
+                self.take()
+                modulus = self.modulus_argument(token.text)
+                arguments, keywords = self.arguments()
+                return Node("call", token, token.text, arguments, {"modulus": modulus, "kwargs": keywords})
             if not self.cpp and token.text in {"dynamic_modint", "set_mod"} and self.accept("<"):
                 identifier = self.modint_id_argument()
                 arguments, keywords = self.arguments()
                 return Node("call", token, token.text, arguments, {"types": [identifier], "kwargs": keywords})
             checked_typed = (not self.cpp and token.text in {
-                "lazy_segment_tree", "divisor_sum", "sum_sq", "sum_cu", "nCr", "nPr", "nHr", "comb",
-                "weighted_union_find", "interval_set", "k_smallest_sum", "max_flow", "min_cost_flow", "kruskal", "graph", "read_weighted_graph", "read_weighted_tree",
+                "lazy_segment_tree", "divisors", "divisor_count", "divisor_sum", "euler_phi", "prime_factorize",
+                "prime_factorize_with_sieve", "primes_in_range",
+                "primitive_root_prime", "multiplicative_order_prime",
+                "gcd_range", "crt",
+                "rolling_hash",
+                "arith_sum", "geom_sum", "sum_sq", "sum_cu", "nCr", "nPr", "nHr", "comb",
+                "weighted_union_find", "interval_set", "k_smallest_sum", "max_flow", "min_cost_flow", "kruskal", "graph", "graph_from_edges", "to_graph",
+                "read_weighted_graph", "read_weighted_tree", "to_edge_list", "write_graph", "dp_options",
                 "make_segtree", "make_min_segtree", "make_max_segtree",
+                "make_range_add_sum_segtree", "make_range_add_min_segtree", "make_range_add_max_segtree",
                 "make_sum_segtree", "make_gcd_segtree", "make_and_segtree", "make_or_segtree", "make_xor_segtree",
                 "inclusion_exclusion_sum",
                 "sum_as",
-                "mint_cast", "mint_raw",
+                "mint_cast", "mint_raw", "mint_mod",
                 "scan", "in", "rd", "in_tuple", "in_vector", "in_rows", "in_mat", "in_mat3",
                 "in_deque", "in_queue", "in_stack", "in_pq", "in_maxpq", "in_minpq", "in_set", "in_map",
-                "recur", "memoize", "optional", "setpq", "in_setpq", "min_heap", "max_heap", "list", "in_list_seq", "matrix", "matrix_identity", "multiset", "multimap", "unordered_set", "unordered_multiset", "unordered_map", "unordered_multimap", "in_mset", "in_mmap", "in_uset", "in_umset", "in_umap", "in_ummap", "split", "split_into", "getline_vec", "getline_into", "coordinate_compressor", "imos", "imos2d",
+                "recur", "memoize", "optional", "setpq", "in_setpq", "min_heap", "max_heap", "vec", "deque", "list", "in_list_seq", "matrix", "matrix_identity", "multiset", "multimap", "unordered_set", "unordered_multiset", "unordered_map", "unordered_multimap", "in_mset", "in_mmap", "in_uset", "in_umset", "in_umap", "in_ummap", "split", "split_into", "getline_vec", "getline_into", "coordinate_compressor", "imos", "imos2d",
             }
                              and self.current.text == "<"
-                             and (self.tokens[self.position + 1].text in self.type_names | self.user_types | ({"("} if self.cpp else {"(", "Point", "Point2", "Point3"})
+                             and (self.tokens[self.position + 1].text in _TYPE_NAMES | self.user_types | {"(", "Point", "Point2", "Point3"}
                                   or token.text in {"split_into", "getline_into"}
                                   and self.tokens[self.position + 1].text in QUEUE_STACK | {"deque", "min_heap", "max_heap"}))
-            multiline_list = (token.text == "list" and self.current.text == "<"
-                              and self.tokens[self.position + 1].kind == "NEWLINE")
-            if (not self.cpp and self.current.text == "<"
-                    and (token.text in ({"vec", "vector", "deque"} | QUEUE_STACK) or multiline_list)):
-                saved = self.position, self.group_depth, len(self.type_splits)
-                self.take()
-                try:
-                    types = self.type_arguments_after_open()
-                except KumaError:
-                    self.restore_type_trial(*saved)
-                else:
-                    if self.current.text == "(":
-                        # Keep a nonempty group available as the RHS of an
-                        # existing comparison outside known constructor syntax.
-                        empty_only = token.text in QUEUE_STACK or token.text == "deque" or multiline_list
-                        call = self.position + 1
-                        if empty_only:
-                            while self.tokens[call].kind == "NEWLINE":
-                                call += 1
-                        if not empty_only or self.tokens[call].text == ")":
-                            arguments, keywords = self.arguments()
-                            return Node("call", token, token.text, arguments, {"types": types, "kwargs": keywords})
-                    self.restore_type_trial(*saved)
             if ((checked_typed or token.text in _CONSTRUCTORS or (not self.cpp and token.text in
-                    {"wavelet_matrix", "weighted_wavelet_matrix", "fenwick", "range_fenwick", "segment_tree",
+                    {"range_min_static", "wavelet_matrix", "weighted_wavelet_matrix", "fenwick", "range_fenwick", "segment_tree",
+                     "range_add_range_sum", "range_add_range_min", "range_add_range_max",
+                     "range_assign_range_min", "range_assign_range_sum",
                      "disjoint_sparse_table", "sliding_window_aggregation", "sparse_table", "subset_sum_counter"}))
                     and self.accept("<")):
                 types = self.type_arguments_after_open()
-                arguments, keywords = self.arguments()
+                spread = self.named_call_spread(token) if checked_typed and self.current.text == "(" else None
+                if spread is not None:
+                    spread.extra["types"] = types
+                    return spread
+                arguments, keywords = self.arguments(fill_braces=self.pure_mode and token.text in _COUNTED_SEQUENCES)
                 return Node("call", token, token.text, arguments, {"types": types, "kwargs": keywords})
             if token.text == "bitset" and self.accept("<"):
-                width = self.bitset_width_literal(token, multiline=not self.cpp)
+                width = self.bitset_width_literal(token)
                 arguments, keywords = self.arguments()
                 if arguments or keywords:
                     raise KumaError("bitset<N>() と書いてください", token)
@@ -1204,7 +1632,7 @@ class Parser:
         raise KumaError("式が必要です", token)
 
     def dict_spread_literal(self, opening: Token) -> Node:
-        """Parse a brace expression containing at least one dictionary spread."""
+        """Parse dictionary spread or a set/dictionary comprehension."""
         self.group_depth += 1
         try:
             self.soft_newlines()
@@ -1224,8 +1652,21 @@ class Parser:
                     has_spread = True
                 else:
                     key = self.expression()
-                    self.expect(":", "辞書の要素は key: value と書いてください")
-                    parts.append(Node("dict_spread_entry", key.token, children=[key, self.expression()]))
+                    self.soft_newlines()
+                    colon = self.accept(":")
+                    value = self.expression() if colon else None
+                    self.soft_newlines()
+                    if self.current.text == "for":
+                        if self.cpp or parts or not self.allow_dict_spread:
+                            raise KumaError("波括弧の内包表記は純Kumaで使い、for の前に式を1つ指定してください", self.current)
+                        clauses = self.comprehension_clauses()
+                        self.expect("}")
+                        kind = "dict_comprehension" if colon else "set_comprehension"
+                        fields = [key, value] if colon else [key]
+                        return Node(kind, opening, children=fields, extra={"clauses": clauses})
+                    if not colon:
+                        raise KumaError("辞書の要素は key: value と書いてください", self.current)
+                    parts.append(Node("dict_spread_entry", key.token, children=[key, value]))
                 self.soft_newlines()
                 if not self.accept(","):
                     break
@@ -1266,7 +1707,7 @@ class Parser:
             else:
                 annotation = None
                 const = bool(self.accept("const"))
-                if (self.current.text in self.type_names | self.user_types | {"deque", "bitset", "max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "union_find", "dfs_result"}
+                if (self.current.text in _TYPE_NAMES | self.user_types | {"deque", "bitset", "max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "union_find", "dfs_result"}
                         or self.point_type_head()
                         or (not self.cpp and self.current.text == "random_engine")
                         or (not self.cpp and self.current.text in {"segment_tree", "disjoint_sparse_table", "sliding_window_aggregation",
@@ -1402,7 +1843,7 @@ class Parser:
             if token.text == "for":
                 if reference := self.reference_pattern({"in"}):
                     raise KumaError("内包表記の分割束縛に ref は使えません", reference.token, code="KUMA_BORROW")
-                pattern = self.binding_pattern()
+                pattern = self.binding_pattern(allow_rest=True)
                 self.expect("in", "内包表記は for x in iterable と書いてください")
                 iterable = self.expression()
                 clauses.append(Node("comp_for", token, pattern.value, [iterable], {"pattern": pattern}))
@@ -1443,42 +1884,82 @@ class Parser:
         try:
             self.soft_newlines()
             parts = []
-            found = False
+            keywords = {}
             while self.current.text != ")":
                 spread, width = self.call_ellipsis(self.position)
-                if spread:
-                    if found:
-                        raise KumaError("1回の呼び出しで展開できる組は1つです", spread, code="KUMA_CALL_SPREAD")
-                    found = True
+                if self.current.kind == "IDENT" and self.tokens[self.position + 1].text == "=":
+                    name = self.take()
+                    if self.cpp or callee.text != "print":
+                        raise KumaError("引数の展開とオプション引数は併用できません", name,
+                                        code="KUMA_CALL_SPREAD")
+                    self.take()
+                    self.newlines()
+                    if name.text in keywords:
+                        raise KumaError(f"オプション {name.text} が重複しています", name)
+                    keywords[name.text] = self.expression()
+                elif keywords:
+                    raise KumaError("位置引数はオプション引数より前に置いてください", self.current)
+                elif spread:
                     self.position += width
                     self.soft_newlines()
                     if self.current.kind == "EOF" or self.current.text in (")", ","):
-                        raise KumaError("... の後に展開する pair または tuple を書いてください", spread,
+                        raise KumaError("... の後に展開元の式を書いてください", spread,
                                         code="KUMA_CALL_SPREAD")
                     parts.append(Node("spread_element", spread, children=[self.expression()]))
                 else:
-                    if self.current.kind == "IDENT" and self.tokens[self.position + 1].text == "=":
-                        raise KumaError("引数の展開とオプション引数は併用できません", self.current,
-                                        code="KUMA_CALL_SPREAD")
                     parts.append(self.expression())
                 self.soft_newlines()
                 if not self.accept(","):
                     break
                 self.newlines()
             self.expect(")")
-            return Node("call_spread", token, callee.text, parts, {"callee_token": callee})
+            return Node("call_spread", token, callee.text, parts, {"callee_token": callee, "kwargs": keywords})
         finally:
             self.group_depth -= 1
 
-    def arguments(self) -> tuple[list[Node], dict[str, Node]]:
-        self.expect("(")
+    def trace_argument_name(self, first: Token, after: Token) -> str:
+        if first.line == after.line:
+            return self.source_lines[first.line - 1][first.column - 1:after.column - 1].strip()
+        lines = [self.source_lines[first.line - 1][first.column - 1:],
+                 *self.source_lines[first.line:after.line - 1],
+                 self.source_lines[after.line - 1][:after.column - 1]]
+        return " ".join(line.strip() for line in lines if line.strip())
+
+    def brace_initializer(self, kind: str) -> Node | None:
+        """Try a positional brace initializer; leave dictionary syntax alone."""
+        if self.current.text != "{":
+            return None
+        mark, depth, split = self.position, self.group_depth, len(self.type_splits)
+        opening = self.take()
+        self.group_depth += 1
+        parts = []
+        try:
+            self.soft_newlines()
+            while self.current.text != "}":
+                nested = self.brace_initializer(kind) if kind == "direct_init" else None
+                parts.append(nested if nested is not None else self.expression())
+                self.soft_newlines()
+                if not self.accept(","):
+                    break
+                self.newlines()
+            self.expect("}")
+        except KumaError:
+            self.restore_type_trial(mark, depth, split)
+            return None
+        self.group_depth = depth
+        return Node(kind, opening, "{" if kind == "direct_init" else None, parts)
+
+    def arguments(self, *, trace_names=False, adaptor_push=False, fill_braces=False, opening="(",
+                  brace_elements: str | None = None) -> tuple[list[Node], dict[str, Node]]:
+        closing = ")" if opening == "(" else "}"
+        self.expect(opening)
         self.group_depth += 1
         arguments = []
         keywords = {}
         self.soft_newlines()
-        while self.current.text != ")":
+        while self.current.text != closing:
             if self.current.text == "...":
-                raise KumaError("引数の展開は名前付き関数への f(...p) に限ります。他の引数は並べられません",
+                raise KumaError("引数の展開は名前付き関数への呼び出しに限ります",
                                 self.current, code="KUMA_CALL_SPREAD")
             if self.current.kind == "IDENT" and self.tokens[self.position + 1].text == "=":
                 name = self.take()
@@ -1490,12 +1971,21 @@ class Parser:
             else:
                 if keywords:
                     raise KumaError("位置引数はオプション引数より前に置いてください", self.current)
-                arguments.append(self.expression())
+                first = self.current
+                kind = brace_elements or ("adaptor_init" if adaptor_push and not arguments else None)
+                if fill_braces and len(arguments) == 1:
+                    kind = "direct_init"
+                argument = self.brace_initializer(kind) if kind else None
+                if argument is None:
+                    argument = self.expression()
+                if trace_names:
+                    argument.extra["trace_name"] = self.trace_argument_name(first, self.current)
+                arguments.append(argument)
             self.soft_newlines()
             if not self.accept(","):
                 break
             self.newlines()
-        self.expect(")")
+        self.expect(closing)
         self.group_depth -= 1
         return arguments, keywords
 
