@@ -1958,6 +1958,7 @@ def emit_comparison_chain(operands, operators, fresh) -> str:
 
 
 class Compiler(DeclarationSupport):
+    pure_imos_output = False
     pure_string_length = True
     pure_string_palindrome = True
 
@@ -2045,6 +2046,7 @@ class Compiler(DeclarationSupport):
         self.return_expected: Type | None = None
         self.records = {}
         self.named_functions = {}
+        self.resolving_named_returns = set()
         self.record_definitions = []
         self.function_prototypes = []
         self.function_definitions = []
@@ -2964,6 +2966,41 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
                 self.records.get(type_.name.removeprefix("record:"), ())
             )
         return any(self.describes_structure(argument, records=records) for argument in type_.args)
+
+    def imos_output_snapshot(self, value: Value, node: Node, *, trace: bool = False) -> Value:
+        if not self.pure_imos_output or value.type.name not in IMOS_TYPES:
+            return value
+        element = value.type.args[0]
+        if element not in IMOS_SCALARS and not (trace and element.is_modint):
+            self.fail("modint のいもす法の出力には .build() で復元し、各要素を .val() で整数にしてください", node)
+        if element.is_modint:
+            matrix = value.type.name == "imos2d"
+            row_type = Type("vec", (I64,))
+            result = Type("vec", (row_type,)) if matrix else row_type
+            values, output, cell = (self.fresh(hint) for hint in ("imos_values", "imos_output", "imos_cell"))
+
+            def residues(names):
+                storage = value.type.current_storage(names[0])
+                start = f"([&]() {{ auto {values} = {storage}.build(); {result.cpp()} {output}; "
+                start += f"{output}.reserve({values}.size()); "
+                if matrix:
+                    row, target = self.fresh("imos_row"), self.fresh("imos_target")
+                    start += (f"for (const auto& {row} : {values}) {{ "
+                              f"auto& {target} = {output}.emplace_back(); {target}.reserve({row}.size()); ")
+                else:
+                    row, target = values, output
+                start += (f"for (const auto& {cell} : {row}) "
+                          f"{target}.push_back(static_cast<long long>({cell}.val())); ")
+                if matrix:
+                    start += "} "
+                return start + f"return {output}; }}())"
+
+            return self.ordered([value], result, residues, borrow=True)
+        result = Type("vec", (element,))
+        if value.type.name == "imos2d":
+            result = Type("vec", (result,))
+        return self.ordered([value], result, lambda ns:
+                            f"{value.type.current_storage(ns[0])}.build()", borrow=True)
 
     def check_print_value(self, value: Value, node: Node, *, debug: bool = False) -> None:
         self.uses_struct_format |= self.describes_structure(value.type, records=debug)
@@ -4099,7 +4136,7 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
                 if mode == "ref" and argument_values is None:
                     self.fail("コールバックには値またはconst参照引数を使ってください", node)
                 self.coerce(Value("", actual), target, node)
-            return function.code, function.result
+            return function.code, self.resolve_named_return(function, node)
         identity = id(function.node)
         if identity in self.active_functions:
             self.fail("再帰するアロー関数はまだ未対応です", node)
@@ -8391,6 +8428,7 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
             function = symbol.function
             if self.lazy_segment_direct_io(function.node):
                 self.fail(f"lazy_segment_tree の {role} では入出力を行えません", callback)
+            self.resolve_named_return(function, callback)
             functions.append(function)
         state, tag = functions[1].result, functions[4].result
         if types and types != (state, tag):
@@ -8518,7 +8556,7 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
         function = symbol.function
         params = function.node.extra["params"]
         state = receiver.type.args[0]
-        if (len(params) != 1 or not params[0][1] or function.result != BOOL or
+        if (len(params) != 1 or not params[0][1] or self.resolve_named_return(function, predicate) != BOOL or
                 self.parameter(params[0][1], None, function.node) not in ((state, "value"), (state, "const"))):
             self.fail(f"{name} の述語は {state} を値か const 参照で受け取り bool を返してください", predicate)
         body = function.node.extra["body"]
@@ -8817,7 +8855,7 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
         returned = BOOL if extrema else element
         permitted_parameters = ((element, "value"), (element, "const"))
         if (any(ann and self.parameter(ann, None, function) not in permitted_parameters for _, ann in params)
-                or (not arrow_op and self.parse_type(function.extra['result'], function.token) != returned)):
+                or (not arrow_op and self.resolve_named_return(operation, op) != returned)):
             self.fail(f"{name} の関数は要素型を2つ受け取り、{returned} を返してください", op)
         body = function.extra.get('body', ())
         if arrow_op and function.extra.get("expression"):
@@ -9809,7 +9847,7 @@ static std::pair<T, T> {self.wide_crt}(const R& residues, const M& moduli) {{
                 self.scopes.pop()
             lines.append(("" if call.type == VOID else "return ") + call.code + ";")
             return Value("([&]() { " + " ".join(lines) + " }())", call.type)
-        callee, result = function.code, function.result
+        callee, result = function.code, self.resolve_named_return(function, node)
         if callee is None:
             with self.protect(borrowed - mutable):
                 callee, result = self.lower_function(function, types, argument_values=argument_values)
@@ -12012,7 +12050,7 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                     if not annotation:
                         return None
                     parameter, mode = self.parameter(annotation, None, fn)
-                    result = self.parse_type(fn.extra['result'], fn.token)
+                    result = self.resolve_named_return(self.named_functions[fn.value].function, fn)
                     return (parameter, result) if safe_value_call_signature(parameter, result, mode) else None
                 chain = safe_sorted_function_chain(function.node.value, nodes, chain_signature, BOOL)
                 if chain is None:
@@ -12474,7 +12512,7 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                     params = function.extra.get("params", ())
                     if (len(params) != 1 or not params[0][1]
                             or self.parameter(params[0][1], None, function) not in ((element, "value"), (element, "const"))
-                            or self.parse_type(function.extra["result"], function.token) != BOOL):
+                            or self.resolve_named_return(symbol.function, predicate) != BOOL):
                         self.fail(f"{name} の述語は要素型を値か const 参照で受け取り bool を返してください", predicate)
                     if not safe_sorted_function(function):
                         self.fail(f"{name} の述語は捕捉や副作用のない単一 return 式にしてください", predicate)
@@ -13930,7 +13968,7 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
         if name == "trace" and node.kind == "call":
             if kwargs:
                 self.fail("trace(...) は位置引数だけに対応しています", node)
-            values = [self.expr(arg) for arg in args]
+            values = [self.imos_output_snapshot(self.expr(arg), arg, trace=True) for arg in args]
             for value in values:
                 if value.type.name != "range":
                     self.owned(value, node, allow_lazy_tree=True)
@@ -13949,6 +13987,8 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
             return self.graphical_print(node)
         if name in ("print", "debug") and node.kind == "call":
             values = [self.expr(a) for a in args]
+            if name == "print":
+                values = [self.imos_output_snapshot(value, arg) for value, arg in zip(values, args)]
             if (self.pure_windows_print and name == "print" and not kwargs and len(values) == 1
                     and values[0].type.name in WINDOWS_TYPES
                     and values[0].type != Type("window_row", (STRING,))):
@@ -20117,6 +20157,7 @@ def transpile(source: str, filename: str = "input.kuma", *, optimize: bool = Tru
     compiler.pure_inf = source_mode(source, mode) == "auto"
     compiler.pure_scalar_assignment = source_mode(source, mode) == "auto"
     compiler.pure_windows_print = source_mode(source, mode) == "auto"
+    compiler.pure_imos_output = source_mode(source, mode) == "auto"
     compiler.line_directives = not compact
     compiler.compact_names = compact
     nodes = parse(source, mode=mode)

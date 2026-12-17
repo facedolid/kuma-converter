@@ -261,8 +261,11 @@ class Parser:
             self.take()
             name = self.identifier()
             params = self.parameters(typed=True)
-            self.expect("->", "通常関数の戻り値型は -> i64 のように明示してください")
-            result = self.type_name()
+            result = None
+            if self.accept("->"):
+                result = self.type_name()
+            elif start.text != "fn" or not self.pure_mode:
+                self.expect("->", "通常関数の戻り値型は -> i64 のように明示してください")
             return self.function_body(start, name, params, result)
         if (start.text == "main" and not self.cpp and not self.record_depth
                 and self.position + 1 < len(self.tokens) and self.tokens[self.position + 1].text == ":"):
@@ -1741,7 +1744,7 @@ class Parser:
         self.group_depth -= 1
         return parameters
 
-    def function_body(self, start: Token, name: Token, params, result: str) -> Node:
+    def function_body(self, start: Token, name: Token, params, result: str | None) -> Node:
         if result == "auto":
             raise KumaError("通常関数の戻り値型は明示してください", name)
         self.bare_functions.add(name.text)
@@ -1750,7 +1753,7 @@ class Parser:
             body = self.block(start)
         finally:
             self.lambda_depth -= 1
-        return Node("function", name, name.text, extra={"params": params, "result": result, "body": body})
+        return Node("function", name, name.text, extra={"params": params, "result": result, "body": body, "syntax": start.text})
 
     def arrow_binding_parameter(self) -> Node | None:
         """Distinguish a binding pattern from a tuple type followed by a name."""

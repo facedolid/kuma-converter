@@ -74,7 +74,8 @@ class DeclarationSupport:
                 continue
             if node.value in self.records:
                 self.fail('関数名と構造体名は分けてください', node)
-            result = self.parse_type(node.extra['result'], node.token)
+            annotation = node.extra['result']
+            result = self.parse_type(annotation, node.token) if annotation is not None else None
             params = node.extra['params']
             if len({name for name, _ in params}) != len(params):
                 self.fail('関数の引数名が重複しています', node)
@@ -88,6 +89,8 @@ class DeclarationSupport:
         for symbol in self.named_functions.values():
             symbol.function.captures = dict(self.named_functions)
         for symbol in self.named_functions.values():
+            self.resolve_named_return(symbol.function, symbol.function.node)
+        for symbol in self.named_functions.values():
             function = symbol.function
             args = []
             for _, annotation in function.node.extra['params']:
@@ -95,16 +98,37 @@ class DeclarationSupport:
                 args.append(('const ' if mode == 'const' else '') + type_.cpp() + ('&' if mode != 'value' else ''))
             self.function_prototypes.append(function.result.cpp() + ' ' + function.code + '(' + ', '.join(args) + ');')
         for symbol in self.named_functions.values():
-            self.function_definitions.append(self.lower_named(symbol.function))
+            function = symbol.function
+            if function.node.extra['result'] is not None:
+                self.function_definitions.append(self.lower_named(function))
         # Top-level execution is main-local. Named functions cannot capture it.
         self.scopes.append({})
 
+    def resolve_named_return(self, function, use):
+        if function.result is not None or function.code is None:
+            return function.result
+        identity = id(function)
+        if identity in self.resolving_named_returns:
+            self.fail('再帰する通常関数の戻り値型は -> 型 で明示してください', use)
+        self.resolving_named_returns.add(identity)
+        try:
+            self.function_definitions.append(self.lower_named(function))
+        except RecursionError:
+            self.fail('通常関数の戻り値型を推論できません。途中の関数に -> 型 を明示してください', use)
+        finally:
+            self.resolving_named_returns.remove(identity)
+        return function.result
+
     def lower_named(self, function):
-        from .compiler import VOID
+        from .compiler import VOID, Value
         saved = self.scopes, self.return_types, self.return_expected, self.loop_depth, self.protected_roots
         self.scopes = [dict(self.named_functions), {}]
         self.return_types, self.return_expected, self.loop_depth = [], function.result, 0
         self.protected_roots = frozenset()
+        old_switch, self.switch_depth = self.switch_depth, 0
+        old_borrows, self.inherited_iterator_borrows = self.inherited_iterator_borrows, ()
+        old_observing, self.observing = self.observing, False
+        old_graphical, self.lowering_graphical_arguments = self.lowering_graphical_arguments, False
         try:
             args = []
             for name, annotation in function.node.extra['params']:
@@ -113,11 +137,24 @@ class DeclarationSupport:
                 symbol.readonly = mode == 'const'
                 args.append(('const ' if mode == 'const' else '') + type_.cpp() + ('&' if mode != 'value' else '') + ' ' + symbol.code)
             body = '\n'.join(self.stmt(node) for node in function.node.extra['body'])
-            if function.result != VOID and not self.definitely_returns(function.node.extra['body']):
+            result = function.result
+            if result is None:
+                types = self.return_types
+                inferred = types[0] if types else VOID
+                if any(type_ != inferred for type_ in types):
+                    self.fail('return の型が揃っていません。戻り値型を -> 型 で明示してください',
+                              function.node)
+                self.owned(Value('', inferred), function.node, allow_void=True)
+                result = inferred
+            if result != VOID and not self.definitely_returns(function.node.extra['body']):
                 self.fail('値を返す通常関数は全ての分岐でreturnしてください', function.node)
-            return function.result.cpp() + ' ' + function.code + '(' + ', '.join(args) + ') {\n' + body + '\n}'
+            code = result.cpp() + ' ' + function.code + '(' + ', '.join(args) + ') {\n' + body + '\n}'
+            function.result = result
+            return code
         finally:
             self.scopes, self.return_types, self.return_expected, self.loop_depth, self.protected_roots = saved
+            self.switch_depth, self.inherited_iterator_borrows = old_switch, old_borrows
+            self.observing, self.lowering_graphical_arguments = old_observing, old_graphical
 
     def construct_record(self, node, *, convert=None, direct=False):
         from .compiler import Type, Value
