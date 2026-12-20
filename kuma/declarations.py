@@ -158,6 +158,8 @@ class DeclarationSupport:
                 result = inferred
             if result != VOID and not self.definitely_returns(function.node.extra['body']):
                 self.fail('値を返す通常関数は全ての分岐でreturnしてください', function.node)
+            if self.pure_v2 and getattr(self, 'cpp_view', None) is not None:
+                body = self.cpp_view.scope(body)
             code = result.cpp() + ' ' + function.code + '(' + ', '.join(args) + ') {\n' + body + '\n}'
             function.result = result
             return code
@@ -196,6 +198,13 @@ class DeclarationSupport:
                                DP_OPTIONS, dp_options_fields, graph_result_fields, matrix_result_fields)
         if owner is None:
             owner = self.expr(node.children[0], allow_dictionary_entry=True)
+        if owner.type.name.startswith("geo:"):
+            from .v2_geometry import FIELDS
+            field = FIELDS.get(owner.type, {}).get(node.value)
+            if field is None or node.extra.get("pointer"):
+                self.fail(f"{owner.type} のフィールドがありません: {node.value}", node)
+            # Return copies so mutation cannot invalidate a radius or a line.
+            return Value(f"static_cast<{field.cpp()}>(({owner.code}).{node.value})", field)
         # Point accessors are read-only; the shorthand shares the checks
         # and copy semantics of the explicit call.
         if owner.type.name == "Point" and node.value in ("x", "y", "z", "size"):

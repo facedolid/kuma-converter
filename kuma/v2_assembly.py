@@ -1,13 +1,20 @@
-"""Frozen pure Kuma v2 assembly for pair review. No submit or network operations."""
+"""Kuma v2 source to C++23. No network or submission operations."""
 from collections import defaultdict
 from functools import cache
 import hashlib
 from pathlib import Path
 import re
+import urllib.parse
 
-from .compiler import require_pure_v2 as require_pure, transpile
+from .compiler import transpile
 from .lexer import code_mask
+from .model import KumaError
+from .v2_cpp import boundary_error, project
+from .v2_libraries import bind as bind_libraries
+from .v2_runtime import named_trace, private_trace_calls, standalone, stream_provider
 from .v2_preview import CHECKED_RUNTIME_ENTRY, V2Refused, verified_header_bytes
+
+SUPPORTED_HEADER_NAMES = ('ac.hpp', 'ac_advanced.hpp', 'ac_algo.hpp', 'ac_arith_sum_signed.hpp', 'ac_coordinate_compressor.hpp', 'ac_dp.hpp', 'ac_enumeration.hpp', 'ac_fenwick.hpp', 'ac_flow.hpp', 'ac_geometry.hpp', 'ac_graph.hpp', 'ac_graph_algorithms.hpp', 'ac_graph_core.hpp', 'ac_graph_dijkstra.hpp', 'ac_graph_grid.hpp', 'ac_graph_path.hpp', 'ac_graph_shortest_result.hpp', 'ac_graph_value.hpp', 'ac_hash.hpp', 'ac_imos.hpp', 'ac_io.hpp', 'ac_math.hpp', 'ac_matrix.hpp', 'ac_matrix_elimination.hpp', 'ac_matrix_value.hpp', 'ac_ordered_subsequences.hpp', 'ac_point.hpp', 'ac_range.hpp', 'ac_range_add_sum.hpp', 'ac_rerooting.hpp', 'ac_segment_tree.hpp', 'ac_set.hpp', 'ac_swag.hpp', 'ac_text.hpp', 'ac_union_find.hpp', 'ac_visual.hpp', 'kuma.hpp', 'kuma_associative_input.hpp', 'kuma_heap_batch.hpp', 'kuma_heap_order.hpp', 'kuma_integer_range.hpp', 'kuma_integral_cast.hpp', 'kuma_ld_input.hpp', 'kuma_linear_container_input.hpp', 'kuma_sequence_views.hpp', 'kuma_setpq.hpp', 'kuma_slice.hpp', 'kuma_sorted_list.hpp', 'kuma_struct_format.hpp', 'kuma_unsigned_input.hpp', 'kuma_windows.hpp', 'trace.hpp')
 
 IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
 
@@ -297,6 +304,97 @@ def _unit_defined_names(text: str, *, is_define: bool = False) -> set[str]:
                 names.add(m.group(1))
     return names - _CXX_KEYWORDS
 
+PUBLIC_HEADERS_REPO = "facedolid/atcoder-headers"
+
+MARKDOWN_REFERENCE_LINK = re.compile(
+    r"""\[[^\r\n]*?\]\(\s*(?:<(?P<angle>[^>\r\n]+)>|(?P<plain>[^\s()]+))(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)"""
+)
+
+REFERENCE_URL = re.compile(r"""(?<![\w:/@%.-])https?://[^\s<>()\[\]"']+""", re.IGNORECASE)
+
+def is_library_reference_url(url: str) -> bool:
+    """Accept the exact repository and its immutable GitHub source links."""
+    try:
+        parsed = urllib.parse.urlsplit(url.rstrip('.,;!?'))
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != 'https' or parsed.netloc.lower() != 'github.com' or parsed.query:
+        return False
+    parts = parsed.path.strip('/').split('/')
+    if len(parts) < 2 or '/'.join(parts[:2]).lower() != PUBLIC_HEADERS_REPO:
+        return False
+    if len(parts) == 2:
+        return True
+    if len(parts) >= 4 and re.fullmatch(r'[0-9a-fA-F]{40}', parts[3]):
+        return (
+            len(parts) == 4 and parts[2] in {'tree', 'commit'}
+            or len(parts) == 6 and parts[2] == 'blob'
+            and parts[4] == 'include' and parts[5] in SUPPORTED_HEADER_NAMES
+        )
+    return False
+
+def comment_has_library_reference(comment: str) -> bool:
+    text = comment[2:-2] if comment.startswith('/*') else comment[2:]
+    targets = [match.group('angle') or match.group('plain') for match in MARKDOWN_REFERENCE_LINK.finditer(text)]
+    # A Markdown label or title containing the URL must not hide an unrelated target.
+    remaining = MARKDOWN_REFERENCE_LINK.sub(' ', text)
+    remaining = re.sub(r'\[[^\r\n]*?\]\([^\r\n]*', ' ', remaining)
+    remaining = re.sub(r'\[[^\]\r\n]*\]', ' ', remaining)
+    targets.extend(match.group() for match in REFERENCE_URL.finditer(remaining))
+    return any(is_library_reference_url(target) for target in targets)
+
+def compact_header_line_comments(source: str) -> str:
+    """Omit standalone header commentary in the size retry, keeping line numbers."""
+    groups = []
+    group = []
+    for token in CPP_REFERENCE_TOKENS.finditer(source):
+        comment = token.group("comment")
+        if not comment or not comment.startswith("//"):
+            continue
+        line_start = source.rfind("\n", 0, token.start()) + 1
+        previous_end = max(0, line_start - 1)
+        previous = source[source.rfind("\n", 0, previous_end) + 1:previous_end]
+        if (source[line_start:token.start()].strip()
+                or previous.rstrip().endswith(("\\", "??/"))
+                or "\n" in comment or comment.rstrip().endswith(("\\", "??/"))):
+            continue
+        if group and line_start != group[-1].end() + 1:
+            groups.append(group)
+            group = []
+        group.append(token)
+    if group:
+        groups.append(group)
+    marker = re.compile(r"https?://|copyright|licen[cs]e|SPDX|permission|attribution|warranty", re.I)
+    pieces = []
+    start = 0
+    for group in groups:
+        if any(marker.search(t.group("comment")) or comment_has_library_reference(t.group("comment"))
+               for t in group):
+            continue
+        for token in group:
+            if token.group("comment").startswith("// "):
+                pieces.append(source[start:token.start()])
+                start = token.end()
+    pieces.append(source[start:])
+    return "".join(pieces)
+
+def compact_header_indent(source: str) -> str:
+    """Remove indentation and isolated line comments while keeping physical lines."""
+    # A raw string can hold physical newlines, including a spliced delimiter.
+    logical = re.sub(r"(?:\\|\?\?/)[ \t\r]*\n", "", source)
+    if re.search(r'(?<!\w)(?:u8|[uUL])?R"|\b(?:source_location|__builtin_COLUMN|__COLUMN__)\b', logical):
+        return source
+    out = []
+    continued = False
+    for line in source.split("\n"):
+        out.append(line if continued else line.lstrip(" \t"))
+        continued = line.rstrip(" \t\r").endswith(("\\", "??/"))
+    stripped = "\n".join(out)
+    # Physical tokens do not recognize a block delimiter joined by a splice.
+    if re.search(r'(?:/|\*)(?:(?:\\|\?\?/)[ \t\r]*\n)+(?:/|\*)', source):
+        return stripped
+    return compact_header_line_comments(stripped)
+
 ACL_DIGEST = "44fe114159113d9472f3b71a0b6e87577306e323ac653ba2815d796bec05603c"
 
 def acl_bytes(root: Path) -> dict[str, bytes]:
@@ -335,16 +433,23 @@ ACL_EXPORTS = {
     'string': {'lcp_array', 'suffix_array', 'z_algorithm'},
 }
 
-def lower(source):
+def lower(source, *, filename='entry.kuma', view=None):
     # Use the shared checked lowering exactly once. Never try native C++ or a second converter.
-    generated = transpile(source, 'entry.kuma', _pure_v2=True)
+    generated = transpile(source, filename, _pure_v2=True, _cpp_view=view)
     runtime = '#include "kuma.hpp"\n'
     if generated.count(runtime) != 1 or not generated.startswith('// Generated by Kuma M5.'):
         raise V2Refused('純Kumaの実行時ライブラリを特定できません')
     return generated.replace(runtime, f'#include "{CHECKED_RUNTIME_ENTRY}"\n', 1)
 
+KEEP_MACROS = {'trace', 'trace_idx', 'AC_HAS_ACL', 'AC_RANGE_ALGORITHM_WRAPPER_', 'AC_RANGE_EXTREMA_WRAPPER_'}
+
+OPTIONAL_HELPERS = {'chmin', 'chmax', '::print', 'println', 'print_fixed',
+                    'map_if', 'map_vec', 'filter_vec', 'sum_by', 'all_equal',
+                    'typed_in', 'I32', 'LL', 'UI32', 'ULL', 'DB', 'LD',
+                    'STR', 'CHAR', 'BOOL', 'GETLINE', 'MINT1000000007', 'MINT998244353'}
+
 @cache
-def declarations(body):
+def declarations(body, optional_macros=False):
     """Index complete namespace-level declarations in the digest-checked headers only."""
     original = body.decode().splitlines()
     masked = code_mask(body.decode()).splitlines()
@@ -362,6 +467,9 @@ def declarations(body):
             names.add(wrapper[1])
             i += 1
         elif line.startswith('#'):
+            macro = re.match(r'#define\s+(\w+)', line) if optional_macros else None
+            if macro and macro[1] not in KEEP_MACROS:
+                names.add(macro[1])
             while original[i].endswith('\\'):
                 i += 1
             i += 1
@@ -385,35 +493,93 @@ def declarations(body):
                     if function:
                         names.add(function[1] or function[2])
         text = '\n'.join(l for l in original[start:i] if l.strip() and not l.lstrip().startswith('//'))
-        units.append((names, set(IDENT_RE.findall('\n'.join(masked[start:i]))), text + '\n'))
+        uses = set(IDENT_RE.findall('\n'.join(masked[start:i])))
+        if optional_macros and 'print' in uses and not line.startswith('#'):
+            # ac.hpp overloads are separate from kuma_rt::print and <print>.
+            if names == {'print'}:
+                names = {'::print'}
+            if '::print' in text:
+                uses.add('::print')
+        if line.startswith('#define') and optional_macros:
+            for prefix in ('AC_REP_2_', 'AC_COLLECT_BIND_'):
+                if prefix in uses:
+                    uses.update((prefix + '0', prefix + '1'))
+        units.append((names, uses, text + '\n'))
     return units
 
-def select(generated, headers):
+def select(generated, headers, *, roots=(), native=(), supplied=()):
     """Retain all overloads of each referenced spelling, in the original order."""
     pending = QUOTE.findall(generated)
-    trace = 'trace.hpp' in pending
+    # Keep native bytes opaque to the bundler. For explicit fixed libraries,
+    # retain the direct providers, ac.hpp and every header declaring a name
+    # used by C++, including same-named overloads in sibling dependencies.
+    # An include by itself adds no native lookup sites. Reach declarations
+    # through Kuma's usual selector until an actual C++ fragment needs them.
+    complete = set(roots) if native else set()
+    native_names = set()
+    native_code = ''
+    if roots and native:
+        native_code = code_mask('\n'.join(native))
+        native_names = set(IDENT_RE.findall(native_code))
+        complete.add('ac.hpp')
+    # The only transitive users of the pinned visual header are its isolated
+    # LOCAL sections in graph and geometry. Preserve direct includes, native
+    # namespace access and token-pasted names that cannot be indexed here.
+    indirect = '##' in native_code or 'debug' in native_names
+    trace = ('trace.hpp' in pending or indirect or
+             any(name.startswith(('trace', 'TRACE_')) for name in native_names))
+    visual = ('ac_visual.hpp' in pending or indirect or
+              any(name.startswith(('graphical', 'braille_', 'AC_VISUAL')) for name in native_names))
     owners = {}
     definitions = defaultdict(list)
-    required = set(IDENT_RE.findall(code_mask(generated)))
+    required = set(IDENT_RE.findall(code_mask(generated))) | native_names
+    if 'print' in native_names:
+        required.add('::print')
     while pending:
         name = pending.pop()
-        if name in owners:
+        if name in owners or name in supplied:
             continue
         if name not in headers:
             raise V2Refused(f'未確認のヘッダです {name}')
         data = headers[name]
         if name == 'ac_point.hpp':
-            # Structured bindings and unordered containers look up these
-            # customizations even when the generated code never names them.
-            required.update(('tuple_size', 'tuple_element', 'get', 'hash'))
+            # Structured bindings, reads and unordered containers look up
+            # these customizations even when the emitter never names them.
+            required.update(('tuple_size', 'tuple_element', 'get', 'hash', 'kuma_fields'))
         if name == 'ac.hpp' and not trace:
-            # Only checked trace sites request this header. No other pinned header
-            # invokes trace, so its LOCAL-only provider need not enter the closure.
+            # Implicit Kuma traces include their own named formatter after the
+            # runtime. Only an explicit native library needs the C++ macros.
             first = data.index(b'#if defined(LOCAL) && __has_include("trace.hpp")')
-            data = data[:first] + data[data.index(b'#include <algorithm>', first):]
+            # All other standard includes of trace.hpp are already in ac.hpp.
+            extra = b'#ifdef LOCAL\n#include <cstddef>\n#include <variant>\n#endif\n' if complete else b''
+            data = data[:first] + extra + data[data.index(b'#include <algorithm>', first):]
+        if not visual and name in ('ac_graph_value.hpp', 'ac_graph_algorithms.hpp', 'ac_geometry.hpp'):
+            # The matched regions are flat in the verified headers. This does
+            # not parse or edit any user-provided preprocessor branch.
+            data = re.sub(rb'^#if defined\(LOCAL\) && !?defined\(AC_VISUAL_HPP\)\n.*?^#endif\n',
+                          b'', data, flags=re.M | re.S)
         pending.extend(QUOTE.findall(data.decode()))
-        if name not in ('trace.hpp', 'ac_visual.hpp', 'kuma_struct_format.hpp'):
-            units = declarations(data)
+        if name not in ('trace.hpp', 'kuma_v2_trace.hpp', 'ac_visual.hpp', 'kuma_struct_format.hpp'):
+            convenience = name in ('ac.hpp', 'ac_io.hpp')
+            units = declarations(data, convenience)
+            if name == 'ac_io.hpp':
+                # No fixed header calls the declaration macros. A plain Int
+                # in a template parameter list is not a request for Int(...).
+                units = [(names, uses, body) for names, uses, body in units
+                         if not body.startswith('#define ') or body.startswith('#define AC_INPUT_')
+                         or names & native_names]
+            if name == 'ac.hpp':
+                # The runtime uses its own print. Only explicitly included C++
+                # can ask for the native print / println macros.
+                units = [(names, uses, body) for names, uses, body in units
+                         if not (body.startswith('#define ') and names & {'print', 'println'}
+                                 and not names & native_names)]
+            if (name in complete or native_names and name != CHECKED_RUNTIME_ENTRY
+                    and any(names & native_names for names, _, _ in units)):
+                # Keep all possible overloads of explicit libraries. An unused
+                # shortcut does not participate in unrelated C++ lookup.
+                units = [(names if convenience and (body.startswith('#define ') or names & OPTIONAL_HELPERS)
+                          else set(), uses, body) for names, uses, body in units]
         else:
             text = data.decode()
             units = [(set(), set(IDENT_RE.findall(text)), text)]
@@ -432,36 +598,39 @@ def select(generated, headers):
                 for name, units in owners.items()}
     # Filter the fixed ACL root, then follow each retained header's own include
     # edges. Imported and qualified names both participate in the same closure.
-    selected['ac.hpp'] = selected['ac.hpp'].replace('#include <atcoder/all>', '\n'.join(
-        f'#include <atcoder/{name}>' for name, exports in ACL_EXPORTS.items() if exports & required))
+    if 'ac.hpp' in selected and 'ac.hpp' not in complete:
+        selected['ac.hpp'] = selected['ac.hpp'].replace('#include <atcoder/all>', '\n'.join(
+            f'#include <atcoder/{name}>' for name, exports in ACL_EXPORTS.items() if exports & required))
     return selected
 
-def inline(generated, selected, acl):
+def inline(generated, selected, acl, *, preamble='', acl_headers=None):
     # The first copy of a dependency can be inside an inactive branch, e.g.
     # trace.hpp's struct formatter with LOCAL off. Preserve first *active* inclusion.
-    unconditional = set()
     seen_acl = set()
 
-    def expand(text, conditional=False):
+    def expand(text, seen):
         parts = []
-        depth = 0
+        branches = []
         for line in text.splitlines(keepends=True):
             if line.startswith('#if'):
-                depth += 1
-            if line.startswith('#endif'):
-                depth -= 1
+                branches.append(seen)
+                seen = seen.copy()
+            elif line.startswith(('#else', '#elif')):
+                seen = branches[-1].copy()
+            elif line.startswith('#endif'):
+                seen = branches.pop()
             match = QUOTE.fullmatch(line.removesuffix('\n'))
             if not match:
                 parts.append(line)
                 continue
             name = match[1]
-            if name in unconditional:
+            if name in seen:
                 continue
             if name not in selected:
                 raise V2Refused(f'未解決のヘッダです {name}')
-            guarded = conditional or depth != 0
-            if not guarded:
-                unconditional.add(name)
+            # Within the same arm even a conditional include is known to
+            # have run. Do not carry that fact into a sibling arm or its parent.
+            seen.add(name)
             child = selected[name].removeprefix('#pragma once\n')
             if name == 'ac.hpp':
                 child = child.replace('#if defined(LOCAL) && __has_include("trace.hpp")', '#ifdef LOCAL')
@@ -469,9 +638,9 @@ def inline(generated, selected, acl):
                 child = child.replace('#if __has_include(<atcoder/all>)', '#if 1')
             guard = 'kuma_v2_seen_' + name.replace('.', '_')
             parts.append(f'#ifndef {guard}\n#define {guard}\n')
-            parts.append(expand(child, guarded))
+            parts.append(expand(child, seen))
             parts.append('\n#endif\n')
-        if depth:
+        if branches:
             raise V2Refused('前処理の条件が閉じていません')
         return ''.join(parts)
 
@@ -480,22 +649,95 @@ def inline(generated, selected, acl):
         if name in seen_acl:
             return ''
         seen_acl.add(name)
+        if match[1] not in acl:
+            raise V2Refused(f'固定ACLにないヘッダです {name}')
         return ACL_INCLUDE.sub(expand_acl, acl[match[1]].decode())
 
-    # The compiler also requests trace after the runtime. The pinned ac.hpp has
-    # already supplied that exact header in the same LOCAL branch.
-    text = ACL_INCLUDE.sub(expand_acl, expand(generated.replace('#include "trace.hpp"\n', '')))
+    text = expand(preamble + generated, set())
+    if acl_headers is not None:
+        acl_headers.update(ACL_INCLUDE.findall(text))
+    text = ACL_INCLUDE.sub(expand_acl, text)
     if re.search(r'(?m)^\s*#\s*include\s*(?:"|<(?:atcoder/|trace\.hpp))', text):
         raise V2Refused('ヘッダを展開できません')
     return text
 
-def assemble_body(source: str, header_root: Path, acl_root: Path) -> bytes:
-    """Return only the generated body; the submitting tool must frame and check it."""
-    require_pure(source)
-    headers = verified_header_bytes(header_root, family="core")
+def _assemble_checked(filename, headers, acl, view):
+    preamble, roots = view.preamble(headers, filename, acl)
+    preamble += view.save_lookup(headers, acl, roots)
+    generated = lower(view.kuma, filename=filename, view=view)
+    private_trace = '#include "trace.hpp"\n' in generated
+    if private_trace:
+        generated = generated.replace('#include "trace.hpp"\n', '#include "kuma_v2_trace.hpp"\n')
+    runtime_headers = {CHECKED_RUNTIME_ENTRY, 'trace.hpp', 'kuma_v2_trace.hpp'}
+    libraries = (set(QUOTE.findall(generated)) | roots) - runtime_headers
+    core = None
+    if all(name.startswith(('ac.', 'ac_')) for name in libraries):
+        core = standalone(generated, view.runtime_features, headers, CHECKED_RUNTIME_ENTRY, declarations,
+                          libraries=libraries, print_kinds=view.print_kinds)
+    supplied = {}
+    algorithms = set()
+    original = generated
+    if core is not None:
+        generated, supplied, algorithms = core
+        libraries = (set(QUOTE.findall(generated)) | roots) - runtime_headers
+    if private_trace:
+        # A native include can precede the generated record and integer formatters.
+        # Keep that C++ contract intact. The checked formatter is local to Kuma
+        # and is always instantiated after the runtime in the LOCAL arm.
+        headers = dict(headers)
+
+        def trace_for(providers):
+            return named_trace(headers['trace.hpp'], structures='#define kuma_gen_struct_format' in original,
+                               wide='void write_wide(' in providers.get(CHECKED_RUNTIME_ENTRY, ''))
+
+        headers['kuma_v2_trace.hpp'] = trace_for(supplied)
+    # Keep explicit C++ overload sets and any specialized Kuma providers in
+    # the existing dependency closure. The checked core is already complete.
+    linked = None
+    if supplied and libraries and not roots:
+        linked = bind_libraries(generated, libraries, supplied, headers, CHECKED_RUNTIME_ENTRY,
+                                declarations, select, QUOTE, native=view.fragments, shared=algorithms)
+    ac_helpers = []
+    if linked is None:
+        if libraries and 'class DynamicModint {' in supplied.get(CHECKED_RUNTIME_ENTRY, ''):
+            # When an algorithm depends on the global modint trait, select
+            # its matching checked storage from the same lowered program.
+            generated, supplied, algorithms = original, {}, set()
+            if private_trace:
+                headers['kuma_v2_trace.hpp'] = trace_for(supplied)
+        selected = select(preamble + generated, headers, roots=roots, native=view.fragments, supplied=supplied)
+        selected.update(supplied)
+    else:
+        generated, selected, ac_helpers = linked
+    if private_trace:
+        generated = private_trace_calls(generated)
+    if view.stream_ops:
+        entry = f'#include "{CHECKED_RUNTIME_ENTRY}"\n'
+        stream, helpers = stream_provider(
+            headers['ac.hpp'], declarations, view.stream_ops,
+            shared_wide='void write_wide(' in supplied.get(CHECKED_RUNTIME_ENTRY, ''))
+        algorithms.update(helpers)
+        generated = generated.replace(entry, entry + stream, 1)
+    ac_helpers = sorted(set(ac_helpers) | algorithms)
+    acl_headers = set()
+    text = inline(generated, selected, acl, preamble=preamble, acl_headers=acl_headers)
+    if roots:
+        text = compact_header_indent(text)
+    text = view.render(text)
+    return text, selected, ac_helpers, acl_headers
+
+
+def assemble_body(source: str, header_root: Path, acl_root: Path, *, directory=None) -> bytes:
+    view = project(source, directory=directory)
+    headers = verified_header_bytes(header_root, family='core')
     if not headers:
-        raise V2Refused("固定したヘッダと一致しません")
-    headers[CHECKED_RUNTIME_ENTRY] = headers.pop("kuma.hpp")
+        raise V2Refused('固定したヘッダと一致しません')
+    headers[CHECKED_RUNTIME_ENTRY] = headers.pop('kuma.hpp')
     acl = acl_bytes(acl_root)
-    generated = lower(source)
-    return inline(generated, select(generated, headers), acl).encode("utf-8")
+    try:
+        text, _, _, _ = _assemble_checked('entry.kuma', headers, acl, view)
+    except KumaError as error:
+        if error.code == 'KUMA_V2_PURE':
+            raise boundary_error(view.kuma, error) from error
+        raise
+    return text.encode('utf-8')

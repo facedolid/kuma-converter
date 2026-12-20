@@ -10,7 +10,20 @@ Kumaのソースを、読めるGNU C++23のソースへ変換するための独�
 
 元の開発用リポジトリやGit履歴、コンテストの解答、認証情報、端末設定は含めていません。生成C++のコンパイルに必要なヘッダは別途用意します。
 
-## 変換する
+## v2 で変換する
+
+Python 3.10 以降を使います。[公開ヘッダ](https://github.com/facedolid/atcoder-headers/tree/8de134a1a846affad8838b07db94d087a733cb90) と [AtCoder Library](https://github.com/atcoder/ac-library/tree/864245a00b00dd008d1abfdc239618fdb7d139da) の指定版を展開してから、両方のパスを渡します。変換器が内容を照合し、必要なコードを選んで出力します。
+
+```sh
+python3 convert.py example.kuma --headers atcoder-headers/include --acl ac-library -o example.cpp
+g++ -std=gnu++23 -O2 example.cpp -o example
+```
+
+Kuma の式と標準 C++ の型や関数を同じファイルに書けます。たとえば `#include <algorithm>` を先頭に書くと、Kuma の配列 `a` に `std::sort(a.begin(), a.end())` を使えます。例外処理は `try`、`catch`、`finally` をインデントして書きます。手元で `trace` を標準エラーに出すときはコンパイル時に `-DLOCAL` を付けます。
+
+v2 はモードの指定が不要です。変換に失敗したときも別の解釈に切り替えません。出力は変換した C++ 本体です。提出する場合は大会規約に従い、原文と使用したライブラリや変換器の出典を別途記載してください。
+
+## 従来の引数で変換する
 
 Python 3.10以降が必要です。次の内容を`example.kuma`として保存します。
 

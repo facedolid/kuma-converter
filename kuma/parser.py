@@ -9,6 +9,7 @@ from .model import KumaError, Node, Token
 from .native_cpp import source_mode
 
 
+CPP_VALUE_PREFIX = r"cpp<[a-zA-Z_0-9,<>() \t]+>[ \t]*\{"
 _SCALARS = {
     "i64", "i32", "i128", "u32", "u64", "u128", "ll", "int", "long", "double", "f64", "ld", "bool",
     "str", "string", "char", "void",
@@ -17,6 +18,34 @@ _CONSTRUCTORS = {"set", "dict", "map", "pair"}
 _DIRECT_INIT_SCALARS = _SCALARS - {"void", "long"} | {"long long"}
 _COUNTED_SEQUENCES = {"vec", "vector", "deque", "list"}
 FIXED_MODULI = {"mint998244353": 998244353, "mint1000000007": 1000000007}
+MESSAGE_EXCEPTIONS = frozenset({
+    "std::logic_error", "std::invalid_argument", "std::domain_error", "std::length_error",
+    "std::out_of_range", "std::runtime_error", "std::range_error", "std::overflow_error",
+    "std::underflow_error",
+})
+STANDARD_EXCEPTIONS = MESSAGE_EXCEPTIONS | {
+    "std::exception", "std::bad_alloc", "std::bad_array_new_length", "std::bad_exception",
+    "std::bad_cast", "std::bad_typeid",
+}
+# Only explicit standard headers opt in to these qualified spellings. The
+# unqualified Kuma type aliases and builtins do not depend on any include.
+V2_STD_TYPES = {
+    "vector": "vector", "string": "string", "array": "array", "deque": "deque",
+    "pair": "utility", "tuple": "tuple", "set": "set", "multiset": "set", "map": "map",
+}
+V2_STD_CALLS = {
+    **{name: "algorithm" for name in ("sort", "stable_sort", "reverse", "min", "max",
+                                      "is_sorted", "next_permutation", "prev_permutation", "find")},
+    "accumulate": "numeric",
+}
+
+
+def require_std_header(name: Token, header: str, headers) -> None:
+    if header not in headers:
+        raise KumaError(f"std::{name.text} には先頭に #include <{header}> が必要です",
+                        name, code="KUMA_V2_CPP")
+
+
 QUEUE_STACK = frozenset({"queue", "stack"})
 _DIRECT_INIT_SEQUENCES = QUEUE_STACK | {"deque", "list", "min_heap", "max_heap", "setpq"}
 _DIRECT_INIT_AGGREGATES = _DIRECT_INIT_SEQUENCES | {"vec", "vector", "pair", "tuple", "Point", "Point2", "Point3"}
@@ -65,7 +94,8 @@ _BINDING_POWER = {
 
 
 class Parser:
-    def __init__(self, source: str, *, cpp: bool = False, mode: str = "auto",
+    def __init__(self, source: str, *, cpp: bool = False, mode: str = "auto", pure_v2=False,
+                 standard_headers=frozenset(),
                  checked_marker_range_reference: bool = False,
                  checked_marker_counted_iterator: bool = False):
         self.cpp = cpp
@@ -86,6 +116,10 @@ class Parser:
         self.position = 0
         self.group_depth = 0
         self.lambda_depth = 0
+        self.pure_v2 = pure_v2
+        self.standard_headers = standard_headers
+        self.catch_function = self.finally_function = None
+        self.allow_unfinished_try = False
         self.chain_comparisons = not cpp
         self.record_depth = 0
         self.main_entry_depth = 0
@@ -249,6 +283,10 @@ class Parser:
         start = self.current
         if check_indent:
             self.structural_indent(start)
+        if self.pure_mode and start.text == "cpp" and self.tokens[self.position + 1].text == "{":
+            statement = self.cpp_region(self.take(), expression=False)
+            self.end_statement()
+            return statement
         if self.record_depth:
             field_type = self.type_name()
             names = [self.identifier().text]
@@ -280,6 +318,14 @@ class Parser:
             return self.parse_main_entry(start)
         if start.text == "if":
             return self.if_statement()
+        if self.pure_v2:
+            if start.text == "try":
+                return self.try_statement()
+            if start.text == "throw":
+                return self.throw_statement()
+            if start.text == "catch" or (start.text == "finally" and
+                    (self.tokens[self.position + 1].kind == "NEWLINE" or self.tokens[self.position + 1].text == "{")):
+                raise KumaError(f"{start.text} に対応する try がありません", start)
         if not self.cpp and start.text == "switch" and self.switch_ahead():
             return self.switch_statement()
         if start.text == "while":
@@ -320,6 +366,8 @@ class Parser:
             self.end_statement()
             return Node("write", start, children=arguments)
         if start.text == "return":
+            if self.finally_function == self.lambda_depth:
+                raise KumaError("finally から return で抜けることはできません", start)
             self.take()
             operand = self.current
             direct_input = (operand.text == "input" and self.position + 1 < len(self.tokens)
@@ -391,7 +439,8 @@ class Parser:
                              and self.queue_stack_type_head(self.current, self.tokens[self.position + 1]))
         lazy_type_head = (not self.cpp and self.current.text == "lazy_segment_tree"
                           and self.tokens[self.position + 1].text == "<"
-                          and self.tokens[self.position + 2].text in _TYPE_NAMES | self.user_types | {"("})
+                          and (self.tokens[self.position + 2].text in _TYPE_NAMES | self.user_types | {"("}
+                               or self.standard_type_head(2)))
         point_type_head = self.point_type_head()
         point_container_type_head = (not self.cpp and self.current.text in {"deque", "min_heap", "max_heap"}
                                      and self.current.text not in self.user_types
@@ -399,7 +448,8 @@ class Parser:
                                      and self.tokens[self.position + 2].text in {"Point", "Point2", "Point3"}
                                      and self.tokens[self.position + 3].text == "<")
         readonly = self.pure_mode and start.text == "const" and self.tokens[self.position + 1].kind == "IDENT"
-        if (readonly or (self.current.text in _TYPE_NAMES | self.user_types and self.tokens[self.position + 1].text != "(")
+        if (readonly or self.standard_type_head()
+                or (self.current.text in _TYPE_NAMES | self.user_types and self.tokens[self.position + 1].text != "(")
                 or (not self.cpp and self.current.text == "random_engine"
                     and self.tokens[self.position + 1].kind == "IDENT")
                 or (self.current.text == "bitset" and self.current.text not in self.user_types
@@ -412,6 +462,7 @@ class Parser:
                     and self.current.text not in self.user_types
                     and self.tokens[self.position + 1].text == "<"
                     and (self.tokens[self.position + 2].text in _TYPE_NAMES | self.user_types
+                         or self.standard_type_head(2)
                          or self.tokens[self.position + 2].text == "("
                          or self.adaptor_compressor(self.current, self.position + 2)))
                 or adaptor_type_head or lazy_type_head or point_type_head or point_container_type_head
@@ -623,6 +674,99 @@ class Parser:
                     self.position = separator_position
                 break
         return body
+
+    def standard_exception(self) -> str:
+        self.accept("::")
+        self.expect("std")
+        self.expect("::")
+        name = self.identifier()
+        qualified = "std::" + name.text
+        if qualified not in STANDARD_EXCEPTIONS and qualified != "std::string":
+            raise KumaError(f"例外の型に {qualified} は使えません", name, code="KUMA_TYPE")
+        return qualified
+
+    def throw_statement(self) -> Node:
+        start = self.take()
+        values = []
+        if self.at_end():
+            if self.catch_function != self.lambda_depth:
+                raise KumaError("throw だけで再送出できるのは catch の本体内です", start)
+        elif (self.current.text == "::" or self.current.text == "std"
+              and self.tokens[self.position + 1].text == "::"
+              and self.tokens[self.position + 2].text not in V2_STD_CALLS):
+            token = self.current
+            name = self.standard_exception()
+            arguments, keywords = self.arguments()
+            if keywords:
+                raise KumaError("例外の生成には位置引数を使ってください", token)
+            values = [Node("exception_value", token, name, arguments)]
+        else:
+            values = [self.rhs()]
+        self.end_statement()
+        return Node("throw", start, children=values)
+
+    def catch_clause(self, header: Token) -> Node:
+        parens = self.accept("(")
+        name = spelling = None
+        const = reference = False
+        token = self.current
+        if parens and token.text == ")":
+            raise KumaError("catch に例外の型、または ... を指定してください", token)
+        if not self.accept("...") and (parens or token.kind != "NEWLINE" and token.text != "{"):
+            const = bool(self.accept("const"))
+            token = self.current
+            if (token.text in ("std", "::") and
+                    (not self.standard_type_head() or self.tokens[self.position + 2].text == "string")):
+                spelling = self.standard_exception()
+            else:
+                spelling = self.type_name()
+            if not const:
+                const = bool(self.accept("const"))
+            reference = bool(self.accept("&"))
+            if self.current.kind == "IDENT":
+                name = self.take()
+        if parens:
+            self.expect(")", "catch の例外宣言を閉じる ) が必要です")
+        old, self.catch_function = self.catch_function, self.lambda_depth
+        try:
+            body = self.block(header)
+        finally:
+            self.catch_function = old
+        return Node("catch", header, spelling, extra={"name": name, "type_token": token,
+                    "const": const, "reference": reference, "body": body})
+
+    def try_statement(self) -> Node:
+        start = self.take()
+        body = self.block(start)
+        handlers = []
+        cleanup = None
+        while True:
+            after = self.position
+            self.newlines()
+            token = self.current
+            if token.text not in ("catch", "finally") or token.indent < start.indent:
+                self.position = after
+                break
+            if token.indent != start.indent:
+                raise KumaError(f"{token.text} は try と同じ段に置いてください", token, code="KUMA_LAYOUT")
+            self.structural_indent(token)
+            self.take()
+            if cleanup is not None:
+                raise KumaError("finally は最後に一つだけ置いてください", token)
+            if token.text == "catch":
+                if handlers and handlers[-1].value is None:
+                    raise KumaError("すべての例外を捕まえる catch は最後に置いてください", token)
+                handlers.append(self.catch_clause(token))
+            else:
+                saved = self.catch_function, self.finally_function
+                self.catch_function, self.finally_function = None, self.lambda_depth
+                try:
+                    cleanup = Node("finally", token, extra={"body": self.block(token)})
+                finally:
+                    self.catch_function, self.finally_function = saved
+        if not handlers and cleanup is None and not (self.allow_unfinished_try and token.kind == "EOF"):
+            raise KumaError("try には少なくとも一つの catch または finally が必要です", start)
+        return Node("try", start, extra={"body": body, "handlers": handlers, "finally": cleanup})
 
     def control_condition(self) -> Node:
         return self.expression()
@@ -945,7 +1089,8 @@ class Parser:
                 marker_reference = spelling in (["i32", "&"], ["i64", "&"])
             readonly = (self.pure_mode or marker_reference) and pattern is None and bool(self.accept("const"))
             cpp_reference = False
-            if pattern is None and (readonly or self.current.text in _TYPE_NAMES | self.user_types or self.point_type_head()
+            if pattern is None and (readonly or self.current.text in _TYPE_NAMES | self.user_types
+                    or self.standard_type_head() or self.point_type_head()
                     or not self.cpp and self.current.text == "random_engine"):
                 declared_type = self.type_name()
                 if declared_type == "auto":
@@ -1086,8 +1231,17 @@ class Parser:
                 and self.tokens[argument].text in QUEUE_STACK
                 and self.queue_stack_type_head(self.tokens[argument], self.tokens[argument + 1]))
 
+    def standard_type_head(self, offset=0) -> bool:
+        at = self.position + offset
+        return (self.pure_v2 and self.tokens[at].text == "std"
+                and self.tokens[at + 1].text == "::"
+                and self.tokens[at + 2].text in V2_STD_TYPES)
+
     def type_name(self) -> str:
         self.soft_newlines()
+        if self.standard_type_head():
+            self.position += 2
+            require_std_header(self.current, V2_STD_TYPES[self.current.text], self.standard_headers)
         if self.accept("("):
             self.group_depth += 1
             self.soft_newlines()
@@ -1495,6 +1649,22 @@ class Parser:
         finally:
             self._write_literal = previous
 
+    def cpp_region(self, start: Token, *, expression: bool) -> Node:
+        """Parse the Kuma-visible part, including ordinary typed reference nodes."""
+        result = None
+        if expression:
+            self.expect('<')
+            result = self.type_name()
+            self.close_type_arguments()
+        self.expect('{')
+        refs = []
+        self.newlines()
+        while not self.accept('}'):
+            name = self.identifier()
+            refs.append(Node('name', name, name.text))
+            self.newlines()
+        return Node('cpp_expr' if expression else 'cpp_stmt', start, result, refs)
+
     def primary(self) -> Node:
         self.soft_newlines()
         if self.current is getattr(self, "_write_literal", None):
@@ -1516,6 +1686,17 @@ class Parser:
         if token.text in {"true", "false"}:
             return Node("literal", token, token.text, extra={"type": "bool"})
         if token.kind == "IDENT":
+            if self.pure_v2 and token.text == "std" and self.accept("::"):
+                name = self.identifier()
+                if name.text not in V2_STD_CALLS:
+                    raise KumaError("この標準関数は cpp の中で呼び出してください", name, code="KUMA_V2_CPP")
+                require_std_header(name, V2_STD_CALLS[name.text], self.standard_headers)
+                arguments, keywords = self.arguments()
+                return Node("std_call", name, name.text, arguments, {"kwargs": keywords})
+            if (self.pure_mode and token.text == "cpp" and self.current.text == "<"
+                    and self.current.column == token.column + 3
+                    and re.match(CPP_VALUE_PREFIX, self.lines[token.line - 1][token.column - 1:])):
+                return self.cpp_region(token, expression=True)
             if self.accept("=>"):
                 return self.lambda_body(token, [(token.text, None)])
             if (not self.cpp and token.text in {"scan", "in", "in_tuple", "in_rows"}
@@ -1612,6 +1793,7 @@ class Parser:
             }
                              and self.current.text == "<"
                              and (self.tokens[self.position + 1].text in _TYPE_NAMES | self.user_types | {"(", "Point", "Point2", "Point3"}
+                                  or self.standard_type_head(1)
                                   or self.adaptor_compressor(token, self.position + 1)
                                   or token.text in {"split_into", "getline_into"}
                                   and self.tokens[self.position + 1].text in QUEUE_STACK | {"deque", "min_heap", "max_heap"}))
@@ -1631,7 +1813,7 @@ class Parser:
             if token.text == "bitset" and self.accept("<"):
                 width = self.bitset_width_literal(token)
                 arguments, keywords = self.arguments()
-                if arguments or keywords:
+                if not self.pure_mode and (arguments or keywords):
                     raise KumaError("bitset<N>() と書いてください", token)
                 return Node("call", token, "bitset", arguments, {"types": [width], "kwargs": keywords})
             if token.text == "input":
@@ -1784,7 +1966,7 @@ class Parser:
                 annotation = None
                 const = bool(self.accept("const"))
                 if (self.current.text in _TYPE_NAMES | self.user_types | {"deque", "bitset", "max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "union_find", "dfs_result"}
-                        or self.point_type_head()
+                        or self.standard_type_head() or self.point_type_head()
                         or (not self.cpp and self.current.text == "random_engine")
                         or (not self.cpp and self.current.text in {"segment_tree", "disjoint_sparse_table", "sliding_window_aggregation",
                                                                   "sparse_table", "subset_sum_counter", "lazy_segment_tree"}
@@ -2066,11 +2248,15 @@ class Parser:
         return arguments, keywords
 
 
-def parse(source: str, *, mode: str = "auto", checked_marker_range_reference: bool = False,
-          checked_marker_counted_iterator: bool = False) -> list[Node]:
+def parse(source: str, *, mode: str = "auto", pure_v2=False, standard_headers=frozenset(),
+          checked_marker_range_reference: bool = False,
+          checked_marker_counted_iterator: bool = False, extra_types=()) -> list[Node]:
     """Parse the complete source or raise a location-bearing KumaError."""
-    return Parser(source, mode=mode, checked_marker_range_reference=checked_marker_range_reference,
-                  checked_marker_counted_iterator=checked_marker_counted_iterator).program()
+    parser = Parser(source, mode=mode, pure_v2=pure_v2, standard_headers=standard_headers,
+                    checked_marker_range_reference=checked_marker_range_reference,
+                    checked_marker_counted_iterator=checked_marker_counted_iterator)
+    parser.user_types.update(extra_types)
+    return parser.program()
 
 @dataclass
 class _Segment:
@@ -2187,7 +2373,8 @@ def parse_interpolation(owner, token: Token) -> Node:
             texts.append(pending_text)
             pending_text = ''
             try:
-                sub = Parser(segment.expr_source or '', cpp=owner.cpp)
+                sub = Parser(segment.expr_source or '', cpp=owner.cpp, pure_v2=owner.pure_v2,
+                             standard_headers=owner.standard_headers)
                 sub.allow_array_spread = owner.allow_array_spread
                 sub.allow_dict_spread = owner.allow_dict_spread
                 sub.allow_call_spread = owner.allow_call_spread
@@ -2209,7 +2396,7 @@ def parse_interpolation(owner, token: Token) -> Node:
                     raise KumaError('ここでは !r / !s / !a・デバッグ用の = は未対応です'
                                     if sub.current.text in {'!', '='} else '式の続きが解釈できません', token)
             except KumaError as error:
-                if error.code in ('KUMA_ARRAY_SPREAD', 'KUMA_DICT_SPREAD', 'KUMA_CALL_SPREAD'):
+                if error.code in ('KUMA_ARRAY_SPREAD', 'KUMA_DICT_SPREAD', 'KUMA_CALL_SPREAD', 'KUMA_V2_CPP'):
                     raise
                 raise KumaError('文字列内の式: ' + error.message, token,
                                 hint='プレースホルダ内は単一のKuma式にしてください。') from error

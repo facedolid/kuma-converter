@@ -16,7 +16,7 @@ from .lexer import (code_mask, cpp_condition_line_aliases, cpp_condition_line_nu
 from .cpp_bodies import NativeBodies
 from .model import KumaError, Node, Token, arrow_patterns, safe_sorted_key, sorted_key_captures, safe_sorted_function, safe_sorted_function_chain, safe_value_call_signature
 from .parser import (QUEUE_STACK, RELATIONAL_OPERATORS, VECTOR_INDEX_ARITIES, Parser, _BARE_CALLS,
-                     parse_interpolation, vector_index_arity)
+                     V2_STD_CALLS, V2_STD_TYPES, parse_interpolation, vector_index_arity)
 from .runtime import RuntimeFeature, runtime_parts
 from .pipelines import direct_owned_lazy_terminal_source, has_mixed_lazy_receiver, lower_mixed_lazy, mixed_lazy_chain
 
@@ -64,7 +64,24 @@ def function_macro_definition(text: str):
                     r'+([A-Za-z_]\w*)\(([^)]*)\)(.*)', text, re.S)
 
 
-def uses_cpp(source: str, *, strict_lex=False) -> bool:
+def v2_standard_qualifier(tokens, index):
+    """Recognize a supported spelling. The checked parser verifies its header and site."""
+    if index and tokens[index - 1].text == 'std':
+        if tokens[index + 1].text in V2_STD_CALLS or tokens[index + 1].text in V2_STD_TYPES:
+            return True
+        index -= 1
+        if index and tokens[index - 1].text == '::':
+            index -= 1
+    elif tokens[index + 1].text != 'std':
+        return False
+    if index and tokens[index - 1].text == 'const':
+        index -= 1
+    if index and tokens[index - 1].text == '(':
+        index -= 1
+    return index > 0 and tokens[index - 1].text in ('catch', 'throw')
+
+
+def uses_cpp(source: str, *, strict_lex=False, pure_v2=False) -> bool:
     """Select using tokens, not text inside comments or quoted literals."""
     try:
         tokens = lex(source, cpp=True)
@@ -76,12 +93,16 @@ def uses_cpp(source: str, *, strict_lex=False) -> bool:
         # path/compiler decide before asking the extension parser to diagnose.
         return True
     square = 0
-    for token in tokens:
+    for index, token in enumerate(tokens):
+        if pure_v2 and token.text in ('try', 'catch', 'throw'):
+            continue
         if token.kind in {'CPP_DIRECTIVE', 'CPP_LITERAL'} or token.text in {'template', 'namespace', 'class', 'using', 'typedef', 'enum', 'concept', 'extern', 'union', 'try', 'catch', 'throw'}:
             return True
         if token.text == '[': square += 1
         elif token.text == ']': square -= 1
         elif token.text == '::' and square == 0:
+            if pure_v2 and v2_standard_qualifier(tokens, index):
+                continue
             return True
     bodies = NativeBodies(tokens)
     for parameter in bodies.functions:

@@ -22,7 +22,8 @@ from .pipelines import lazy_root, lower_pipeline, pure_expression
 from .declarations import DeclarationSupport
 from .lexer import lex, uses_cpp_line_numbers
 from .model import KumaError, Node, Token, arrow_patterns, safe_sorted_key, safe_sorted_function, safe_sorted_function_chain, safe_value_call_signature
-from .parser import FIXED_MODULI, QUEUE_STACK, VECTOR_INDEX_ARITIES, parse, vector_index_arity
+from .parser import (FIXED_MODULI, MESSAGE_EXCEPTIONS, QUEUE_STACK, STANDARD_EXCEPTIONS,
+                     VECTOR_INDEX_ARITIES, parse, vector_index_arity)
 from .runtime import (CPP_RUNTIME, CPP_FLOOR_SUM, SEQUENCE_VIEW_FEATURES, SLICE_FEATURES, STOCK_HELPER_FEATURES,
                       GRAPH_STOCK_FEATURES, RuntimeFeature, graph_stock_proof,
                       runtime_parts, sequence_view_include, slice_include)
@@ -55,6 +56,8 @@ class Type:
         return f"{storage}.checked_range()" if self.name in RANGE_OPERATION_TYPES else storage
 
     def cpp(self) -> str:
+        if self.name in STANDARD_EXCEPTIONS:
+            return "::" + self.name
         if self.name in EXPLICIT_ITERATOR_TYPES:
             readonly = self.name.startswith("const_")
             qualifiers = ", true" if readonly else ""
@@ -109,6 +112,8 @@ class Type:
             return f"::atcoder::static_modint<{self.modulus}>"
         if self.name == "dynamic_modint":
             return f"::kuma_rt::DynamicModint<{self.args[0].name}>"
+        if self.name.startswith("geo:"):
+            return "kuma_gen_geometry::" + self.name.removeprefix("geo:")
         if self.name.startswith("record:"):
             return "kuma_gen_type_" + self.name.removeprefix("record:")
         if self.name in scalar:
@@ -244,6 +249,10 @@ class Type:
             return f"kuma_rt::SetBitsView<{self.args[0].cpp()}>"
         if self.name == "submasks_view":
             return f"kuma_rt::SubmasksView<{self.args[0].cpp()}>"
+        if self.name == "combination_indices_view":
+            return "kuma_rt::CombinationIndicesView"
+        if self.name == "combinations_view":
+            return f"kuma_rt::CombinationsView<{self.args[0].args[0].cpp()}>"
         if self.name == "bitset":
             return f"std::bitset<{self.args[0].name}>"
         if self.name == "array":
@@ -268,7 +277,7 @@ class Type:
 
     def __str__(self) -> str:
         if not self.args:
-            return self.name.removeprefix("record:")
+            return self.name.removeprefix("record:").removeprefix("geo:")
         args = list(map(str, self.args))
         if self.name == "lazy_segment_tree":
             args.extend(code.removeprefix("&::kuma_gen_fn_").rsplit("_", 1)[0] for code in self.callbacks)
@@ -774,6 +783,17 @@ def graph_reader_options(name):
     return ("index_base", "with_id") if name.endswith("_tree") else ("directed", "index_base", "with_id")
 
 
+# Hints only. These spellings do not reserve names or redirect user functions.
+V2_LEGACY_CALL_HINTS = {
+    "sz": "要素数は len(a) または a.size() で取得します。Kumaでは i64 を返します。",
+    "Int": "n := input<i32>()", "Long": "n := input<i64>()", "Str": "s := input<string>()",
+    "Chr": "c := input<char>()", "Getline": "先頭の空白を飛ばす行入力は s := rd_line() です。",
+    "VI": "a := input<i32>(n)", "VLL": "a := input<i64>(n)", "VS": "a := input<string>(n)",
+    "VVI": "a := input<i32>(h, w)", "VVLL": "a := input<i64>(h, w)",
+    "ALL_EQ": "all_equal(a, b, ...)", "cont_if": "if 条件 { continue; }",
+    "break_if": "if 条件 { break; }", "ret_if": "if 条件 { return 値; }",
+}
+
 SHAPED_INPUT_ALIASES = {
     "in_vector": (1, "read_vec"),
     "in_vi": (1, "read_vec"),
@@ -1067,7 +1087,14 @@ def is_prime_modulus(modulus: int) -> bool:
     return modulus > 1 and all(modulus % divisor for divisor in range(3, isqrt(modulus) + 1, 2))
 
 
-def parse_type(text: str, token: Token, *, records=None, allow_owned_heaps=False, lazy_type=None) -> Type:
+def v2_geometry():
+    # The legacy C++ path and the standalone v1 export do not need the v2 runtime.
+    from . import v2_geometry as geometry
+    return geometry
+
+
+def parse_type(text: str, token: Token, *, records=None, allow_owned_heaps=False, lazy_type=None,
+               geometry_types=None) -> Type:
     tokens = re.findall(r"[A-Za-z_][A-Za-z_0-9]*|-?[0-9]+|[<>,()]", text.replace("long long", "longlong"))
     pos = 0
 
@@ -1173,6 +1200,8 @@ def parse_type(text: str, token: Token, *, records=None, allow_owned_heaps=False
             return Type(name, tuple(args))
         if not args and records and name in records:
             return Type("record:" + name)
+        if not args and geometry_types and name in geometry_types:
+            return geometry_types[name]
         if (name in ("min_heap", "max_heap") and len(args) == 1
                 and (allow_owned_heaps or args[0] == Type("pair", (I64, I64)))):
             return Type(name, tuple(args))
@@ -1438,6 +1467,13 @@ _FIND_IDX_ELEMENTS = (
 )
 
 _INTEGER_MASK_METHODS = frozenset({"has_bit", "bit_count", "set_bits", "submasks"})
+# These names are fallback values in Kuma expressions, never reserved words.
+V2_CONSTANTS = {"INF": I64, "PI": LD, "EPS": LD}
+_V2_BIT_QUERIES = {"bit_length": "bit_width", "bit_count": "popcount", "bit_ctz": "countr_zero"}
+_V2_BIT_OPERATORS = {"set_bit": "|", "clear_bit": "& ~", "toggle_bit": "^", "has_bit": "&"}
+V2_BIT_CALLS = frozenset(_V2_BIT_QUERIES) | frozenset(_V2_BIT_OPERATORS)
+V2_POINT_CALLS = frozenset({"direction_map4_xy", "wrap_grid", "convex_hull", "polar_sorted", "polar_less",
+                            "closest_pair"})
 
 
 def emit_scalar_conversion(method, receiver, base="10"):
@@ -1977,6 +2013,28 @@ class _MarkerLdPreview:
         return set(expected) if actual == expected and traces == len(self.traces) else None
 
 
+# The guard lives *outside* the protected C++ try. On an exceptional exit
+# its catch runs cleanup explicitly, before rethrowing the original exception.
+# The destructor therefore runs user code only on a normal transfer of control.
+CPP_FINALLY = r"""
+#include <cstdio>
+template<class F> struct kuma_gen_finally {
+    F& run;
+    bool armed = true;
+    ~kuma_gen_finally() noexcept(false) { if (armed) run(); }
+    void unwind(const char* where) noexcept {
+        armed = false;
+        try { run(); }
+        catch (const std::exception& error) {
+            std::fprintf(stderr, "%s: finally threw while handling an exception: %s\n", where, error.what());
+        } catch (...) {
+            std::fprintf(stderr, "%s: finally threw while handling an exception\n", where);
+        }
+    }
+};
+"""
+
+
 class Compiler(DeclarationSupport):
     checked_imos_output = False
     pure_v2 = False
@@ -1994,11 +2052,14 @@ class Compiler(DeclarationSupport):
 
     def __init__(self, filename: str, *, optimize: bool = True):
         self.filename = filename
+        self.standard_headers = frozenset()
         self.line_directives = True
         self.compact_names = False
         self.optimize = optimize
         self.runtime_features: set[RuntimeFeature] = set()
         self.needs_full_io = False
+        self.v2_bitset_inputs: set[Type] = set()
+        self.v2_print_kinds: set[str] = set()
         self.uses_sequence_reorder = False
         self.acl_modints: set[str] = set()
         self.uses_acl_range_add_range_sum = False
@@ -2066,6 +2127,9 @@ class Compiler(DeclarationSupport):
         self.counter = 0
         self.loop_depth = 0
         self.switch_depth = 0
+        self.uses_exceptions = False
+        self.uses_finally = False
+        self.in_finally = False
         self.protected_roots: frozenset[str] = frozenset()
         self.inherited_iterator_borrows: tuple[tuple[IteratorBorrow, frozenset[str]], ...] = ()
         self.has_index_references = False
@@ -2080,6 +2144,7 @@ class Compiler(DeclarationSupport):
         self.record_definitions = []
         self.function_prototypes = []
         self.function_definitions = []
+        self.geometry_sections = set()
         self.wide_gcd = None
         self.wide_lcm_bounded = None
         self.wide_convolution_coefficients = None
@@ -2112,10 +2177,13 @@ class Compiler(DeclarationSupport):
 
     def parse_type(self, text, token):
         type_ = parse_type(text, token, records=self.records, allow_owned_heaps=True,
-                           lazy_type=self.annotated_lazy_segment_type)
+                           lazy_type=self.annotated_lazy_segment_type,
+                           geometry_types=v2_geometry().TYPES if self.pure_v2 else None)
         if type_.name != LAZY_SEGMENT_TREE and self.has_type(type_, LAZY_SEGMENT_TREE):
             raise KumaError("lazy_segment_tree を別の型の要素にはできません", token)
         def validate_heap_type(current):
+            if current.name.startswith("geo:"):
+                self.geometry_sections.add(v2_geometry().TYPE_SECTIONS[current])
             if current.name in RANGE_ADD_NAMES and current.args and current.args[0] not in INTEGER:
                 self.runtime_features.add(RuntimeFeature.WIDE_RANGE_ADD)
             if current.name in ("fenwick", "range_fenwick") and current.args[0] in (I128, U128):
@@ -2580,6 +2648,12 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
         self.scopes[-1][name] = symbol
         return symbol
 
+    def v2_constant(self, name: str) -> Value | None:
+        if self.pure_v2 and name in V2_CONSTANTS and not any(name in scope for scope in self.scopes):
+            # Keep the integer available to case labels and checked narrowing.
+            return Value(f"::{name}", V2_CONSTANTS[name], constant=(1 << 60) - 1 if name == "INF" else None)
+        return None
+
     def lookup(self, name: str, node: Node) -> Symbol:
         for scope in reversed(self.scopes):
             if name in scope:
@@ -2956,6 +3030,8 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
     def check_windows_output(self, type_: Type, node: Node) -> None:
         if contains_windows_type(type_):
             self.fail("windows の結果は直接出力できません。for や添字で要素を取り出してください", node)
+        if self.pure_v2 and type_.name in ("combination_indices_view", "combinations_view"):
+            self.fail("組合せは for で1行ずつ取り出して出力してください", node, code="KUMA_API")
 
     def describes_structure(self, type_: Type, *, records: bool = False) -> bool:
         if type_.name in GRAPH_RESULT_FIELDS or type_.name in ("graph", "dfs_result"):
@@ -2976,6 +3052,9 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
         return None
 
     def checked_structure_summary(self, value: Value, *, trace: bool = False) -> Value:
+        if self.pure_v2 and (value.type.name.startswith("geo:") or
+                             value.type.name == "vec" and value.type.args[0].name.startswith("geo:")):
+            return v2_geometry().output(self, value)
         if not self.checked_structure_summaries:
             return value
         kind = value.type.name
@@ -3068,13 +3147,13 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
         if depth > 2:
             self.fail("3次元以上の出力は 現在は明示的なループを使ってください", node)
 
-    @staticmethod
-    def stock_input_type(type_: Type) -> bool:
+    def stock_input_type(self, type_: Type) -> bool:
         if type_.name in ("tuple", "pair"):
-            return all(Compiler.stock_input_type(item) for item in type_.args)
+            return all(self.stock_input_type(item) for item in type_.args)
         if type_.name in ("Point", "array", "optional"):
-            return Compiler.stock_input_type(type_.args[0])
-        return type_ in (*INTEGER_TYPES, F64, LD, BOOL, CHAR, STRING) or type_.modulus is not None
+            return self.stock_input_type(type_.args[0])
+        return (type_ in (*INTEGER_TYPES, F64, LD, BOOL, CHAR, STRING) or type_.modulus is not None
+                or (self.pure_v2 and type_.name == "dynamic_modint"))
 
     def record_stock_print(self, values: list[Value]) -> None:
         if self._marker_ld_preview is not None:
@@ -3096,12 +3175,16 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
                 return all(part in scalar for part in element.args)
             if element.name == "setpq":
                 return supported_leaf(element.args[0])
+            if self.pure_v2 and element.name in ("array", "deque", "list", "set", "multiset", "unordered_set"):
+                return supported_leaf(element.args[0])
             for _ in range(2):
                 if element.name == "vec":
                     element = element.args[0]
             return supported_leaf(element)
 
         if all(supported(value.type) for value in values):
+            if self.pure_v2:
+                self.v2_print_kinds.update(value.type.name for value in values)
             self.runtime_features.add(RuntimeFeature.STOCK_PRINT)
             if any(self.numeric_window_output_element(v.type) for v in values):
                 self.runtime_features.add(RuntimeFeature.STOCK_WINDOW_ROW_PRINT)
@@ -3158,18 +3241,59 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
         return Value(emit_string(node.extra["texts"], node.extra["specs"],
                                  [value.code for value in values], quote), STRING)
 
+    def v2_stream(self, operation, values):
+        """Select stream insertion for checked values, without exporting C++ overloads."""
+        if not self.pure_v2 or getattr(self, "cpp_view", None) is None:
+            return False
+        kinds = set()
+
+        def supported(t):
+            kinds.add(t.name)
+            if t in (*INTEGER_TYPES, F64, LD, CHAR, BOOL, STRING) or t.is_modint or t.name == "bitset":
+                return True
+            if t.name in ("vec", "array", "deque", "list", "set", "multiset", "unordered_set", "optional"):
+                return supported(t.args[0])
+            if t.name == "dict":
+                kinds.add("pair")  # std::map iterates over std::pair<const K, V>
+            return t.name in ("dict", "tuple", "pair") and all(map(supported, t.args))
+
+        if not all(supported(value.type) for value in values):
+            self.needs_full_io = True
+            return False
+        self.cpp_view.stream_ops.update((operation, *kinds))
+        return True
+
     def write_stream(self, arguments: list[Node], node: Node) -> str:
         values = [self.expr(argument) for argument in arguments]
         for value in values:
             self.owned(value, node)
             self.check_windows_output(value.type, node)
-        return "{ " + " ".join(f"std::cout << ({value.code});" for value in values) + " }"
+        def write_one(value):
+            # write inserts each expression before evaluating the next. Keep native
+            # scalar formatting (including char, bool and current precision).
+            if (value.type not in (I32, I64, U32, U64, F64, LD, BOOL, CHAR, STRING)
+                    and self.v2_stream("write", [value])):
+                return f"kuma_gen_stream::ac_detail::output::write_item(std::cout, ({value.code}));"
+            return f"std::cout << ({value.code});"
+        return "{ " + " ".join(write_one(value) for value in values) + " }"
+
+    def cpp_region(self, node):
+        if getattr(self, "cpp_view", None) is None:
+            self.fail("C++の範囲にはKuma v2の共通コマンドを使ってください", node, code="KUMA_V2_CPP")
+        return self.cpp_view.lower(self, node)
 
     def expr(self, node: Node, expected: Type | None = None, *, array_initializer=False,
              allow_iterator=False, allow_dictionary_entry=False, copy_type: Type | None = None,
              allow_sequence_count=False, iterator_subscript_reference: bool | None = None,
              v2_window_index_receiver: bool = False) -> Value:
         kind = node.kind
+        if self.pure_v2 and (kind == "std_call" or (
+                kind == "call" and node.value == "accumulate" and node.value not in self.records
+                and node.value not in self.named_functions and not any(node.value in scope for scope in self.scopes))):
+            from .v2_cpp import standard_call
+            return standard_call(self, node, allow_iterator=allow_iterator)
+        if kind == "cpp_expr":
+            return self.cpp_region(node)
         if (allow_sequence_count and kind == "call" and node.value == "input"
                 and not (node.children or node.extra.get("types") or node.extra.get("kwargs"))):
             expected = None
@@ -3311,6 +3435,8 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
         if kind == "interpolated":
             return self.interpolated_string(node)
         if kind == "name":
+            if constant := self.v2_constant(node.value):
+                return constant
             if node.value in GRID_DIRECTION_CONSTANTS and not any(node.value in scope for scope in self.scopes):
                 if node.value in LEGACY_GRID_OFFSETS:
                     values = LEGACY_GRID_OFFSETS[node.value]
@@ -4120,9 +4246,13 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
             if name in local or (callee and (name in BUILTINS or name in self.records) and not ((name == LAZY_SEGMENT_TREE or name in ITERATOR_INDEX_CALLS or name in ORDERED_SUBSEQUENCES or name in SET_ALGEBRA or name in EXACT_DP_CALLS or name in FUNCTIONAL_GRAPH_TYPES or name in GRAPH_SHORTEST_PATHS or name in GRAPH_IF_ALGORITHMS or name == "filtered_edges" or name in TREE_QUERY_TYPES or name in MATRIX_CALLS or name in AXIS_REDUCTIONS or name in INTEGER_FOLDS or name in CORE_ALGORITHM_CALLS or name in MODULAR_CALLS or name in ("recurrence", "between", "all_equal", "any_equal", "product") or name in COLLECT_CALLS or name in RANDOM_SEQUENCE_CALLS or name in REORDER_CALLS or name in MATCH_UPDATE_CALLS or name in TEXT_CALLS or name in FILL_CALLS or name in NUMBER_HELPER_CALLS or name in ADJACENT_CALLS or name in RANGE_EXTREMA_CALLS or name in UNARY_PREDICATE_CALLS or name == "all_unique" or name == "fill_range" or name in STATISTIC_CALLS or name in NESTED_REDUCTION_CALLS or name in PAIR_ITERATION_CALLS or name in SUBSET_ALGORITHM_CALLS or name in PREDICATE_INDEX_CALLS or name in VALUE_INDEX_CALLS or name in SEGMENT_FACTORIES or name in RANGE_ADD_FACTORIES or name in BOUND_QUERY_CALLS or name in ORDER_QUERY_CALLS or name in SEQUENCE_SEARCH_CALLS or name in SIEVE_CALLS or name in PRIME_ROOT_CALLS or name in NUMBER_FORMULAS or name in PRIME_GROUP_CALLS or name in DAG_ANALYSIS_CALLS or name in GRAPH_OPTIONAL_QUERIES or name in GRID_CONVERSIONS or name in RECTANGLE_CALLS or name in GRID_COPY_CALLS or name == "grid_bfs" or name in COMPONENT_RESULTS or name in GRAPH_CONVERSIONS or name in GRAPH_IO_CALLS or name in INPUT_ALIASES or name in OUTPUT_ALIASES or name in RECURSION_FACTORIES or name in OPTIONAL_CALLS or name == "zip_strict" or name in SET_PRIORITY_CALLS or name in FIXED_ARRAY_CALLS or name in ("list", "matrix", "trace", "graphical_print") or name in EXTRA_ASSOCIATIVE_CALLS or name in END_TAKE_CALLS or name in DIVISOR_CALLS or name in STRING_ALGORITHM_CALLS or name in PAIR_COUNT_CALLS or name in QUEUE_STACK or name in BYTE_STRING_METHODS or name in _NUMERIC_BOUNDARIES or name in PROJECTED_EXTREMA or name in ("deque", "count_by", "sum_by_key", "sorted_by", "pairwise", "chunks", "windows", "prefix_scan", "partition_vec", "group_by", "unique_stable", "max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "segment_tree", "disjoint_sparse_table", "sparse_table", "sliding_window_aggregation", "dfs", "dfs_forest", "union_find", "weighted_union_find", "dynamic_bitset", "find_idx", "rfind_idx", "compress", "run_length_encode", "run_length_decode", "gcd", "desc", "lcm", "sort_unique", "is_prime", "divisors", "prime_factorize", "is_unique", "mex", "ceil_div", "floor_div", "pow_mod", "inv_mod", "floor_sum", "convolution_mod", "convolution", "crt", "convolution998", "convolution_ll", "positions", "has_common", "strongly_connected_component_groups", "strongly_connected_component_ids", "connected_component_ids", "bipartite_colors", "topological_order", "grid_bfs_dist", "grid_bfs_if", "grid_bfs_dist_if", "zero_one_bfs_dist", *SEQUENCE_REORDER_CALLS, "sliding_window_min", "sliding_window_max", "next_greater_indices", "next_smaller_indices", "kruskal", "euler_trail", "find_cycle", "low_link", "is_tree", "min_k_span", "argsort", "sort_by_value", "swap_key_value", "get_or", "sliced", "irange", "merge_intervals", "suffix_array", "lcp_array", "z_algorithm")) and name in available)):
                 return
             if name not in available:
+                if callee and self.pure_v2 and (name == "accumulate" or name in V2_BIT_CALLS or name in V2_POINT_CALLS
+                                                or name in v2_geometry().CALLS):
+                    return
                 if callee and name in ("Point", "Point2", "Point3") and at.extra.get("types"):
                     return
-                if not callee and (name in GRID_DIRECTION_CONSTANTS or name in ROLLING_HASH_CONSTANTS):
+                if not callee and (name in GRID_DIRECTION_CONSTANTS or name in ROLLING_HASH_CONSTANTS
+                                   or self.pure_v2 and name in V2_CONSTANTS):
                     return
                 self.fail(f"定義位置から参照できない名前です: {name}。後方参照・再帰は未対応です", at)
             if available[name].type.name in EXPLICIT_ITERATOR_TYPES:
@@ -4144,6 +4274,13 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
                       and stmt.children[0].value not in available):
                     visit(stmt.children[1], local)
                     local.add(stmt.children[0].value)
+                elif stmt.kind == "try":
+                    statements(stmt.extra["body"], local)
+                    for handler in stmt.extra["handlers"]:
+                        name = handler.extra["name"]
+                        statements(handler.extra["body"], local | {name.text} if name else local)
+                    if cleanup := stmt.extra["finally"]:
+                        statements(cleanup.extra["body"], local)
                 elif stmt.kind == "switch":
                     initializer = stmt.extra.get("initializer")
                     active = statements([initializer], local) if initializer is not None else local
@@ -4211,8 +4348,14 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
     @staticmethod
     def definitely_returns(nodes: list[Node], fallthrough: bool = False) -> bool:
         for node in reversed(nodes):
-            if node.kind == "return":
+            if node.kind in ("return", "throw"):
                 fallthrough = True
+            elif node.kind == "try":
+                cleanup = node.extra["finally"]
+                if cleanup:
+                    fallthrough = Compiler.definitely_returns(cleanup.extra["body"], fallthrough)
+                fallthrough = all(Compiler.definitely_returns(branch.extra["body"], fallthrough)
+                                  for branch in [node, *node.extra["handlers"]])
             elif node.kind in ("break", "continue"):
                 fallthrough = False
             elif node.kind == "if":
@@ -4680,7 +4823,7 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
             return windows_element(type_)
         if type_.name == "rectangles_view":
             return Type("rectangle", type_.args)
-        if type_.name in ("zip_view", "product_view"):
+        if type_.name in ("zip_view", "product_view", "combination_indices_view", "combinations_view"):
             return type_.args[0]
         if type_.name == "enumerate_view":
             return Type("tuple", (I64, type_.args[1]))
@@ -5709,7 +5852,7 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
                 self.fail("EOF入力は固定した形状の要素に限ります", node)
             if not self.input_consumes_token(base):
                 self.fail("EOF入力の各要素には1つ以上の入力値が必要です", node)
-            if self.stock_input_type(base):
+            if self.stock_input_type(base) or base in self.v2_bitset_inputs:
                 self.runtime_features.add(RuntimeFeature.STOCK_READ_ALL)
             return Value(self.input_guard(f"kuma_rt::read_all<{base.cpp()}>()", node), Type("vec", (base,)))
         if set(kwargs) - {"mode"}:
@@ -5744,7 +5887,7 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
         if self._marker_ld_preview is not None:
             self._marker_ld_preview.reads.append((rank, base))
         func = ["read", "read_vec", "read_mat"][rank]
-        if self.stock_input_type(base):
+        if self.stock_input_type(base) or base in self.v2_bitset_inputs:
             self.runtime_features.add(RuntimeFeature.STOCK_VECTOR if rank else RuntimeFeature.STOCK_READ)
             if rank:
                 self.runtime_features.update({RuntimeFeature.STOCK_READ, RuntimeFeature.STOCK_INPUT_DIMENSION})
@@ -5757,7 +5900,20 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
         val.code = self.input_guard(val.code, node)
         return val
 
+    @staticmethod
+    def binary_bitset(type_: Type, word: str) -> str:
+        # Formatted bitset extraction may leave a suffix for the next input.
+        # Check one complete token, including any high digits, before construction.
+        return (f"([](const std::string& s) {{ if (s.size() > {type_.args[0].name}ULL "
+                '|| s.find_first_not_of("01") != std::string::npos) '
+                'throw std::invalid_argument("bitset: invalid binary string or width"); '
+                f"return {type_.cpp()}(s); }}({word}))")
+
     def input_type(self, type_: Type, *, existing: bool = False) -> bool:
+        if self.pure_v2 and type_.name == "bitset":
+            self.v2_bitset_inputs.add(type_)
+            self.runtime_features.add(RuntimeFeature.STOCK_READ)
+            return True
         if not self.stock_input_type(type_):
             self.needs_full_io = True
         elif type_.name == "pair":
@@ -6356,6 +6512,36 @@ static int {self.graph_endpoint_reader}(Base base, int vertices, const char* ope
         features = [self.ordered_key_features(part) for part in type_.args]
         return any(record for record, _ in features), type_ in (F64, LD) or any(floating for _, floating in features)
 
+    def integer_bits(self, node: Node) -> Value:
+        """Use the operand's width for counts, and the existing 64-bit mask contract for positions."""
+        name, args = node.value, node.children
+        query = _V2_BIT_QUERIES.get(name)
+        if len(args) != (1 if query else 2) or node.extra.get("kwargs") or node.extra.get("types"):
+            self.fail(f"{name}(x) と書いてください" if query else f"{name}(mask, i) と書いてください", node)
+        values = [self.expr(arg) for arg in args]
+        for value, arg in zip(values, args):
+            if value.type not in INTEGER_TYPES:
+                self.fail(f"{name} の引数は整数にしてください", arg)
+        if query:
+            unsigned = f"std::make_unsigned_t<{values[0].type.cpp()}>"
+            return self.ordered(values, I32, lambda ns:
+                                f"static_cast<int>(std::{query}(static_cast<{unsigned}>({ns[0]})))")
+        result = U128 if values[0].type in (I128, U128) else U64
+        width = 128 if result == U128 else 64
+        target = result.cpp()
+
+        def operation(ns):
+            # Validate before shifting or narrowing a possibly 128-bit index.
+            bit = f"(static_cast<{target}>(1) << static_cast<int>({ns[1]}))"
+            code = f"static_cast<{target}>({ns[0]}) {_V2_BIT_OPERATORS[name]} {bit}"
+            if name == "has_bit":
+                code = f"({code}) != 0"
+            return (f"([&]() {{ if (static_cast<unsigned __int128>({ns[1]}) >= {width}) "
+                    f'throw std::out_of_range("{name}: bit position must be 0..{width - 1}"); '
+                    f"return {code}; }}())")
+
+        return self.ordered(values, BOOL if name == "has_bit" else result, operation)
+
     def lower_integer_mask_method(self, node: Node) -> Value | None:
         name, args = node.value, node.children
         if node.kind != "method" or name not in _INTEGER_MASK_METHODS:
@@ -6364,7 +6550,7 @@ static int {self.graph_endpoint_reader}(Base base, int vertices, const char* ope
             self.fail(f"{name} の引数は位置指定で渡してください", node)
         receiver = self.expr(args[0])
         self.owned(receiver, node)
-        if receiver.type not in INTEGER:
+        if receiver.type not in INTEGER and not (self.pure_v2 and receiver.type in UNSIGNED_INTEGER):
             self.fail(f"{receiver.type} には {name} を使えません", node, code="KUMA_API")
         mask_cpp = receiver.type.cpp()
         if name == "has_bit":
@@ -6385,6 +6571,42 @@ static int {self.graph_endpoint_reader}(Base base, int vertices, const char* ope
         result = Type(view, (receiver.type,))
         return self.ordered([receiver], result,
                             lambda ns: f"kuma_rt::{helper}<{mask_cpp}>({ns[0]})")
+
+    def combination_view(self, node: Node) -> Value:
+        name, args = node.value, node.children
+        if len(args) != 2 or any(node.extra.get(key) for key in ("kwargs", "types", "pointer")):
+            self.fail(f"配列.{name}(k) と書いてください", node)
+        values = self.expr(args[0])
+        if values.type.name != "vec":
+            self.fail(f"{name} は配列に使ってください", args[0], code="KUMA_API")
+        self.owned(values, args[0])
+        k = self.expr(args[1])
+        if k.type not in INTEGER_TYPES:
+            self.fail("組合せの個数 k は整数にしてください", args[1])
+        indices = name == "combination_indices"
+        row = Type("vec", (I64,)) if indices else values.type
+        view = Type(name + "_view", (row,))
+        # Capture the length or the values before a potentially mutating k.
+        # A side-effect-free k lets the view copy an lvalue only for 0 < k <= n.
+        borrow = not indices and values.lvalue and pure_expression(args[1])
+        if indices:
+            values = Value(f"static_cast<unsigned long long>(({values.code}).size())", U64)
+
+        def construct(names):
+            source, count = names
+            if not indices and not borrow:
+                source = f"std::move({source})"
+            if k.type in (I128, U128, U64):
+                # Any larger positive k exceeds the maximum length of a vector.
+                capped = f"std::min<{k.type.cpp()}>({count}, 9223372036854775807LL)"
+                if k.type == I128:
+                    capped = f"std::max<::i128>(-1, {capped})"
+                count = f"static_cast<long long>({capped})"
+            elif k.type == U32:
+                count = f"static_cast<long long>({count})"
+            return f"{view.cpp()}({source}, {count})"
+
+        return self.ordered([values, k], view, construct, borrow=borrow, snapshot=True)
 
     def lower_vector_assign_method(self, node: Node) -> Value | None:
         name, args = node.value, node.children
@@ -7149,9 +7371,11 @@ static int {self.graph_endpoint_reader}(Base base, int vertices, const char* ope
                      f"{right.type.cpp()} {b} = {right.code}; "
                      f"{guard}return {result.cpp()}{{{body}}}; }}())", result)
 
-    def inverse_angle_degrees(self, node: Node) -> Value:
+    def inverse_angle(self, node: Node) -> Value:
         name, args = node.value, node.children
-        two = name == "atan2_deg"
+        func = name.removesuffix("_deg")
+        scale = " * (180.0L / ::PI)" if name.endswith("_deg") else ""
+        two = func == "atan2"
         if node.kind != "call" or len(args) != (2 if two else 1) or any(
                 node.extra.get(k) for k in ("kwargs", "types", "pointer")):
             self.fail(f"{name}(y, x) の形式で指定してください" if two else f"{name}(x) の形式で指定してください", node)
@@ -7162,10 +7386,10 @@ static int {self.graph_endpoint_reader}(Base base, int vertices, const char* ope
             angles = [f"static_cast<long double>({n})" for n in names]
             check = " || ".join(f"!std::isfinite({n})" for n in angles)
             domain = (f" || {angles[0]} < -1.0L || {angles[0]} > 1.0L"
-                      if name in ("asin_deg", "acos_deg") else "")
+                      if func in ("asin", "acos") else "")
             return (f"([&]() {{ if ({check}{domain}) "
                     f'throw std::domain_error("{name}: argument outside finite domain"); '
-                    f"return std::{name[:-4]}({', '.join(angles)}) * (180.0L / ::PI); }}())")
+                    f"return std::{func}({', '.join(angles)}){scale}; }}())")
         return self.ordered(values, LD, measure, snapshot=True)
 
     def angle_scalar(self, node: Node) -> Value:
@@ -7178,7 +7402,9 @@ static int {self.graph_endpoint_reader}(Base base, int vertices, const char* ope
 
         def measure(names):
             angle = f"static_cast<long double>({names[0]})"
-            if name == "to_deg":
+            if name in ("sin", "cos", "tan"):
+                formula = f"std::{name}(angle)"
+            elif name == "to_deg":
                 formula = "angle * (180.0L / ::PI)"
             else:
                 radians = "angle * (::PI / 180.0L)"
@@ -7617,6 +7843,14 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
             terms.append(f"{total}.add_product({coordinate(first, y)}, {coordinate(second, x)}, true);")
         return terms
 
+    @staticmethod
+    def point_coordinates(typ: Type, dim=2) -> tuple[Type, ...]:
+        if typ.name == "vec" or typ.name in ("Point", "array") and typ.args[1].name == str(dim):
+            return (typ.args[0],) * dim
+        if typ.name in ("pair", "tuple") and len(typ.args) == dim:
+            return typ.args
+        return ()
+
     def point2_values(self, node: Node) -> tuple[list[Value], bool]:
         name = node.value
         args = node.children
@@ -7630,11 +7864,9 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
             typ = value.type
             if not packed:
                 scalars.append(typ)
-            elif typ.name == "vec" or (typ.name in ("Point", "array") and typ.args[1].name == "2"):
-                scalars.append(typ.args[0])
             else:
-                fields = self.binding_fields(typ) if typ.name in ("pair", "tuple") else ()
-                if len(fields) != 2:
+                fields = self.point_coordinates(typ)
+                if not fields:
                     self.fail(f"{name} の点には2次元の座標を指定してください", node)
                 scalars.extend(fields)
         if any(typ not in (*INTEGER_TYPES, F64, LD) for typ in scalars):
@@ -7658,6 +7890,236 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
             finite = " && ".join(f"std::isfinite(static_cast<long double>({label}))" for label in labels)
             checks.append(f'if (!({finite})) throw std::domain_error("{name}: coordinates must be finite");')
         return checks
+
+    def wrap_grid(self, node: Node) -> Value:
+        if len(node.children) != 3 or node.extra.get("kwargs"):
+            self.fail("wrap_grid(position, h, w) と書いてください", node)
+        point, h, w = (self.expr(arg) for arg in node.children)
+        if not self.grid_point_type(point.type) or h.type not in INTEGER_TYPES or w.type not in INTEGER_TYPES:
+            self.fail("wrap_grid の位置は整数の2次元座標、高さと幅は整数にしてください", node)
+        fields = point.type.args if point.type.name != "Point" else (point.type.args[0],) * 2
+
+        def wrap(names):
+            coords = self.expand_grid_point(names[0], point.type)
+            result = []
+            for scalar, x, limit in zip(fields, coords, names[1:]):
+                # Wrap wide and negative inputs before checking the destination coordinate.
+                typ = scalar.cpp()
+                result.append(f"([](unsigned __int128 v) {{ "
+                              f"if (v > static_cast<unsigned __int128>(std::numeric_limits<{typ}>::max())) "
+                              'throw std::overflow_error("wrap_grid: coordinate does not fit"); '
+                              f"return static_cast<{typ}>(v); }}("
+                              f"::ac_detail::kuma_wrap<false, unsigned __int128>({x}, {limit})))")
+            output = point.type.cpp() + "{" + ", ".join(result) + "}"
+            return (f"([&]() {{ if ({names[1]} <= 0 || {names[2]} <= 0) "
+                    'throw std::invalid_argument("wrap_grid: height and width must be positive"); '
+                    f"return {output}; }}())")
+
+        return self.ordered([point, h, w], point.type, wrap, snapshot=True)
+
+    @staticmethod
+    def closest_pair_body(difference: str | None):
+        # Keep one sweep for both domains. Integer distances are compared
+        # before rounding, while hypot avoids squaring real gaps out of range.
+        if difference:
+            metric = f"""const auto gap = [&](auto a, auto b) {{ return std::abs({difference}(a, b)); }};
+const auto measure = [](long double dx, long double dy) {{ return std::hypot(dx, dy); }};"""
+        else:
+            metric = """const auto gap = [](Exact::Coordinate a, Exact::Coordinate b) {
+    return a < b ? b.second - a.second : a.second - b.second;
+};
+const auto measure = [](::u128 dx, ::u128 dy) {
+    Exact d;
+    d.add_product({true, dx}, {true, dx}, false);
+    d.add_product({true, dy}, {true, dy}, false);
+    return std::tuple{d.high, d.middle, d.low};
+};"""
+        return metric + """
+using Key = decltype(key(points.front()));
+using X = std::tuple_element_t<0, Key>;
+using Y = std::tuple_element_t<1, Key>;
+using Item = std::tuple<Y, X, long long>;
+using Result = std::optional<std::tuple<long double, long long, long long>>;
+if (points.size() < 2) return Result{};
+std::vector<std::tuple<X, Y, long long>> order;
+order.reserve(points.size());
+for (const auto& p : points) {
+    const auto [x, y] = key(p);
+    order.emplace_back(x, y, static_cast<long long>(order.size()));
+}
+std::sort(order.begin(), order.end());
+std::set<Item> active;
+std::size_t left = 0;
+auto best = measure(0, 0);
+long long first = -1, second = -1;
+decltype(gap(X{}, X{})) best_dx = 0, best_dy = 0;
+for (const auto& [x, y, i] : order) {
+    while (first >= 0) {
+        const auto& [ax, ay, j] = order[left];
+        if (measure(gap(x, ax), 0) < best) break;
+        active.erase({ay, ax, j});
+        ++left;
+    }
+    const auto visit = [&](const Item& item) {
+        const auto& [ay, ax, j] = item;
+        const auto dy = gap(y, ay);
+        if (first >= 0 && measure(0, dy) >= best) return false;
+        const auto dx = gap(x, ax);
+        const auto d = measure(dx, dy);
+        if (first < 0 || d < best) {
+            best = d;
+            first = std::min(i, j);
+            second = std::max(i, j);
+            best_dx = dx;
+            best_dy = dy;
+        }
+        return true;
+    };
+    const auto mid = active.lower_bound({y, X{}, 0});
+    for (auto it = mid; it != active.end(); ++it) if (!visit(*it)) break;
+    for (auto it = mid; it != active.begin();) if (!visit(*--it)) break;
+    if (first >= 0 && best_dx == 0 && best_dy == 0) break;
+    active.emplace(y, x, i);
+}
+const auto distance = std::hypot(static_cast<long double>(best_dx), static_cast<long double>(best_dy));
+if (!std::isfinite(distance)) throw std::overflow_error("closest_pair: distance out of range");
+return Result(std::in_place, distance, first, second);
+}())"""
+
+    def point_order(self, node: Node) -> Value:
+        name, args = node.value, node.children
+        hull, compare = name == "convex_hull", name == "polar_less"
+        kwargs = node.extra.get("kwargs", {})
+        if hull and set(kwargs) == {"include_collinear"} and len(args) == 1:
+            args = [*args, kwargs["include_collinear"]]
+        elif kwargs or len(args) not in ((1, 2) if hull else (2,) if compare else (1,)):
+            usage = "points[, include_collinear]" if hull else "a, b" if compare else "points"
+            self.fail(f"{name}({usage}) と書いてください", node)
+        values = [self.expr(arg) for arg in args]
+        source = values[0].type
+        if compare and values[1].type != source:
+            self.fail("polar_less には同じ型の点を2つ渡してください", node)
+        if not compare and source.name != "vec":
+            self.fail(f"{name} には点の配列を渡してください", node)
+        point = source if compare else source.args[0]
+        coords = self.point_coordinates(point)
+        if not coords or any(t not in (*INTEGER_TYPES, F64, LD) for t in coords):
+            self.fail(f"{name} の点には2次元の数値座標を使ってください", node)
+        real = any(t in (F64, LD) for t in coords)
+        if real and name in ("polar_less", "polar_sorted"):
+            self.fail(f"{name} の点には2次元の整数座標を使ってください", node)
+        if hull:
+            if len(values) == 1:
+                values.append(Value("false", BOOL))
+            elif values[1].type != BOOL:
+                self.fail("include_collinear は bool にしてください", args[1])
+
+        x, y = (("p[0]", "p[1]") if point.name in ("array", "vec") else self.expand_grid_point("p", point))
+        if real:
+            # Preserve the original types for strict lexicographic order, even
+            # for a tuple with one wide integer axis. Only differences round.
+            key = f"const auto key = [](const auto& p) {{ return std::tuple{{{x}, {y}}}; }}; "
+            if any(t in INTEGER_TYPES for t in coords):
+                difference = self.ensure_point_difference_helper()
+            else:
+                difference = "difference"
+                key += "const auto difference = [](long double a, long double b) { return a - b; }; "
+        else:
+            difference = None
+            key = (f"using Exact = {self.ensure_point_product_sum_helper()}; "
+                   "const auto key = [](const auto& p) { "
+                   f"return std::pair{{Exact::coordinate({x}), Exact::coordinate({y})}}; }}; ")
+
+        def order(ns):
+            checks = ""
+            if point.name == "vec":
+                condition = (f"{ns[0]}.size() != 2 || {ns[1]}.size() != 2" if compare else
+                             "p.size() != 2")
+                loop = "" if compare else f"for (const auto& p : {ns[0]}) "
+                checks = loop + f'if ({condition}) throw std::invalid_argument("{name}: expected two coordinates"); '
+            if real:
+                checks += (f"for (const auto& p : {ns[0]}) if (!std::isfinite(static_cast<long double>({x})) "
+                           f"|| !std::isfinite(static_cast<long double>({y}))) "
+                           f'throw std::domain_error("{name}: coordinates must be finite"); ')
+            prefix = "([&]() { " + checks + key
+            if name == "closest_pair":
+                return prefix + f"const auto& points = {ns[0]}; " + self.closest_pair_body(difference)
+            if not hull:
+                # Same half-plane and a zero determinant imply the same ray.
+                # Compare one nonzero component instead of squaring magnitudes.
+                less = """const auto less = [&](const auto& a, const auto& b) {
+    const auto [ax, ay] = key(a);
+    const auto [bx, by] = key(b);
+    const auto zero = Exact::coordinate(0);
+    const bool az = ax == zero && ay == zero, bz = bx == zero && by == zero;
+    if (az || bz) return az && !bz;
+    const bool ah = ay < zero || (ay == zero && ax < zero);
+    const bool bh = by < zero || (by == zero && bx < zero);
+    if (ah != bh) return ah < bh;
+    Exact cross;
+    cross.add_product(ax, by, false);
+    cross.add_product(ay, bx, true);
+    if (int sign = cross.sign()) return sign > 0;
+    const auto x = ax == zero ? ay : ax;
+    const auto y = bx == zero ? by : bx;
+    return x < zero ? y < x : x < y;
+};
+"""
+                if compare:
+                    return prefix + less + f"return less({ns[0]}, {ns[1]}); }}())"
+                return prefix + less + f"std::sort({ns[0]}.begin(), {ns[0]}.end(), less); return std::move({ns[0]}); }}())"
+            if real:
+                # Same tolerance as ccw, normalized before multiplying.
+                terms = f"""const auto dx = {difference}(bx, ax), dy = {difference}(by, ay);
+    const auto ex = {difference}(cx, ax), ey = {difference}(cy, ay);
+    const auto m = std::max({{1.0L, std::abs(dx), std::abs(dy), std::abs(ex), std::abs(ey)}});
+    if (!std::isfinite(m)) throw std::overflow_error("convex_hull: difference out of range");
+    const auto scale = 1/m + std::hypot(dx/m, dy/m) + std::hypot(ex/m, ey/m);
+    const auto eps = ::EPS * scale * scale;
+    const auto side = std::fma(dx/m, ey/m, -(dy/m) * (ex/m));
+    return (side > eps) - (side < -eps);"""
+            else:
+                keys = (("ax", "ay"), ("bx", "by"), ("cx", "cy"))
+                terms = " ".join(self.exact_orientation_terms("cross", lambda i, j: keys[i][j], with_origin=True))
+                terms += " return cross.sign();"
+            return prefix + f"""auto& points = {ns[0]};
+const bool keep = {ns[1]};
+std::sort(points.begin(), points.end(), [&](const auto& a, const auto& b) {{ return key(a) < key(b); }});
+points.erase(std::unique(points.begin(), points.end(), [&](const auto& a, const auto& b) {{
+    return key(a) == key(b);
+}}), points.end());
+if (points.size() <= 2) return std::move(points);
+const auto turn = [&](const auto& a, const auto& b, const auto& c) {{
+    const auto [ax, ay] = key(a);
+    const auto [bx, by] = key(b);
+    const auto [cx, cy] = key(c);
+    {terms}
+}};
+if (keep && std::all_of(points.begin() + 1, points.end() - 1, [&](const auto& p) {{
+    return turn(points.front(), points.back(), p) == 0;
+}})) return std::move(points);
+{source.cpp()} boundary;
+boundary.reserve(points.size() + 1);
+const auto append = [&](const auto& p, std::size_t base) {{
+    while (boundary.size() >= base + 2) {{
+        const int t = turn(boundary[boundary.size() - 2], boundary.back(), p);
+        if (t > 0 || (keep && t == 0)) break;
+        boundary.pop_back();
+    }}
+    boundary.push_back(p);
+}};
+for (const auto& p : points) append(p, 0);
+const auto split = boundary.size() - 1;
+for (auto i = points.size() - 1; i > 0; --i) append(points[i - 1], split);
+boundary.pop_back();
+return boundary;
+}}())"""
+
+        if name == "closest_pair":
+            result = Type("optional", (Type("tuple", (LD, I64, I64)),))
+            return self.ordered(values, result, order, borrow=values[0].lvalue, snapshot=True)
+        # Snapshot before evaluating a later argument, even inside print.
+        return self.ordered(values, BOOL if compare else source, order, snapshot=True)
 
     def point_ccw(self, node: Node) -> Value:
         values, integer = self.point2_values(node)
@@ -8571,7 +9033,10 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
                 (node.value in GRAPH_IO_CALLS or node.value in ("input", "print", "debug", "flush", "discard_line"))):
             return True
         nested = [*node.children, *node.extra.get("body", ()), *node.extra.get("else", ()),
+                  *node.extra.get("handlers", ()),
                   *node.extra.get("clauses", ()), *node.extra.get("kwargs", {}).values()]
+        if cleanup := node.extra.get("finally"):
+            nested.append(cleanup)
         return any(Compiler.lazy_segment_direct_io(child) for child in nested)
 
     def annotated_lazy_segment_type(self, types, names, token):
@@ -9042,6 +9507,9 @@ static long double {helper}(size_t n, AB ab, AP ap, BP bp) {{
             if expr.kind == 'name': return local_types.get(expr.value)
             if expr.kind == 'member' and not expr.extra.get('pointer'):
                 owner = projection(expr.children[0])
+                if (self.pure_v2 and owner is not None and owner.name in ('pair', 'tuple')
+                        and len(owner.args) == 2 and expr.value in ('first', 'second')):
+                    return owner.args[0 if expr.value == 'first' else 1]
                 if owner is None or not owner.name.startswith('record:'): return None
                 fields = self.records.get(owner.name.removeprefix('record:'), ())
                 return next((t for n, t, _ in fields if n == expr.value), None)
@@ -10290,6 +10758,15 @@ static std::pair<T, T> {self.wide_crt}(const R& residues, const M& moduli) {{
     def call(self, node: Node, expected: Type | None, *, builtin_graph_walk=False) -> Value:
         name, args = node.value, node.children
         kwargs = node.extra.get("kwargs", {})
+        if self.pure_v2 and node.kind == "method" and name == "what":
+            if len(args) != 1 or kwargs or node.extra.get("types") or node.extra.get("pointer"):
+                self.fail("what() は引数を取りません", node)
+            error = self.expr(args[0])
+            if error.type.name not in STANDARD_EXCEPTIONS:
+                self.fail("what() は標準例外に使ってください", node)
+            return Value(f"::std::string(({error.code}).what())", STRING)
+        if self.pure_v2 and node.kind == "method" and name in ("combination_indices", "combinations"):
+            return self.combination_view(node)
         if node.kind in ("call", "method") and name == "abs":
             if len(args) != 1 or kwargs or node.extra.get("types") or node.extra.get("pointer"):
                 self.fail("abs(x) または x.abs() と書いてください", node)
@@ -12415,15 +12892,19 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                 if len(args) != 1 or kwargs or node.extra.get("types") or node.extra.get("pointer"):
                     self.fail("SortedList.empty() は引数を取りません", node)
                 return Value(f"({receiver.code}).empty()", BOOL)
-            if name in ("front", "back") and kind in ("vec", "array", "string"):
-                if kwargs or node.extra.get("types") or len(args) != 1:
+            ordered_set = self.pure_v2 and kind in ("set", "multiset")
+            if name in ("front", "back") and (kind in ("vec", "array", "string") or ordered_set):
+                if kwargs or node.extra.get("types") or len(args) != 1 or (ordered_set and node.extra.get("pointer")):
                     self.fail(f"{kind} の {name} は引数を取りません", node)
                 result_type = CHAR if kind == "string" else receiver.type.args[0]
                 recv = self.fresh(kind)
+                endpoint = f"{recv}.{name}()"
+                if ordered_set:
+                    endpoint = f"*{recv}.begin()" if name == "front" else f"*{recv}.rbegin()"
                 # Return an owning element of the exact Kuma type, never a reference or proxy.
                 return Value(f"([&]() -> {result_type.cpp()} {{ const auto& {recv} = {receiver.code}; "
                              f'if ({recv}.empty()) throw std::out_of_range("{kind}: empty"); '
-                             f"return {recv}.{name}(); }}())", result_type)
+                             f"return {endpoint}; }}())", result_type)
             if kind in ("deque", "list") and name not in END_TAKE_CALLS:
                 arity = 1 if name in ("push_front", "push_back") else 0
                 if kwargs or node.extra.get("types") or len(args) != arity + 1:
@@ -13014,11 +13495,24 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
             return self.construct_collection(node, expected)
         if node.kind == "call" and name == "bitset" and node.extra.get("types"):
             types = node.extra["types"]
-            if kwargs or len(types) != 1 or args:
-                self.fail("bitset<N>() と書いてください", node)
+            if kwargs or len(types) != 1 or len(args) > 1 or (args and not self.pure_v2):
+                self.fail("bitset<N>() または bitset<N>(初期値) と書いてください" if self.pure_v2
+                          else "bitset<N>() と書いてください", node)
             width = bitset_width(types[0], node.token)
             result = Type("bitset", (Type(width),))
-            return Value(result.cpp() + "()", result)
+            if not args:
+                return Value(result.cpp() + "()", result)
+            value = self.expr(args[0])
+            if value.type == STRING:
+                return Value(self.binary_bitset(result, value.code), result)
+            if value.type not in INTEGER_TYPES:
+                self.fail("bitset<N> の初期値は01文字列か非負整数にしてください", args[0])
+            # Use all 128 input bits and reject truncation, even at width zero.
+            return Value((f"([](::u128 x) {{ {result.cpp()} bits; "
+                          f"for (unsigned i = 0; x; ++i, x >>= 1) {{ "
+                          f"if (i >= {width}ULL) throw std::out_of_range(\"bitset: value exceeds width\"); "
+                          "if (x & 1) bits.set(i); } return bits; }("
+                          + self.checked_integer_argument(value, U128, args[0]).code + "))"), result)
         if node.extra.get("types") and not (node.kind == "call" and
                                             (name in ("arith_sum", "geom_sum", "sum_sq", "sum_cu", "mint_cast", "mint_raw", "mint_mod", "matrix_identity", "prime_factorize", "prime_factorize_with_sieve", "primes_in_range", "gcd_range", "crt") or name in DIVISOR_CALLS or name in PRIME_GROUP_CALLS or name in SPLIT_CALLS or name in NUMERIC_COUNTS or
                                              name in INPUT_ALIASES or name in RECURSION_FACTORIES or name == "optional" or
@@ -13034,8 +13528,30 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                 if kwargs:
                     self.fail("アロー関数は位置引数だけに対応しています", node)
                 return self.invoke(Value(symbol.code, FUNCTION, function=symbol.function), args, node)
+            if self.pure_v2 and symbol is None and name in V2_LEGACY_CALL_HINTS:
+                hint = V2_LEGACY_CALL_HINTS[name]
+                if name in ("VI", "VLL", "VS") and len(args) == 1:
+                    hint = "長さを n := input<i32>() で読んでから " + hint + " と書きます。"
+                self.fail(f"{name} はC++ヘッダのマクロです", node, code="KUMA_API", hint=hint)
             if symbol and (name in ITERATOR_INDEX_CALLS or name in ORDERED_SUBSEQUENCES or name in SET_ALGEBRA or name in EXACT_DP_CALLS or name in FUNCTIONAL_GRAPH_TYPES or name in GRAPH_SHORTEST_PATHS or name in GRAPH_IF_ALGORITHMS or name == "filtered_edges" or name in TREE_QUERY_TYPES or name in MATRIX_CALLS or name in AXIS_REDUCTIONS or name in INTEGER_FOLDS or name in CORE_ALGORITHM_CALLS or name in MODULAR_CALLS or name in ("recurrence", "between", "all_equal", "any_equal", "product") or name in COLLECT_CALLS or name in RANDOM_SEQUENCE_CALLS or name in REORDER_CALLS or name in MATCH_UPDATE_CALLS or name in TEXT_CALLS or name in FILL_CALLS or name in NUMBER_HELPER_CALLS or name in ADJACENT_CALLS or name in RANGE_EXTREMA_CALLS or name in UNARY_PREDICATE_CALLS or name == "all_unique" or name == "fill_range" or name in STATISTIC_CALLS or name in NESTED_REDUCTION_CALLS or name in PAIR_ITERATION_CALLS or name in SUBSET_ALGORITHM_CALLS or name in PREDICATE_INDEX_CALLS or name in VALUE_INDEX_CALLS or name in SEGMENT_FACTORIES or name in RANGE_ADD_FACTORIES or name in BOUND_QUERY_CALLS or name in ORDER_QUERY_CALLS or name in SEQUENCE_SEARCH_CALLS or name in SIEVE_CALLS or name in PRIME_ROOT_CALLS or name in NUMBER_FORMULAS or name in PRIME_GROUP_CALLS or name in DAG_ANALYSIS_CALLS or name in GRAPH_OPTIONAL_QUERIES or name in GRID_CONVERSIONS or name in RECTANGLE_CALLS or name in GRID_COPY_CALLS or name == "grid_bfs" or name in COMPONENT_RESULTS or name in GRAPH_CONVERSIONS or name in GRAPH_IO_CALLS or name in INPUT_ALIASES or name in OUTPUT_ALIASES or name in RECURSION_FACTORIES or name in OPTIONAL_CALLS or name == "zip_strict" or name in SET_PRIORITY_CALLS or name in FIXED_ARRAY_CALLS or name in ("list", "matrix", "trace", "graphical_print") or name in EXTRA_ASSOCIATIVE_CALLS or name in END_TAKE_CALLS or name in DIVISOR_CALLS or name in STRING_ALGORITHM_CALLS or name in PAIR_COUNT_CALLS or name in BYTE_STRING_METHODS or name in _NUMERIC_BOUNDARIES or name in PROJECTED_EXTREMA or name in ("deque", "count_by", "sum_by_key", "sorted_by", "pairwise", "chunks", "windows", "prefix_scan", "partition_vec", "group_by", "unique_stable", "max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "segment_tree", "disjoint_sparse_table", "sparse_table", "sliding_window_aggregation", "dfs", "dfs_forest", "union_find", "weighted_union_find", "dynamic_bitset", "find_idx", "rfind_idx", "compress", "run_length_encode", "run_length_decode", "gcd", "desc", "lcm", "sort_unique", "is_prime", "divisors", "prime_factorize", "is_unique", "mex", "ceil_div", "floor_div", "pow_mod", "inv_mod", "floor_sum", "convolution_mod", "convolution", "crt", "convolution998", "convolution_ll", "positions", "has_common", "strongly_connected_component_groups", "strongly_connected_component_ids", "connected_component_ids", "bipartite_colors", "topological_order", "grid_bfs_dist", "grid_bfs_if", "grid_bfs_dist_if", "zero_one_bfs_dist", *SEQUENCE_REORDER_CALLS, "sliding_window_min", "sliding_window_max", "next_greater_indices", "next_smaller_indices", "kruskal", "euler_trail", "find_cycle", "low_link", "is_tree", "min_k_span", "argsort", "sort_by_value", "swap_key_value", "get_or", "sliced", "irange", "merge_intervals", "suffix_array", "lcp_array", "z_algorithm")):
                 self.fail(name + " は関数として呼び出せません", node)
+        if self.pure_v2 and node.kind == "call" and (name in V2_BIT_CALLS or name in V2_POINT_CALLS
+                                                       or name in v2_geometry().CALLS):
+            if name not in BUILTINS and any(name in scope for scope in self.scopes):
+                self.fail(name + " は関数として呼び出せません", node)
+            if name in v2_geometry().CALLS:
+                return v2_geometry().lower(self, node)
+            if name in V2_BIT_CALLS:
+                return self.integer_bits(node)
+            if name == "direction_map4_xy":
+                if args or kwargs:
+                    self.fail("direction_map4_xy() は引数なしで呼び出してください", node)
+                result = Type("unordered_map", (CHAR, Type("pair", (I32, I32))))
+                return Value(result.cpp() + "{{'R', {1, 0}}, {'L', {-1, 0}}, "
+                             "{'U', {0, 1}}, {'D', {0, -1}}}", result)
+            if name == "wrap_grid":
+                return self.wrap_grid(node)
+            return self.point_order(node)
         if node.kind in ("call", "method") and name in ("try_find_cycle", "try_euler_trail"):
             # This synthesized call is a builtin, not a reference to a source name.
             walk = Compiler.call(self, Node(node.kind, node.token, name.removeprefix("try_"), args, node.extra),
@@ -14210,6 +14726,8 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                 self.fail("print_fixed の第1引数は精度を表す整数にしてください", node)
             for value in values:
                 self.check_output_alias_value(value, node)
+            private = name in ("pr", "println", "print_fixed") and self.v2_stream(name, values)
+            callee = f"kuma_gen_stream::emit_{name}" if private else f"::{name}"
             def output(ns):
                 if not fixed:
                     separator = (name in ("pr", "println") and len(ns) == 2
@@ -14217,12 +14735,12 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                     if (separator and values[0].type.name in ("vec", "deque", "dict", "set")
                             and values[1].type == STRING):
                         ns = [ns[0], f"std::string_view({ns[1]})", *ns[2:]]
-                    return f"(::{name})({', '.join(ns)})"
+                    return f"({callee})({', '.join(ns)})"
                 precision = ns[0]
                 cast = f"static_cast<int>({precision})"
                 return (f'([&]() {{ if ({precision} < 0 || {precision} > std::numeric_limits<int>::max()) '
                         'throw std::out_of_range("print_fixed: invalid precision"); '
-                        f'return ::print_fixed({", ".join([cast, *ns[1:]])}); }}())')
+                        f'return {callee}({", ".join([cast, *ns[1:]])}); }}())')
             return self.ordered(values, BOOL, output)
         if name == "trace" and node.kind == "call":
             if kwargs:
@@ -14250,8 +14768,11 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
             return self.graphical_print(node)
         if name in ("print", "debug") and node.kind == "call":
             values = [self.expr(a) for a in args]
-            if name == "print":
-                values = [self.checked_structure_summary(self.imos_output_snapshot(v, arg))
+            if name == "print" or self.pure_v2:
+                # debug is unconditional and keeps its separators. For checked
+                # structures reuse the same snapshot/summary as the diagnostic trace.
+                values = [self.checked_structure_summary(
+                              self.imos_output_snapshot(v, arg, trace=name == "debug"), trace=name == "debug")
                           for v, arg in zip(values, args)]
             if (name == "print" and len(values) == 1 and values[0].type.name == "windows_view"
                     and all(option.kind == "literal" for option in kwargs.values())):
@@ -14263,7 +14784,7 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
             options = self.print_options(node)
             if self._marker_ld_preview is not None and (options or name == "debug"):
                 self._marker_ld_preview.other_output = True
-            if name == "print":
+            if name == "print" or self.pure_v2:
                 self.record_stock_print(values)
             def printing(ns):
                 helper = "debug_print" if name == "debug" else "print"
@@ -14727,7 +15248,7 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
             return self.ordered(values, I64 if name == "count_rect" else BOOL, query_rect, borrow=True)
         if node.kind in ("call", "method") and name in GRID_CONVERSIONS:
             if name in ("asin_deg", "acos_deg", "atan_deg", "atan2_deg"):
-                return self.inverse_angle_degrees(node)
+                return self.inverse_angle(node)
             if name in ("to_rad", "to_deg", "sin_deg", "cos_deg", "tan_deg"):
                 return self.angle_scalar(node)
             if name in ("argument", "argument_deg"):
@@ -15149,6 +15670,12 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                 element = self.parse_type(types[0], node.token)
             if not self.input_type(element):
                 self.fail(f"{name} の要素型には入力できる固定形状の型を使ってください", node)
+            if self.pure_v2 and (self.stock_input_type(element) or element in self.v2_bitset_inputs):
+                self.runtime_features.update({RuntimeFeature.STOCK_READ, RuntimeFeature.STOCK_INPUT_DIMENSION})
+                if rank <= 2:
+                    self.runtime_features.add(RuntimeFeature.STOCK_VECTOR)
+                if rank == 2:
+                    self.runtime_features.add(RuntimeFeature.STOCK_MATRIX)
             dimensions = [self.expr(arg) for arg in args]
             if any(value.type not in INTEGER_TYPES for value in dimensions):
                 self.fail(f"{name} の寸法には整数を渡してください", node)
@@ -18653,6 +19180,11 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                     f'::ac_detail::checked_mul_i128({ns[0]}, {ns[1]}, "wide_mul")', snapshot=True)
             else:
                 result = I128 if I64 in types else I64
+            if self.pure_v2:
+                # The operands have already been checked and the promoted type
+                # is known here. Widen both operands before multiplying.
+                return self.ordered(values, result, lambda ns:
+                    f"static_cast<{result.cpp()}>({ns[0]}) * static_cast<{result.cpp()}>({ns[1]})", snapshot=True)
             return self.ordered(values, result, lambda ns: f"::wide_mul({', '.join(ns)})", snapshot=True)
         if node.kind in ("call", "method") and name in NUMBER_HELPER_CALLS - {"ipow", "wide_mul"}:
             updating = name in ("chmax", "chmin", "delta_update")
@@ -19556,6 +20088,8 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
             self.literal(node)  # Apply the ordinary one-byte char validation.
             return CHAR, ord(ast.literal_eval(node.value))
         if node.kind == "name":
+            if constant := self.v2_constant(node.value):
+                return (constant.type, constant.constant) if constant.constant is not None else None
             symbol = self.lookup(node.value, node)
             return ((symbol.type, symbol.case_constant) if symbol.case_constant is not None else None)
         if node.kind == "call" and len(node.children) == 1 and not (
@@ -19760,9 +20294,85 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
         statements.append(f"kuma_rt::assign_slice({source}, {', '.join(optional)}, std::move({rhs}));")
         return "{ " + " ".join(statements) + " }"
 
+    def catch_block(self, handler: Node) -> str:
+        if handler.value is None:
+            return " catch (...) " + self.block(handler.extra["body"])
+        token = handler.extra["type_token"]
+        if handler.value in STANDARD_EXCEPTIONS:
+            type_ = Type(handler.value)
+        else:
+            type_ = self.parse_type("string" if handler.value == "std::string" else handler.value, token)
+            if type_ == VOID:
+                self.fail("catch に void は使えません", handler, at=token)
+        declaration = ("const " if handler.extra["const"] else "") + type_.cpp()
+        if handler.extra["reference"]:
+            declaration += "&"
+        self.scopes.append({})
+        try:
+            if name := handler.extra["name"]:
+                symbol = self.bind(name.text, type_, Node("name", name, name.text))
+                symbol.readonly = handler.extra["const"]
+                declaration += " " + symbol.code
+            body = "\n".join(self.stmt(statement) for statement in handler.extra["body"])
+        finally:
+            self.scopes.pop()
+        return f" catch ({declaration}) {{\n{body}\n}}"
+
+    def try_statement(self, node: Node) -> str:
+        body = self.block(node.extra["body"])
+        if handlers := node.extra["handlers"]:
+            body = "try " + body + "".join(self.catch_block(h) for h in handlers)
+        cleanup = node.extra["finally"]
+        if cleanup is None:
+            return body
+        self.uses_finally = True
+        saved = self.loop_depth, self.switch_depth, self.in_finally
+        self.loop_depth = self.switch_depth = 0
+        self.in_finally = True
+        try:
+            code = self.block(cleanup.extra["body"])
+        finally:
+            self.loop_depth, self.switch_depth, self.in_finally = saved
+        action, guard = self.fresh("cleanup"), self.fresh("guard")
+        where = quote(f"{self.filename}:{cleanup.token.line}:{cleanup.token.column}")
+        return (f"{{\nauto {action} = [&]() -> void {code};\n"
+                f"kuma_gen_finally<decltype({action})> {guard}{{{action}}};\n"
+                f"try {{\n{body}\n}} catch (...) {{ {guard}.unwind({where}); throw; }}\n}}")
+
+    def throw_statement(self, node: Node) -> str:
+        if not node.children:
+            return "throw;"
+        operand, = node.children
+        if operand.kind == "exception_value":
+            name = operand.value
+            takes_message = name in MESSAGE_EXCEPTIONS or name == "std::string"
+            if len(operand.children) != int(takes_message):
+                self.fail(f"{name} には文字列を一つ渡してください" if takes_message else
+                          f"{name} は引数を取りません", operand)
+            message = ""
+            if takes_message:
+                arg, = operand.children
+                value = self.expr(arg, STRING)
+                if value.type != STRING:
+                    self.fail("例外のメッセージは文字列にしてください", arg)
+                message = value.code
+            return f"throw ::{name}({message});"
+        value = self.expr(operand)
+        self.owned(value, operand)
+        # v1's 'throw 42' reaches 'catch int'. Expressions keep their Kuma type.
+        literal = self.signed_integer_literal(operand)
+        if literal is not None and -(2**31) <= literal < 2**31:
+            return f"throw static_cast<int>({value.code});"
+        return f"throw {value.code};"
+
     def stmt(self, node: Node) -> str:
         kind = node.kind
         prefix = f"#line {node.token.line} {quote(self.filename)}\n" if self.line_directives else ""
+        if self.pure_v2 and kind in ("try", "throw"):
+            self.uses_exceptions = True
+            return prefix + (self.try_statement(node) if kind == "try" else self.throw_statement(node))
+        if kind == "cpp_stmt":
+            return prefix + self.cpp_region(node).code
         if kind == "control_initializers":
             return "\n".join(self.stmt(child) for child in node.children)
         if kind == "declare_group":
@@ -20416,6 +21026,8 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                 self.loop_depth -= 1
                 self.scopes.pop()
         if kind in ("break", "continue"):
+            if self.in_finally and not self.loop_depth and not (kind == "break" and self.switch_depth):
+                self.fail(f"finally の外へ {kind} で抜けることはできません", node)
             if kind == "break" and not (self.loop_depth or self.switch_depth):
                 self.fail("break はループまたは switch の中で使ってください", node)
             if kind == "continue" and not self.loop_depth:
@@ -20517,7 +21129,7 @@ def configure_checked_compiler(compiler: Compiler, *, is_pure: bool, is_checked_
 def require_pure_v2(source: str) -> None:
     from .native_cpp import source_mode
     from .cpp_interop import uses_cpp
-    if source_mode(source) != "auto" or uses_cpp(source, strict_lex=True) or uses_cpp_line_numbers(source):
+    if source_mode(source) != "auto" or uses_cpp(source, strict_lex=True, pure_v2=True) or uses_cpp_line_numbers(source):
         raise KumaError("純Kumaを指定してください。混在指定、C++、前処理指令、行番号マクロは使えません",
                         code="KUMA_V2_PURE")
 
@@ -20525,7 +21137,7 @@ def require_pure_v2(source: str) -> None:
 def transpile(source: str, filename: str = "input.kuma", *, optimize: bool = True,
               mode: str = "auto", compile_commands=None, compact: bool = False,
               probe_native: bool = True, _preview_marker_ld_stock: bool = False, _observe_v2_headers=None,
-              _pure_v2: bool = False) -> str:
+              _pure_v2: bool = False, _cpp_view=None) -> str:
     from .native_cpp import native_cpp, source_mode
     from .cpp_interop import uses_cpp, transpile_cpp, CppEmitter
     from .source_archive import original_source_comment
@@ -20595,6 +21207,10 @@ def transpile(source: str, filename: str = "input.kuma", *, optimize: bool = Tru
         configure_checked_compiler(compiler, is_pure=is_pure, is_checked_marker=is_checked_marker)
         compiler.checked_pure_k_smallest_sum_output = is_pure
         compiler.pure_v2 = _pure_v2
+        if _pure_v2:
+            compiler.cpp_view = _cpp_view
+            if _cpp_view is not None:
+                compiler.standard_headers = _cpp_view.standard_headers
         compiler.line_directives = not compact
         compiler.compact_names = compact
         if observe:
@@ -20602,8 +21218,10 @@ def transpile(source: str, filename: str = "input.kuma", *, optimize: bool = Tru
             compiler._share_f64_id_reader = share_reader
             compiler._point_projection_sites = []
             compiler._share_point_projection = share_projection
-        nodes = parse(source, mode=mode, checked_marker_range_reference=is_checked_marker,
-                      checked_marker_counted_iterator=is_checked_marker)
+        nodes = parse(source, mode=mode, pure_v2=_pure_v2, standard_headers=compiler.standard_headers,
+                      checked_marker_range_reference=is_checked_marker,
+                      checked_marker_counted_iterator=is_checked_marker,
+                      extra_types=v2_geometry().TYPES if _pure_v2 else ())
         if hasattr(compiler, "_v2_core_windows"):
             compiler._v2_top_windows_loops = {id(node) for node in nodes if node.kind == "for"}
         compiler.prepare(nodes)
@@ -20666,11 +21284,27 @@ def transpile(source: str, filename: str = "input.kuma", *, optimize: bool = Tru
         RuntimeFeature.WIDE_SUM_COUNTS, RuntimeFeature.WIDE_DIJKSTRA, RuntimeFeature.WIDE_RANGE_ADD,
         RuntimeFeature.WIDE_FENWICK,
     }))
+    for bitset in sorted(compiler.v2_bitset_inputs, key=str):
+        binary = compiler.binary_bitset(bitset, "kuma_rt::read<std::string>()")
+        local_helpers.append(f"namespace kuma_rt {{ template<> inline {bitset.cpp()} read<{bitset.cpp()}>() "
+                             f"{{ return {binary}; }} }}")
     graphical_only = set(compiler.graphical_only_definitions.values())
     definitions = [f"#ifdef LOCAL\n{body}\n#endif" if i in graphical_only else body
                    for i, body in enumerate(compiler.function_definitions)]
+    if compiler.geometry_sections:
+        local_helpers.append(v2_geometry().render(compiler.geometry_sections))
+    if compiler.uses_finally:
+        local_helpers.append(CPP_FINALLY)
     declarations = "\n".join(local_helpers + compiler.record_definitions
                              + compiler.function_prototypes + definitions)
+    if _pure_v2 and _cpp_view is not None:
+        # The v2 packager can use stock I/O only when the typed operations
+        # opted in. Native fragments and file headers do not select semantics.
+        _cpp_view.runtime_features = (None if compiler.needs_full_io or compiler.uses_struct_format
+                                      or compiler.uses_graph_output else frozenset(compiler.runtime_features))
+        _cpp_view.print_kinds = frozenset(compiler.v2_print_kinds)
+        declarations = _cpp_view.after_headers + declarations
+        body = _cpp_view.scope(body)
     # These providers depend on the generated includes and must be emitted only here.
     runtime_after_header_features = {RuntimeFeature.POWER, RuntimeFeature.RECTANGLES}
     runtime_after_headers = "".join(runtime_parts(compiler.runtime_features & runtime_after_header_features))
@@ -20958,7 +21592,10 @@ def transpile(source: str, filename: str = "input.kuma", *, optimize: bool = Tru
     generated = (generated_prefix + range_include + advanced_include + modint_include + range_add_include + range_assign_include + range_assign_sum_include + lazy_segment_include + two_sat_include + scc_include + max_flow_include + min_cost_flow_include + runtime_after_headers + "\n" + trace_include + declarations + "\nint main() {\ntry {\nkuma_rt::init();\n" + body
             + '\nreturn 0;\n} catch (const std::exception& kuma_gen_error) {\n'
             + 'std::cerr << "Kuma runtime error: " << kuma_gen_error.what() << "\\n";\n'
-            + 'return 1;\n}\n}\n')
+            + 'return 1;\n}\n'
+            + ('catch (...) { std::cerr << "Kuma runtime error: uncaught exception\\n"; return 1; }\n'
+               if compiler.uses_exceptions else '')
+            + '}\n')
     frame = archive + typed_marker + (graph_stock_proof(source, generated) if stock_graph else "")
     if hasattr(compiler, "_v2_roots"):
         start = len(frame) + len(generated_prefix)
