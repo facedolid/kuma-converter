@@ -10648,6 +10648,12 @@ static std::pair<T, T> {self.wide_crt}(const R& residues, const M& moduli) {{
                 if len(args) != 2 or any(node.extra.get(key) for key in ("kwargs", "types", "pointer")):
                     self.fail("a.swap(b) と書いてください", node)
                 return self.swap_values(node, receiver)
+            if self.pure_v2 and receiver.type.name in COLLECT_SOURCE_TYPES:
+                # A rejected swap must not fall through to collection copying,
+                # which neither exchanges storage nor evaluates the right operand.
+                if receiver.type.name == "matrix":
+                    self.fail("行列の交換は swap(a, b) と書いてください", node)
+                self.fail(f"{receiver.type.name} に .swap は使えません", node)
         if node.kind == "method" and name in OPTIONAL_CALLBACK_MEMBERS | {"reset", "emplace"}:
             receiver = self.expr(args[0])
             if receiver.type.name == "optional":
