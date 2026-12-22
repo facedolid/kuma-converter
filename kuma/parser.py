@@ -339,8 +339,14 @@ class Parser:
             return self.for_statement()
         if start.text in {"break", "continue"}:
             self.take()
+            jump = Node(start.text, start)
+            if self.pure_v2 and not self.cpp and self.accept("if"):
+                condition = self.control_condition()
+                self.end_statement(end_at=end_at)
+                return Node("if", start, children=[condition],
+                            extra={"body": [jump], "else": [], "initializer": None})
             self.end_statement()
-            return Node(start.text, start)
+            return jump
         if start.text == "read":
             self.take()
             first = self.current
