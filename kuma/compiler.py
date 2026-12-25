@@ -4316,7 +4316,7 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
             if name in local or (callee and (name in BUILTINS or name in self.records) and not ((name == LAZY_SEGMENT_TREE or name in ITERATOR_INDEX_CALLS or name in ORDERED_SUBSEQUENCES or name in SET_ALGEBRA or name in EXACT_DP_CALLS or name in FUNCTIONAL_GRAPH_TYPES or name in GRAPH_SHORTEST_PATHS or name in GRAPH_IF_ALGORITHMS or name == "filtered_edges" or name in TREE_QUERY_TYPES or name in MATRIX_CALLS or name in AXIS_REDUCTIONS or name in INTEGER_FOLDS or name in CORE_ALGORITHM_CALLS or name in MODULAR_CALLS or name in ("recurrence", "between", "all_equal", "any_equal", "product") or name in COLLECT_CALLS or name in RANDOM_SEQUENCE_CALLS or name in REORDER_CALLS or name in MATCH_UPDATE_CALLS or name in TEXT_CALLS or name in FILL_CALLS or name in NUMBER_HELPER_CALLS or name in ADJACENT_CALLS or name in RANGE_EXTREMA_CALLS or name in UNARY_PREDICATE_CALLS or name == "all_unique" or name == "fill_range" or name in STATISTIC_CALLS or name in NESTED_REDUCTION_CALLS or name in PAIR_ITERATION_CALLS or name in SUBSET_ALGORITHM_CALLS or name in PREDICATE_INDEX_CALLS or name in VALUE_INDEX_CALLS or name in SEGMENT_FACTORIES or name in RANGE_ADD_FACTORIES or name in BOUND_QUERY_CALLS or name in ORDER_QUERY_CALLS or name in SEQUENCE_SEARCH_CALLS or name in SIEVE_CALLS or name in PRIME_ROOT_CALLS or name in NUMBER_FORMULAS or name in PRIME_GROUP_CALLS or name in DAG_ANALYSIS_CALLS or name in GRAPH_OPTIONAL_QUERIES or name in GRID_CONVERSIONS or name in RECTANGLE_CALLS or name in GRID_COPY_CALLS or name == "grid_bfs" or name in COMPONENT_RESULTS or name in GRAPH_CONVERSIONS or name in GRAPH_IO_CALLS or name in INPUT_ALIASES or name in OUTPUT_ALIASES or name in RECURSION_FACTORIES or name in OPTIONAL_CALLS or name == "zip_strict" or name in SET_PRIORITY_CALLS or name in FIXED_ARRAY_CALLS or name in ("list", "matrix", "trace", "graphical_print") or name in EXTRA_ASSOCIATIVE_CALLS or name in END_TAKE_CALLS or name in DIVISOR_CALLS or name in STRING_ALGORITHM_CALLS or name in PAIR_COUNT_CALLS or name in QUEUE_STACK or name in BYTE_STRING_METHODS or name in _NUMERIC_BOUNDARIES or name in PROJECTED_EXTREMA or name in ("deque", "count_by", "sum_by_key", "sorted_by", "pairwise", "chunks", "windows", "prefix_scan", "partition_vec", "group_by", "unique_stable", "max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "segment_tree", "disjoint_sparse_table", "sparse_table", "sliding_window_aggregation", "dfs", "dfs_forest", "union_find", "weighted_union_find", "dynamic_bitset", "find_idx", "rfind_idx", "compress", "run_length_encode", "run_length_decode", "gcd", "desc", "lcm", "sort_unique", "is_prime", "divisors", "prime_factorize", "is_unique", "mex", "ceil_div", "floor_div", "pow_mod", "inv_mod", "floor_sum", "convolution_mod", "convolution", "crt", "convolution998", "convolution_ll", "positions", "has_common", "strongly_connected_component_groups", "strongly_connected_component_ids", "connected_component_ids", "bipartite_colors", "topological_order", "grid_bfs_dist", "grid_bfs_if", "grid_bfs_dist_if", "zero_one_bfs_dist", *SEQUENCE_REORDER_CALLS, "sliding_window_min", "sliding_window_max", "next_greater_indices", "next_smaller_indices", "kruskal", "euler_trail", "find_cycle", "low_link", "is_tree", "min_k_span", "argsort", "sort_by_value", "swap_key_value", "get_or", "sliced", "irange", "merge_intervals", "suffix_array", "lcp_array", "z_algorithm")) and name in available)):
                 return
             if name not in available:
-                if callee and self.pure_v2 and (name == "accumulate" or name in V2_BIT_CALLS or name in V2_POINT_CALLS
+                if callee and self.pure_v2 and (name in ("accumulate", "minmax") or name in V2_BIT_CALLS or name in V2_POINT_CALLS
                                                 or name in v2_geometry().CALLS):
                     return
                 if callee and name in ("Point", "Point2", "Point3") and at.extra.get("types"):
@@ -5860,6 +5860,29 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
         if all(t in NUMBER for t in types):
             return F64 if F64 in types else I64
         self.fail("要素の型を統一できません。異なる型の組にはタプルを使ってください", node)
+
+    def scalar_extrema(self, node: Node, values: list[Value]) -> Value:
+        name = node.value
+        try:
+            target = self.common_type([v.type for v in values], node)
+        except KumaError:
+            if name != "minmax":
+                raise
+            self.fail(f"minmax の引数の型を揃えられません: {values[0].type}, {values[1].type}", node,
+                      hint="min/max と同じく、共通の数値型に変換できる値2つか文字列2つを渡してください。")
+        if target not in (*INTEGER_TYPES, F64, LD, STRING):
+            label = "minmax" if name == "minmax" else "min/max"
+            self.fail(f"{label} は数値または文字列に対応しています", node)
+        values = [self.coerce(v, target, node) for v in values]
+        if name != "minmax":
+            return self.ordered(values, target, lambda ns: f"std::{name}({ns[0]}, {ns[1]})")
+        # Snapshot even in observing contexts. A pair of references from std::minmax
+        # would dangle as soon as the ordered expression returned.
+        def sorted_pair(names):
+            a, b = names
+            return (f"({b} < {a} ? std::pair{{std::move({b}), std::move({a})}}"
+                    f" : std::pair{{std::move({a}), std::move({b})}})")
+        return self.ordered(values, Type("pair", (target, target)), sorted_pair, snapshot=True)
 
     def counted_associative_input(self, result: Type, size: str, validate: str) -> str:
         if all(map(self.stock_input_type, result.args)):
@@ -13678,10 +13701,17 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                 self.fail(f"{name} はC++ヘッダのマクロです", node, code="KUMA_API", hint=hint)
             if symbol and (name in ITERATOR_INDEX_CALLS or name in ORDERED_SUBSEQUENCES or name in SET_ALGEBRA or name in EXACT_DP_CALLS or name in FUNCTIONAL_GRAPH_TYPES or name in GRAPH_SHORTEST_PATHS or name in GRAPH_IF_ALGORITHMS or name == "filtered_edges" or name in TREE_QUERY_TYPES or name in MATRIX_CALLS or name in AXIS_REDUCTIONS or name in INTEGER_FOLDS or name in CORE_ALGORITHM_CALLS or name in MODULAR_CALLS or name in ("recurrence", "between", "all_equal", "any_equal", "product") or name in COLLECT_CALLS or name in RANDOM_SEQUENCE_CALLS or name in REORDER_CALLS or name in MATCH_UPDATE_CALLS or name in TEXT_CALLS or name in FILL_CALLS or name in NUMBER_HELPER_CALLS or name in ADJACENT_CALLS or name in RANGE_EXTREMA_CALLS or name in UNARY_PREDICATE_CALLS or name == "all_unique" or name == "fill_range" or name in STATISTIC_CALLS or name in NESTED_REDUCTION_CALLS or name in PAIR_ITERATION_CALLS or name in SUBSET_ALGORITHM_CALLS or name in PREDICATE_INDEX_CALLS or name in VALUE_INDEX_CALLS or name in SEGMENT_FACTORIES or name in RANGE_ADD_FACTORIES or name in BOUND_QUERY_CALLS or name in ORDER_QUERY_CALLS or name in SEQUENCE_SEARCH_CALLS or name in SIEVE_CALLS or name in PRIME_ROOT_CALLS or name in NUMBER_FORMULAS or name in PRIME_GROUP_CALLS or name in DAG_ANALYSIS_CALLS or name in GRAPH_OPTIONAL_QUERIES or name in GRID_CONVERSIONS or name in RECTANGLE_CALLS or name in GRID_COPY_CALLS or name == "grid_bfs" or name in COMPONENT_RESULTS or name in GRAPH_CONVERSIONS or name in GRAPH_IO_CALLS or name in INPUT_ALIASES or name in OUTPUT_ALIASES or name in RECURSION_FACTORIES or name in OPTIONAL_CALLS or name == "zip_strict" or name in SET_PRIORITY_CALLS or name in FIXED_ARRAY_CALLS or name in ("list", "matrix", "trace", "graphical_print") or name in EXTRA_ASSOCIATIVE_CALLS or name in END_TAKE_CALLS or name in DIVISOR_CALLS or name in STRING_ALGORITHM_CALLS or name in PAIR_COUNT_CALLS or name in BYTE_STRING_METHODS or name in _NUMERIC_BOUNDARIES or name in PROJECTED_EXTREMA or name in ("deque", "count_by", "sum_by_key", "sorted_by", "pairwise", "chunks", "windows", "prefix_scan", "partition_vec", "group_by", "unique_stable", "max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "segment_tree", "disjoint_sparse_table", "sparse_table", "sliding_window_aggregation", "dfs", "dfs_forest", "union_find", "weighted_union_find", "dynamic_bitset", "find_idx", "rfind_idx", "compress", "run_length_encode", "run_length_decode", "gcd", "desc", "lcm", "sort_unique", "is_prime", "divisors", "prime_factorize", "is_unique", "mex", "ceil_div", "floor_div", "pow_mod", "inv_mod", "floor_sum", "convolution_mod", "convolution", "crt", "convolution998", "convolution_ll", "positions", "has_common", "strongly_connected_component_groups", "strongly_connected_component_ids", "connected_component_ids", "bipartite_colors", "topological_order", "grid_bfs_dist", "grid_bfs_if", "grid_bfs_dist_if", "zero_one_bfs_dist", *SEQUENCE_REORDER_CALLS, "sliding_window_min", "sliding_window_max", "next_greater_indices", "next_smaller_indices", "kruskal", "euler_trail", "find_cycle", "low_link", "is_tree", "min_k_span", "argsort", "sort_by_value", "swap_key_value", "get_or", "sliced", "irange", "merge_intervals", "suffix_array", "lcp_array", "z_algorithm")):
                 self.fail(name + " は関数として呼び出せません", node)
-        if self.pure_v2 and node.kind == "call" and (name in V2_BIT_CALLS or name in V2_POINT_CALLS
+        if self.pure_v2 and node.kind == "call" and (name == "minmax" or name in V2_BIT_CALLS or name in V2_POINT_CALLS
                                                        or name in v2_geometry().CALLS):
             if name not in BUILTINS and any(name in scope for scope in self.scopes):
                 self.fail(name + " は関数として呼び出せません", node)
+            if name == "minmax":
+                if len(args) != 2 or kwargs:
+                    self.fail("minmax(a, b) には位置引数を2つ指定してください", node)
+                values = [self.expr(arg) for arg in args]
+                for value, arg in zip(values, args):
+                    self.owned(value, arg)
+                return self.scalar_extrema(node, values)
             if name in v2_geometry().CALLS:
                 return v2_geometry().lower(self, node)
             if name in V2_BIT_CALLS:
@@ -20294,11 +20324,7 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                 result = v.type
             return self.ordered(values, result, lambda ns: f"kuma_rt::{name}({ns[0]})", borrow=True)
         if node.kind == "call" and name in ("min", "max") and len(values) == 2:
-            target = self.common_type([v.type for v in values], node)
-            if target not in (*INTEGER_TYPES, F64, LD, STRING):
-                self.fail("min/max は数値または文字列に対応しています", node)
-            values = [self.coerce(v, target, node) for v in values]
-            return self.ordered(values, target, lambda ns: f"std::{name}({ns[0]}, {ns[1]})")
+            return self.scalar_extrema(node, values)
         if node.kind == "call" and ALIASES.get(name, name) in ("i32", "i64", "i128", "u32", "u64", "u128", "f64", "ld") and len(values) == 1:
             target = self.parse_type(name, node.token)
             value = values[0]
