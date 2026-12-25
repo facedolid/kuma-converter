@@ -1394,6 +1394,7 @@ class Value:
     iterator_owner: IteratorBorrow | None = None
     dictionary_entry: bool = False
     vector_slot: bool = False
+    filtered: tuple["Value", str] | None = None
 
 
 @dataclass
@@ -2076,6 +2077,7 @@ class Compiler(DeclarationSupport):
         self.line_directives = True
         self.compact_names = False
         self.optimize = optimize
+        self.sequence_facts = None
         self.runtime_features: set[RuntimeFeature] = set()
         self.needs_full_io = False
         self.v2_bitset_inputs: set[Type] = set()
@@ -2994,6 +2996,10 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
                     self.fail("i64 の値が i32 の範囲外です", node)
         return self.coerce(value, target, node)
 
+    def sequence_order(self, node: Node, value: Value) -> str | None:
+        fact = self.sequence_facts and self.sequence_facts.get(node, value)
+        return fact if fact in ("less", "greater") else None
+
     def ordered(self, values: list[Value], result: Type, expression, *, borrow=False, snapshot=False) -> Value:
         borrow = borrow or (self.observing and not snapshot)
         names, lines = [], []
@@ -3305,7 +3311,7 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
     def expr(self, node: Node, expected: Type | None = None, *, array_initializer=False,
              allow_iterator=False, allow_dictionary_entry=False, copy_type: Type | None = None,
              allow_sequence_count=False, iterator_subscript_reference: bool | None = None,
-             v2_window_index_receiver: bool = False) -> Value:
+             v2_window_index_receiver: bool = False, sum_slice: bool = False, view_slice: bool = False) -> Value:
         kind = node.kind
         if self.pure_v2 and (kind == "std_call" or (
                 kind == "call" and node.value == "accumulate" and node.value not in self.records
@@ -3923,6 +3929,26 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
                     optional_bounds.append(f"std::optional<::i128>({name})")
                 else:
                     optional_bounds.append("std::nullopt")
+            if view_slice:
+                self.runtime_features.add(RuntimeFeature.SLICE_BOUNDS)
+                view = self.sequence_facts.helper("unit_slice")
+                statements.append(f"return {view}({source_name}, {optional_bounds[0]}, {optional_bounds[1]});")
+                return Value("([&]() { " + " ".join(statements) + " }())", sequence.type)
+            if sum_slice:
+                # An immediately consumed unit-step slice of an owned integer
+                # vector. Reuse the normal clipping and checked left reduction.
+                self.runtime_features.add(RuntimeFeature.SLICE_BOUNDS)
+                result = scalar_sum_type(sequence.type.args[0])
+                cpp = result.cpp()
+                span = self.fresh("bounds")
+                first = self.fresh("first")
+                statements += [
+                    f"const auto {span} = ::kuma_rt::slice_bounds({source_name}.size(), {', '.join(optional_bounds)});",
+                    f"const auto {first} = {source_name}.cbegin() + {span}.start;",
+                    f"return ::ac_detail::nested_sum::kuma_reduce<false, {cpp}>("
+                    f"std::ranges::subrange({first}, {first} + {span}.count), "
+                    f'[](auto item) {{ return static_cast<{cpp}>(item); }}, "sum");']
+                return Value("([&]() { " + " ".join(statements) + " }())", result)
             result_type = slice_copy_type(sequence.type)
             method = self.slice_copy_helper(sequence.type, result_type,
                                             v2_signed_brackets=all(bound.type in INTEGER for bound in bounds))
@@ -4000,12 +4026,32 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
                 self.fail("添字には配列・固定長配列・文字列・deque・Point と整数を使ってください", node,
                           hint=f"添字を付ける対象の型は {sequence.type}、添字の型は {index.type} です。")
             target = CHAR if sequence.type == STRING else sequence.type.args[0]
+            if (self.sequence_facts and sequence.type.name == "vec"
+                    and node.children[1].kind in ("name", "literal", "unary")
+                    and (sorted_input := self.sequence_facts.sorted_input(node.children[0]))):
+                literal = self.signed_integer_literal(node.children[1])
+                if literal is not None or node.children[1].kind == "name":
+                    return self.sequence_facts.sorted_element(sorted_input, index=index, literal=literal)
             if sequence.type.name in ("vec", "array", "string", "Point"):
                 self.runtime_features.add(RuntimeFeature.STOCK_INDEX)
             if self._marker_ld_preview is not None:
                 self._marker_ld_preview.indices.append((sequence.type, index.type))
-            seqname, idxname = self.fresh(), self.fresh()
             # A temporary container must yield an owning element, not a dangling reference.
+            if (self.sequence_facts and not sequence.lvalue and sequence.type.name == "vec"
+                    and (field := self.sequence_facts.index_field(node.children[0]))):
+                # Use the original subscript guard, including negative offsets and u128.
+                paths, accessor = field
+                if accessor == "grid_distance":
+                    return Value(f"([&]() -> {target.cpp()} {{ const auto& p = {paths}; "
+                                 f"const auto d = kuma_rt::checked_index(p.dist, {index.code}); "
+                                 "return {d != p.inf, d == p.inf ? 0LL : d}; }())", target)
+                if accessor:
+                    vertices = f"std::views::iota(0, {paths}.size())"
+                    return Value(f"{paths}.{accessor}(kuma_rt::checked_index({vertices}, {index.code}))", target)
+                # Keep the explicit value return below, including a copied
+                # row for groups[i]. Never expose the borrowed container.
+                sequence = Value(f"std::as_const({paths})", sequence.type)
+            seqname, idxname = self.fresh(), self.fresh()
             ret = "decltype(auto)" if sequence.lvalue else target.cpp()
             guard = (f'if ({idxname} < 0) throw std::out_of_range("Point index out of range"); '
                      if sequence.type.name == "Point" and index.type not in (*UNSIGNED_INTEGER, U128) else "")
@@ -5767,7 +5813,13 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
                 if kind == "list" and not self.equality_owned_type_supported(key_type, allow_optional=True):
                     self.fail("list.contains には等価比較できる要素を使ってください", node)
                 result = BOOL
-                expr = (lambda ns: f"{ns[0]}.contains({ns[1]})") if kind in ("dict", "set") else (lambda ns: f"(std::find({ns[0]}.begin(), {ns[0]}.end(), {ns[1]}) != {ns[0]}.end())")
+                order = self.sequence_order(args[0], receiver)
+                if order:
+                    expr = lambda ns: f"std::ranges::binary_search({ns[0]}, {ns[1]}, std::{order}<>{{}})"
+                elif kind in ("dict", "set"):
+                    expr = lambda ns: f"{ns[0]}.contains({ns[1]})"
+                else:
+                    expr = lambda ns: f"(std::find({ns[0]}.begin(), {ns[0]}.end(), {ns[1]}) != {ns[0]}.end())"
             else:
                 self.writable(receiver, node)
                 if name == "insert" and kind == "set":
@@ -6113,6 +6165,13 @@ static int {self.graph_endpoint_reader}(Base base, int vertices, const char* ope
                     self.fail("any/allの第2引数は1引数の関数にしてください", node)
                 self.condition(Value("", element), node)
                 code = f"[]({element.cpp()} value) {{ return static_cast<bool>(value); }}"
+        filtered = None
+        if name == "count" and sequence.filtered and self.sequence_facts:
+            # The eager filter normally finishes before the count argument.
+            # Neither predicate may observe this change in evaluation order.
+            if ((not callback.function and args[1].kind in ("literal", "name"))
+                    or self.sequence_facts.predicate(args[1])):
+                sequence, filtered = sequence.filtered
         source_name = self.fresh("aggregate_source")
         statements = [f"auto&& {source_name} = {sequence.code};"]
         iterable = f"{source_name}.values_view()" if sorted_list else source_name
@@ -6129,7 +6188,24 @@ static int {self.graph_endpoint_reader}(Base base, int vertices, const char* ope
                 needle = self.fresh("needle")
                 statements.append(f"{element.cpp()} {needle} = {callback.code};")
                 code = f"[&]({element.cpp()} value) {{ return value == {needle}; }}"
+            if filtered:
+                code = (f"[&]({element.cpp()} value) {{ return ({filtered})(value) && ({code})(value); }}")
             expression = f"kuma_rt::{name}_matching<{element.cpp()}>({iterable}, {code})"
+            if self.sequence_facts and (prefix := self.sequence_facts.threshold(node, sequence)) is not None:
+                expression = self.sequence_facts.threshold_reduce(name, iterable, code, prefix)
+            elif (filtered and callback.function is None and self.sequence_facts.extended
+                  and self.sequence_facts.builtin(args[0]) and args[0].value == "filter"
+                  and (order := self.sequence_order(args[0].children[0], sequence))):
+                # The same pure, non-throwing filter accepted by the eager
+                # fusion above has the same result on all equal elements.
+                # No test on a missing key, even on an empty sequence.
+                matches = self.fresh("filtered_matches")
+                statements.append(f"const auto {matches} = std::ranges::equal_range("
+                                  f"{iterable}, {needle}, std::{order}<>{{}});")
+                expression = (f"(!{matches}.empty() && ({filtered})({matches}.front()) "
+                              f"? static_cast<long long>({matches}.size()) : 0LL)")
+            elif name == "count" and callback.function is None and (order := self.sequence_order(args[0], sequence)):
+                expression = f"static_cast<long long>(std::ranges::equal_range({iterable}, {needle}, std::{order}<>{{}}).size())"
         statements.append(f"return {expression};")
         return Value("([&]() { " + " ".join(statements) + " }())", output)
 
@@ -6813,6 +6889,8 @@ static int {self.graph_endpoint_reader}(Base base, int vertices, const char* ope
         source_name = self.fresh("aggregate_source")
         statements = [f"auto&& {source_name} = {sequence.code};"]
         expression = f"kuma_rt::count_matching<{element.cpp()}>({source_name}, {code})"
+        if self.sequence_facts and (prefix := self.sequence_facts.threshold(node, sequence)) is not None:
+            expression = self.sequence_facts.threshold_reduce(name, source_name, code, prefix)
         statements.append(f"return {expression};")
         return Value("([&]() { " + " ".join(statements) + " }())", I64)
 
@@ -10818,7 +10896,7 @@ static std::pair<T, T> {self.wide_crt}(const R& residues, const M& moduli) {{
             return f"{result.cpp()}({', '.join(arguments)})"
         return self.ordered(values, result, construct, snapshot=True)
 
-    def call(self, node: Node, expected: Type | None, *, builtin_graph_walk=False) -> Value:
+    def call(self, node: Node, expected: Type | None, *, builtin_graph_walk=False, view_slice=False) -> Value:
         name, args = node.value, node.children
         kwargs = node.extra.get("kwargs", {})
         if self.pure_v2 and node.kind == "method" and name == "what":
@@ -12960,6 +13038,8 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                 if kwargs or node.extra.get("types") or len(args) != 1 or (ordered_set and node.extra.get("pointer")):
                     self.fail(f"{kind} の {name} は引数を取りません", node)
                 result_type = CHAR if kind == "string" else receiver.type.args[0]
+                if self.sequence_facts and (sorted_input := self.sequence_facts.sorted_input(args[0])):
+                    return self.sequence_facts.sorted_element(sorted_input, back=name == "back")
                 recv = self.fresh(kind)
                 endpoint = f"{recv}.{name}()"
                 if ordered_set:
@@ -14081,6 +14161,14 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
             rank = self.expr(args[1])
             if rank.type not in INTEGER_TYPES:
                 self.fail(name + " の順位は整数にしてください", node)
+            if not keyed and self.sequence_facts and args[1].kind in ("literal", "name"):
+                sorted_input = self.sequence_facts.sorted_input(args[0])
+                source = sorted_input[0] if sorted_input else self.sequence_facts.vector(args[0])
+                if source and not self.sequence_order(args[0], sequence):
+                    # Equal integers are interchangeable. There is no observable tie-breaking key.
+                    order = "greater" if "largest" in name else "less"
+                    return self.sequence_facts.sorted_element(
+                        (source, order), index=rank, literal=self.signed_integer_literal(args[1]), ranked=True)
             key = "std::identity{}"
             key_type = element
             if keyed:
@@ -14100,6 +14188,11 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
             def select(names):
                 source, k = names
                 largest = "true" if "largest" in name else "false"
+                if not keyed and (order := self.sequence_order(args[0], sequence)):
+                    offset = f"::kuma_rt::kth_offset({source}.size(), {k})"
+                    if (order == "less") == ("largest" in name):
+                        offset = f"{source}.size() - ({offset} + 1)"
+                    return f"{source}[{offset}]"
                 if kind in INDEX_VIEW_TYPES:
                     return f"::kuma_rt::kth_view<{largest}, {element.cpp()}>({source}, {k}, {key}{validation})"
                 iterable = f"{source}.values_view()" if kind == "SortedList" else source
@@ -14324,6 +14417,14 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                             self.fail("sliced の端点は整数または整数の optional にしてください", arg)
                         operands.append(Value(f"{bound.cpp()}(::kuma_rt::slice_argument({value.code}))", bound))
             result = slice_copy_type(source.type)
+            if view_slice:
+                self.runtime_features.add(RuntimeFeature.SLICE_BOUNDS)
+                view = self.sequence_facts.helper("unit_slice")
+                def interval(names):
+                    supplied = dict(zip(options, names[1:]))
+                    first, last = (supplied.get(k, "std::nullopt") for k in ("start", "stop"))
+                    return f"{view}({names[0]}, {first}, {last})"
+                return self.ordered(operands, result, interval, borrow=True)
             method = self.slice_copy_helper(source.type, result)
             def slice_copy(names):
                 supplied = dict(zip(options, names[1:]))
@@ -14753,6 +14854,8 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                 output = Type("vec", (result,))
             source_name = self.fresh("source")
             if windows:
+                if self.sequence_facts and (site := self.sequence_facts.window_map(node)):
+                    code = self.sequence_facts.rolling_callback(site, element, result, code) or code
                 operation = (f"row_fields<{window_arity}, {'true' if name == 'filter' else 'false'}>"
                              if window_arity else name)
                 call = f"{source_name}.{operation}({code})"
@@ -14765,7 +14868,11 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                 call = f"kuma_rt::cpp_{name}({source_name}, {code})"
             else:
                 call = f"kuma_rt::{name}({source_name}, {code})"
-            return Value(f"([&]() {{ auto&& {source_name} = {sequence.code}; return {call}; }}())", output)
+            result_value = Value(f"([&]() {{ auto&& {source_name} = {sequence.code}; return {call}; }}())", output)
+            if (name == "filter" and self.sequence_facts and self.sequence_facts.observes(node)
+                    and sequence.type.name == "vec"):
+                result_value.filtered = sequence, code
+            return result_value
         if node.kind == "call" and name in OUTPUT_ALIASES:
             if self._marker_ld_preview is not None:
                 self._marker_ld_preview.other_output = True
@@ -15864,7 +15971,10 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
             source = self.fresh("prefix3d")
             def sum_volume(names):
                 checks, endpoints = self.prefix_endpoint_checks(bounds, names)
-                call = f"::kuma_rt::checked_range_sum3d({source}, {', '.join(endpoints)})"
+                routine = "::kuma_rt::checked_range_sum3d"
+                if self.sequence_facts and self.sequence_facts.get(args[0], volume) == "prefix_sum3d":
+                    routine = self.sequence_facts.helper("box_sum")
+                call = f"{routine}({source}, {', '.join(endpoints)})"
                 return f"([&]() {{ {checks}return {call}; }}())" if checks else call
             result = self.ordered(bounds, row.args[0], sum_volume, snapshot=True)
             return Value(f"([&]() {{ const auto& {source} = {volume.code}; return {result.code}; }}())", result.type)
@@ -15983,6 +16093,8 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                 if projection is not None:
                     arguments.append(projection)
                 call = f"{routine}({', '.join(arguments)})"
+                if projection is None and (order := self.sequence_order(args[0], sequence)):
+                    call = self.sequence_facts.index(actual, ns[1], name not in ("find", "find_idx"), order)
                 if bounds:
                     return (f"{prepare}return ::ac_detail::checked_range_index("
                             f"static_cast<::i128>({start}) + {call}); }}())")
@@ -16017,16 +16129,18 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                 check_empty = (f"if ({ns[0]} == {ns[2]} || {ns[1]} == {ns[3]}) {{ "
                                f"(void){seq}[{ns[0]}][{ns[1]}].val(); (void){seq}[{ns[2]}][{ns[3]}].val(); }} "
                                if element.name == "dynamic_modint" else "")
+                validate = (f"for (const auto& row : {seq}) if (row.size() != width) "
+                            "throw std::invalid_argument(\"range_sum: rows must have equal length\"); "
+                            f"for (const auto& value : {seq}.front()) if (value != {zero}) "
+                            "throw std::invalid_argument(\"range_sum: prefix border must be zero\"); "
+                            f"for (const auto& row : {seq}) if (row.front() != {zero}) "
+                            "throw std::invalid_argument(\"range_sum: prefix border must be zero\"); ")
+                if self.sequence_facts and self.sequence_facts.get(args[0], sequence) == "prefix_sum2d":
+                    validate = ""
                 return (f"([&]() {{ {checks}"
                         f"if ({seq}.empty() || {seq}.front().empty()) "
                         "throw std::invalid_argument(\"range_sum: empty prefix table\"); "
-                        f"const auto width = {seq}.front().size(); "
-                        f"for (const auto& row : {seq}) if (row.size() != width) "
-                        "throw std::invalid_argument(\"range_sum: rows must have equal length\"); "
-                        f"for (const auto& value : {seq}.front()) if (value != {zero}) "
-                        "throw std::invalid_argument(\"range_sum: prefix border must be zero\"); "
-                        f"for (const auto& row : {seq}) if (row.front() != {zero}) "
-                        "throw std::invalid_argument(\"range_sum: prefix border must be zero\"); "
+                        f"const auto width = {seq}.front().size(); {validate}"
                         f"if ({ns[0]} < 0 || {ns[1]} < 0 || {ns[0]} > {ns[2]} || {ns[1]} > {ns[3]} || "
                         f"static_cast<unsigned long long>({ns[2]}) >= {seq}.size() || "
                         f"static_cast<unsigned long long>({ns[3]}) >= width) "
@@ -16106,6 +16220,13 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
             if not overlap:
                 self.uses_set = True
             def compute(names):
+                if (overlap and left_element == right_element
+                        and (a_order := self.sequence_order(args[0], left))
+                        and (b_order := self.sequence_order(args[1], right))):
+                    routine = self.sequence_facts.helper("sorted_common")
+                    a = self.sequence_facts.ascending(names[0], a_order)
+                    b = self.sequence_facts.ascending(names[1], b_order)
+                    return f"{routine}({a}, {b})"
                 setup, operands = [], []
                 for source, collection, key_type in zip(names, (left.type, right.type), (left_element, right_element)):
                     kind = collection.name
@@ -16243,6 +16364,9 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                 operand = f"{ns[0]}.values" if shaped else f"{ns[0]}.snapshot()" if sorted_list else ns[0]
                 if summing:
                     self.runtime_features.add(RuntimeFeature.AXIS_SUM)
+                    if (self.sequence_facts and axis == 1 and element in INTEGER_TYPES
+                            and self.sequence_facts.direct_windows(args[0])):
+                        return self.sequence_facts.window_reduction(ns, element, rows=True)
                     call = f"::kuma_gen_axis_sum<{dimension}>({operand})"
                     if shaped and dimension == 0:
                         call = f"({ns[0]}.rows == 0 ? {result.cpp()}({ns[0]}.cols) : {call})"
@@ -16723,10 +16847,13 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                 if kind == "range":
                     return f"::kuma_rt::checked_range_mex({ns[0]})"
                 sequence = f"{ns[0]}.values_view()" if kind == "SortedList" else ns[0]
+                routine = "::mex"
+                if self.sequence_facts and self.sequence_facts.vector(args[0]):
+                    routine = self.sequence_facts.helper("vector_mex")
                 return ("([&]() { "
                         f"if ({ns[0]}.size() >= static_cast<std::size_t>(std::numeric_limits<int>::max())) "
                         "throw std::invalid_argument(\"mex: range is too large\"); "
-                        f"return ::mex({sequence}); }}())")
+                        f"return {routine}({sequence}); }}())")
             return self.ordered([values], I32, mex_code, borrow=True)
         if (node.kind == "call" and name == "is_unique"
                 or node.kind in ("call", "method") and name == "all_unique"):
@@ -16748,6 +16875,8 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
             check = self.check_nested_float_key(element, "item") if not ordinary else ""
             def unique_check(ns):
                 source = ns[0]
+                if self.sequence_order(args[0], values):
+                    return f"(std::ranges::adjacent_find({source}) == {source}.end())"
                 if kind == "SortedList":
                     source = f"{source}.values_view()"
                 elif kind in INDEX_VIEW_TYPES:
@@ -17053,7 +17182,13 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                 if target.type not in INTEGER_TYPES:
                     self.fail(f"{name} の第2引数は整数にしてください", args[1])
                 operands.append(Value(f"static_cast<{target.type.cpp()}>({target.code})", target.type))
-            self.require_range_header()
+            # The signed i32/i64 pair routine compares exact i128 sums. Keep
+            # the existing wider and mixed-sign arithmetic on its own path.
+            eligible = (minimum_span or name == "count_equal_pairs"
+                        or name == "count_pairs_with_sum" and element in INTEGER and target.type in INTEGER)
+            order = self.sequence_order(args[0], sequence) if eligible else None
+            if not order:
+                self.require_range_header()
             routine = "::ac_detail::algorithm::" + (name + "_wide" if name == "count_subarrays_with_sum" else name)
             if name == "count_equal_pairs" and element not in (*INTEGER, BOOL, CHAR):
                 key = element.cpp()
@@ -17067,6 +17202,8 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                 source = names[0]
                 size = f"::kuma_rt::sequence_length({source})" if kind == "range" else f"{source}.size()"
                 actual = f"{source}.snapshot()" if kind == "SortedList" else source
+                if order:
+                    actual = self.sequence_facts.ascending(source, order)
                 if minimum_span:
                     count = names[1]
                     setup = (f"([&]() -> std::optional<long long> {{ if ({count} <= 0 || "
@@ -17076,17 +17213,23 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                                 'return ::ac_detail::checked_ll('
                                 f'stride * (static_cast<::i128>({count}) - 1), "min_k_span"); }}())')
                     else:
+                        span = (self.sequence_facts.helper("sorted_span") if order
+                                else "::ac_detail::algorithm::min_k_span")
                         call = (f"{setup}if ({size} > static_cast<std::size_t>(std::numeric_limits<int>::max())) "
                                 'throw std::length_error("min_k_span: input too large"); '
-                                f"return ::ac_detail::algorithm::min_k_span({actual}, static_cast<int>({count})); }}())")
+                                f"return {span}({actual}, static_cast<int>({count})); }}())")
                     if name == "try_min_k_span":
                         return call
                     return (f"([&]() {{ const auto width = {call}; "
                             "return std::pair{width.has_value(), width.value_or(0LL)}; }())")
+                operation = routine
+                if order:
+                    operation = self.sequence_facts.helper(
+                        "sorted_equal_pairs" if name == "count_equal_pairs" else "sorted_target_pairs")
                 return ("([&]() { "
                         f"if ({size} > static_cast<std::size_t>(std::numeric_limits<int>::max())) "
                         f'throw std::length_error("{name}: input too large"); '
-                        f"return {routine}({', '.join([actual, *names[1:]])}); }}())")
+                        f"return {operation}({', '.join([actual, *names[1:]])}); }}())")
             result = (Type("pair", (BOOL, I64)) if name == "min_k_span" else
                       Type("optional", (I64,)) if minimum_span else I64)
             return self.ordered(operands, result, invoke, borrow=True)
@@ -17422,6 +17565,8 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
 
             def deduplicate(ns):
                 source = ns[0]
+                if self.sequence_order(args[0], sequence):
+                    return f"{self.sequence_facts.helper('sorted_unique')}({source})"
                 if kind == "SortedList":
                     source = f"{source}.snapshot()"
                 elif kind in INDEX_VIEW_TYPES or kind in ("dict", "multimap", *HASH_MAPS):
@@ -17672,6 +17817,15 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                             lengths.append(f"({end} - static_cast<::i128>({offset}))")
                 routine = (f"::kuma_rt::sequence_{name}"
                            if repeated or prefix or suffix or sorted_inputs or name == "contains_subrange" else f"::{name}")
+                if permutation and len(args) == 2 and element == other_element and not callbacks:
+                    # Checked subranges of two sorted integer vectors retain
+                    # their order. Compare in one direction without copying.
+                    a_order = self.sequence_order(args[0], sequence)
+                    b_order = self.sequence_order(other_arg, other)
+                    if a_order and b_order:
+                        routine = "std::ranges::equal"
+                        if a_order != b_order:
+                            second[0] = f"std::views::reverse({second[0]})"
                 if set_operation is not None:
                     routine = (f"::kuma_rt::sequence_set_operation<::kuma_rt::SequenceSetOperation::{set_operation}, "
                                f"{output_element.cpp()}>")
@@ -17790,6 +17944,9 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                         self.fail("述語は bool を返してください", args[1])
             callbacks = [code for code in (predicate_code, projection_code) if code is not None]
             result = BOOL if boolean else Type("pair", (I32, I32)) if name == "minmax_element_idx" else I32
+            order = (self.sequence_order(args[0], sequence)
+                     if ordered and not heap and len(args) == 1 else None)
+            prefix = self.sequence_facts.threshold(node, sequence) if self.sequence_facts else None
             routine = {
                 "find_last_if_idx": "::ac_detail::checked_find_last_index",
                 "find_last_if_not_idx": "::ac_detail::checked_find_last_index<false>",
@@ -17824,7 +17981,11 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                                 return f"{prepare}return {sorted_range}; }}())"
                             return (f"{prepare}return ::ac_detail::checked_range_index("
                                     f"{initial} + ({sorted_range} ? {length} : 1)); }}())")
-                        if ordered or (partition and kind != "range"):
+                        if prefix is not None:
+                            call = self.sequence_facts.threshold_index(name, interval, predicate_code, prefix)
+                        elif order:
+                            call = self.sequence_facts.ordered_query(name, interval, order)
+                        elif ordered or (partition and kind != "range"):
                             sequence_view = f"::kuma_rt::sequence_algorithm_range({interval})"
                             call = f"::{name}({', '.join([sequence_view, *callbacks])})"
                         elif reverse and not (view or forward_reverse):
@@ -17855,6 +18016,10 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                             "return ::ac_detail::checked_range_index(first_invalid - std::begin(input)); }())")
                 if name == "is_sorted" and kind == "range" and len(args) == 1:
                     return f"({ns[0]}.step > 0 || ::kuma_rt::sequence_length({ns[0]}) <= 1)"
+                if prefix is not None:
+                    return self.sequence_facts.threshold_index(name, ns[0], predicate_code, prefix)
+                if order:
+                    return self.sequence_facts.ordered_query(name, ns[0], order)
                 actual = f"{ns[0]}.snapshot()" if kind == "SortedList" else f"std::as_const({ns[0]})"
                 if ordered and (view or boolean and kind in ("dict", "multimap", *HASH_MAPS)):
                     actual = f"::kuma_rt::forward_values<{element.cpp()}>({ns[0]})"
@@ -17976,6 +18141,10 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                     self.fail("count_all の葉と検索値は等価比較できる型にしてください", node)
                 target = self.coerce(target, leaf, args[1])
                 operands = [source, target]
+                if (self.sequence_facts and leaf in (*INTEGER_TYPES, CHAR)
+                        and self.sequence_facts.direct_windows(args[0])):
+                    return self.ordered(operands, I64, lambda ns:
+                                        self.sequence_facts.window_reduction(ns, I64, count=True), borrow=True)
                 count = (f"::ac_detail::nested_count::count_impl<{leaf.cpp()}>"
                          if adapted else "::count_all")
                 return self.ordered(operands, I64, lambda ns:
@@ -18008,6 +18177,10 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
             if result.is_modint:
                 self.acl_modints.add(result.name)
             product_cpp = "true" if product else "false"
+            if (self.sequence_facts and name == "sum_all" and result in INTEGER_TYPES
+                    and self.sequence_facts.direct_windows(args[0])):
+                return self.ordered([source], result, lambda ns:
+                                    self.sequence_facts.window_reduction(ns, result), borrow=True)
             return self.ordered([source], result,
                 lambda ns: self.checked_dynamic_call(
                     [source], ns, f'::ac_detail::nested_sum::kuma_reduce<{product_cpp}, {result.cpp()}>'
@@ -19070,6 +19243,8 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                     self.fail("述語は bool を返してください", predicate_arg)
                 callbacks.insert(0, code)
             def reduce(ns):
+                if self.sequence_facts and (prefix := self.sequence_facts.threshold(node, source)) is not None:
+                    return self.sequence_facts.threshold_reduce(name, ns[0], code, prefix)
                 if partition_inplace:
                     stable = "true" if name == "stable_partition" else "false"
                     if bounds:
@@ -19137,7 +19312,10 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
             if len(args) != 1 or kwargs or node.extra.get("types") or node.extra.get("pointer"):
                 self.fail(f"{name}(一次元の列) と書いてください", node)
             empty = args[0].kind == "array" and not args[0].children
-            source = self.expr(args[0], Type("vec", (I64,)) if empty else None)
+            interval = self.sequence_facts and self.sequence_facts.unit_slice(args[0])
+            source = interval or self.expr(args[0], Type("vec", (I64,)) if empty else None)
+            order = (self.sequence_facts.known(args[0].children[0].value) if interval
+                     else self.sequence_order(args[0], source))
             kind = source.type.name
             if kind in ("deque", "SortedList"):
                 element = source.type.args[0]
@@ -19174,6 +19352,19 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                     if validate:
                         check = f"for (const auto& value : input) {{ {validate} }} "
                 call = f"{routine}({arguments})"
+                if order:
+                    # The public span check computes an unsigned difference
+                    # even across the full signed i128 range. Keep it intact.
+                    low, high = "input.front()", "input.back()"
+                    if order == "greater":
+                        low, high = high, low
+                    if target == "range_span":
+                        value = f"{routine}(std::array{{{low}, {high}}})"
+                    else:
+                        extreme = {"range_min": low, "range_max": high,
+                                   "range_minmax": f"std::pair{{{low}, {high}}}"}[target]
+                        value = f"std::optional{{{extreme}}}"
+                    call = f"(input.empty() ? std::optional<{key.cpp()}>{{}} : {value})"
                 if optional_result:
                     return f"([&]() {{ const auto& input = {actual}; {check}return {result.cpp()}({call}); }}())"
                 return (f"([&]() {{ const auto& input = {actual}; {check}"
@@ -19554,10 +19745,11 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
             if gcd_only and not types and node.extra.get("gcd_unsigned_destination") and element in UNSIGNED_INTEGER:
                 gcd_result = U64
             wide_gcd = gcd_only and element in (I128, U128)
+            direct_gcd = gcd_only and self.sequence_facts and self.sequence_facts.vector(args[0])
             scalars = values[1:] if ranged else values
             wide_lcm = not gcd_only and (
                 (ranged and element not in INTEGER) or any(value.type not in INTEGER for value in scalars))
-            if not wide_gcd and not wide_lcm:
+            if not wide_gcd and not wide_lcm and not direct_gcd:
                 self.uses_math = True
             limit_type = values[-1].type
             lcm_result = I64 if limit_type in INTEGER else limit_type
@@ -19597,11 +19789,14 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                         check = (f'if (result > std::numeric_limits<{return_type}>::max()) '
                                  f'throw std::overflow_error("gcd_range: result does not fit in {gcd_result}"); '
                                  if gcd_result != U128 else "")
+                        stop = "if (result == 1) break; " if direct_gcd else ""
                         return (f"([&]() {{ ::u128 result = 0; for (const auto& item : {source}) {{ "
-                                f"result = {compute}(result, {magnitude}); }} "
+                                f"result = {compute}(result, {magnitude}); {stop}}} "
                                 f"{check}return static_cast<{return_type}>(result); }}())")
                     gcd = f"::gcd_range({source})"
-                    if source_kind == "range":
+                    if direct_gcd:
+                        gcd = f"{self.sequence_facts.helper('vector_gcd')}({source})"
+                    elif source_kind == "range":
                         # A nonempty arithmetic progression has gcd(first, step)
                         # once it has a second element. The raw fold handles LL_MIN.
                         gcd = (f"([&]() {{ const auto count = ::kuma_rt::sequence_length({source}); "
@@ -20046,7 +20241,14 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                     return f"([&]() {{ {check}return {call}; }}())"
                 return call
             return self.ordered(operands, result_type, search_bound, borrow=True)
-        values = [self.expr(a) for a in args]
+        # Only these immediate scalar consumers accept an internal subrange
+        # in place of a vector. No returned reference or view can escape.
+        if (name in ("len", "size", "sum") and len(args) == 1 and not kwargs
+                and self.sequence_facts and self.sequence_facts.builtin(node)
+                and (interval := self.sequence_facts.unit_slice(args[0]))):
+            values = [interval]
+        else:
+            values = [self.expr(a) for a in args]
         if name == "sum" and len(values) == 1 and values[0].type.name == "range":
             # Consume the finite range directly; do not relax ownership rules
             # for storage, printing, or other collection operations.
@@ -20061,6 +20263,13 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                 self.fail(f"{name} は対象を1個指定してください", node)
             v = values[0]
             if name in ("len", "size"):
+                if v.filtered:
+                    source, predicate = v.filtered
+                    if self.sequence_facts and (prefix := self.sequence_facts.threshold(args[0], source)) is not None:
+                        return self.ordered([source], I64, lambda ns:
+                            self.sequence_facts.threshold_reduce("count", ns[0], predicate, prefix), borrow=True)
+                    return self.ordered([source], I64, lambda ns:
+                        f"kuma_rt::count_matching<{source.type.args[0].cpp()}>({ns[0]}, {predicate})", borrow=True)
                 if v.type.name not in (*WINDOWS_TYPES, "vec", "array", "list", "matrix", "string", "set", "dict", *EXTRA_ASSOCIATIVE_TYPES, "SortedList", "deque", "Point"):
                     self.fail("len/size は配列・文字列・集合・辞書・SortedList・deque・Point・windows の結果に使ってください", node)
                 if v.type.name == "deque":
@@ -20429,6 +20638,11 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
         return f"throw {value.code};"
 
     def stmt(self, node: Node) -> str:
+        if self.sequence_facts is not None:
+            return self.sequence_facts.emit(node)
+        return self._stmt(node)
+
+    def _stmt(self, node: Node) -> str:
         kind = node.kind
         prefix = f"#line {node.token.line} {quote(self.filename)}\n" if self.line_directives else ""
         if self.pure_v2 and kind in ("try", "throw"):
@@ -21071,6 +21285,9 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                                                                readonly=pattern.extra["readonly"])
                     else:
                         self.bind_pattern(pattern, declared, item_name, readonly=pattern.extra.get("readonly", False))
+                        if (self.sequence_facts and self.sequence_facts.extended and pattern.kind == "bind_name"
+                                and declared in INTEGER):
+                            self.sequence_facts.loop_value = self.sequence_facts.symbol(pattern.value)
                     if range_loop is not None:
                         range_setup, head, item = range_loop
                         head += " "
@@ -21085,7 +21302,13 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                         head = f"for ({declared.cpp()} {item_name} : {source}) "
                 with self.protect(value.origins if kind == "for" and value.type.name != "SortedList" else frozenset()):
                     setup = bindings + "\n" if bindings else ""
-                    body = "{\n" + setup + "\n".join(self.stmt(s) for s in node.extra["body"]) + "\n}"
+                    statements = node.extra["body"]
+                    if (self.sequence_facts and kind == "for" and value.type.name == "windows_view"
+                            and (rolling := self.sequence_facts.rolling_loop(node, declared, item_name))):
+                        initial, update, statements = rolling
+                        range_setup += initial
+                        setup += update
+                    body = "{\n" + setup + "\n".join(self.stmt(s) for s in statements) + "\n}"
                 if range_setup:
                     return prefix + "{\n" + range_setup + head + body + "\n}"
                 return prefix + head + body
@@ -21204,7 +21427,8 @@ def require_pure_v2(source: str) -> None:
 def transpile(source: str, filename: str = "input.kuma", *, optimize: bool = True,
               mode: str = "auto", compile_commands=None, compact: bool = False,
               probe_native: bool = True, _preview_marker_ld_stock: bool = False, _observe_v2_headers=None,
-              _pure_v2: bool = False, _cpp_view=None) -> str:
+              _pure_v2: bool = False, _cpp_view=None, _base_sequences: bool = False,
+              _sequence_facts: bool = True) -> str:
     from .native_cpp import native_cpp, source_mode
     from .cpp_interop import uses_cpp, transpile_cpp, CppEmitter
     from .source_archive import original_source_comment
@@ -21292,6 +21516,11 @@ def transpile(source: str, filename: str = "input.kuma", *, optimize: bool = Tru
         if hasattr(compiler, "_v2_core_windows"):
             compiler._v2_top_windows_loops = {id(node) for node in nodes if node.kind == "for"}
         compiler.prepare(nodes)
+        if (_pure_v2 and optimize and _sequence_facts and (_cpp_view is None or not (
+                _cpp_view.spans or _cpp_view.includes or _cpp_view.globals or _cpp_view.regions
+                or _cpp_view.fragments or _cpp_view.bindings or _cpp_view.using_functions))):
+            from .fusion import SequenceFacts
+            compiler.sequence_facts = SequenceFacts(compiler, base_only=_base_sequences)
         if observe and is_pure and not compiler.named_functions and not compiler.record_definitions:
             compiler._literal_matrix_graph_sites = []
             compiler._fold_literal_matrix_graph = fold_matrix
@@ -21315,6 +21544,8 @@ def transpile(source: str, filename: str = "input.kuma", *, optimize: bool = Tru
             body = "\n".join(chunks)
         else:
             body = "\n".join(compiler.stmt(node) for node in nodes)
+        compiler.rolling_windows = bool(compiler.sequence_facts and compiler.sequence_facts.rolling_helpers)
+        compiler.sequence_facts = None
         return compiler, nodes, body
 
     observe = (optimize and mode == "auto" and compile_commands is None and (is_pure or is_checked_marker)
@@ -21370,6 +21601,7 @@ def transpile(source: str, filename: str = "input.kuma", *, optimize: bool = Tru
         _cpp_view.runtime_features = (None if compiler.needs_full_io or compiler.uses_struct_format
                                       or compiler.uses_graph_output else frozenset(compiler.runtime_features))
         _cpp_view.print_kinds = frozenset(compiler.v2_print_kinds)
+        _cpp_view.rolling_windows = compiler.rolling_windows
         declarations = _cpp_view.after_headers + declarations
         body = _cpp_view.scope(body)
     # These providers depend on the generated includes and must be emitted only here.

@@ -156,6 +156,7 @@ class View:
     runtime_features: frozenset | None = None
     print_kinds: frozenset[str] = frozenset()
     stream_ops: set[str] = field(default_factory=set)
+    rolling_windows: bool = False
 
     @property
     def standard_headers(self):

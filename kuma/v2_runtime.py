@@ -38,7 +38,8 @@ HELPERS = STOCK_HELPER_FEATURES | {
     'read_linear_container': F.STOCK_LINEAR_CONTAINER_READ,
     'read_counted_associative': F.STOCK_ASSOCIATIVE_READ,
     'SetPriorityOrder': F.HEAP_ORDER, 'append_checked_heap': F.HEAP_BATCH,
-    'slice': F.SLICE_COPY, 'slice_argument': F.SLICE_BOUNDS, 'assign_slice': F.SLICE_ASSIGNMENT,
+    'slice': F.SLICE_COPY, 'slice_argument': F.SLICE_BOUNDS, 'slice_bounds': F.SLICE_BOUNDS,
+    'assign_slice': F.SLICE_ASSIGNMENT,
     'range_slice': F.RANGE_SLICE, 'slice_view': F.VIEW_SLICE,
     'EnumerateView': F.ENUMERATE_VIEW, 'ZipView': F.ZIP_VIEW, 'ProductView': F.PRODUCT_VIEW,
     'checked_enumerate_start': F.ENUMERATE_START, 'zip_longest': F.ZIP_LONGEST,
@@ -57,8 +58,16 @@ error count dimension checked_input_padding read_vec read_mat read_mat3 checked_
 read_line read_line_after_whitespace read_line_as
 read_all_lines read_all_lines_as discard_line numeric_cast compare_u128_integers
 checked_integer_extreme_update checked_prefix_value checked_prefix_tuple_difference
-checked_prefix_sum_values checked_prefix_sum checked_run_length_decode count_matching sort
+checked_prefix_sum_values checked_prefix_sum checked_run_length_decode count_matching sort kth_rank kth_offset
 wide_prefix_integer PrefixTotal prefix_result checked_prefix_sum2d prefix_rectangle checked_prefix_endpoint Prefix2D
+checked_prefix_sum3d checked_range_sum3d dict_from_rows dict_get
+fold sequence_fold sequence_fold_order SequenceSetOperation sequence_set_operation
+sequence_is_sorted sequence_merge sequence_includes sequence_replace_copy sequence_remove_copy
+checked_ordered_rows checked_view_index checked_view_adjacent_index BoundKind checked_view_binary_search
+checked_view_bound checked_view_contains checked_view_partition
+algorithm_bounds is_index_edit_sequence sequence_sort sort_range reverse_range
+ExtremaNumber ExtremaProjection CheckedExtremaProjection projected_extreme_position
+projected_extreme_index projected_extreme_range_value projected_extreme_value kth_owned_key kth_by kth_view
 CollectionInteger CombinationIndicesView CombinationsView CheckedRangeStorage CheckedSccGraph CheckedTwoSat
 any_matching all_matching sequence_algorithm_range forward_values ForwardValues
 BorrowedPairwiseView associative_from_rows checked_search_interval sequence_partial_sort_copy
@@ -300,7 +309,7 @@ _ALGORITHMS = _INDEX | _PRIVATE | _BY_KEY | _EXTREMA | {
     'sort_unique', 'sorted_copy', 'compress', 'transpose', 'ceil_div', 'floor_div', 'mex', 'positions', 'frequencies',
     'between', 'ExactInt128Sum', 'merge_interval_pairs', 'INF', 'EPS', 'PI', 'eq', 'sgn'}
 # The pinned wrapper forwards directly to the corresponding ranges CPO.
-_RANGE_CALLS = {'binary_search', 'is_sorted', 'is_partitioned'}
+_RANGE_CALLS = {'binary_search', 'is_sorted', 'is_partitioned', 'equal', 'is_permutation', 'lexicographical_compare'}
 
 
 def _axes(header, declarations, features):
@@ -338,6 +347,8 @@ def _algorithms(data, declarations, selected):
     if 'prefix_sum2d' in selected:
         # The checked wrapper rejects unequal row sizes in both build modes.
         body = body.replace('#ifdef LOCAL\n    assert(ac_detail::grid::rectangular(a));\n#endif\n', '')
+    if 'rectangular3d' in selected:
+        body = body.replace('ac_detail::grid::rectangular3d(', '::kuma_rt::rectangular3d(')
     body = body.replace('ac_detail::checked_range_index(', 'checked_range_index(')
     body = body.replace('ac_detail::algorithm::range_value_t<R>',
                         'std::decay_t<decltype(*std::begin(std::declval<const R&>()))>')
@@ -354,7 +365,7 @@ def _algorithms(data, declarations, selected):
     for name in ('frequencies_impl', 'positions_impl'):
         body = body.replace(f'ac_detail::{name}(', f'::kuma_rt::{name}(')
     # The original definitions are under "using namespace std" in ac.hpp.
-    names = re.compile(r'(?<![.:\w])(?:vector|string|map|pair|ranges|less|identity|sort|unique|lower_bound|'
+    names = re.compile(r'(?<![.:\w])(?:vector|string|map|pair|ranges|less|identity|sort|unique|lower_bound|all_of|'
                        r'upper_bound|size_t|numeric_limits|invalid_argument|overflow_error|is_same_v|remove_cv_t|'
                        r'optional|in_place|nullopt|remove_reference_t|indirect_strict_weak_order|projected|'
                        r'decay_t|is_floating_point_v|ll|ld|vll)\b')
@@ -608,13 +619,26 @@ _DYNAMIC_READ = """template<int Id> struct kuma_gen_input<DynamicModint<Id>> {
 
 
 def _prefix_helpers(checked, needed, algorithms):
-    """Reuse the checked integer table and rectangle, including the exact wide accumulator."""
+    """Reuse checked tables, including the exact wide accumulators."""
     if 'PrefixTotal' in needed:
         algorithms.add('ExactInt128Sum')
         checked = checked.replace('::ac_detail::algorithm::ExactInt128Sum', 'ExactInt128Sum')
     if 'checked_prefix_sum2d' in needed:
         algorithms.add('prefix_sum2d')
         checked = checked.replace('::prefix_sum2d(grid)', '::kuma_rt::prefix_sum2d(grid)')
+    if needed & {'checked_prefix_sum3d', 'checked_range_sum3d'}:
+        algorithms.add('rectangular3d')
+        checked = checked.replace('ac_detail::grid::rectangular3d(', '::kuma_rt::rectangular3d(')
+    if 'checked_prefix_sum3d' in needed:
+        algorithms.add('prefix_sum3d')
+        checked = checked.replace('::prefix_sum3d(volume)', '::kuma_rt::prefix_sum3d(volume)')
+    # The checked wrapper has already validated every half-open endpoint
+    # and the zero border. Preserve the pinned non-integer corner order.
+    checked = checked.replace('return ::range_sum(prefix, front, top, left, back, bottom, right);',
+                              'return prefix[back][bottom][right] - prefix[front][bottom][right]\n'
+                              '             - prefix[back][top][right] - prefix[back][bottom][left]\n'
+                              '             + prefix[front][top][right] + prefix[front][bottom][left]\n'
+                              '             + prefix[back][top][left] - prefix[front][top][left];')
     # The generated caller and Prefix2D both check the half-open bounds.
     checked = checked.replace('return ::range_sum(table, r1, c1, r2, c2);',
                               'if (r1 == r2 || c1 == c2) return T{};\n'
@@ -628,7 +652,8 @@ def _prefix_helpers(checked, needed, algorithms):
 # These pinned wrappers do nothing except forward their arguments to the
 # same std::ranges operation. Keep the checked Kuma interval and move logic.
 _SEQUENCE_CALL = re.compile(
-    r'(?<![\w:>])::(copy(?:_backward|_if)?|partition(?:_copy)?|stable_partition|reverse_copy|rotate(?:_copy)?|transform)\(')
+    r'(?<![\w:>])::(copy(?:_backward|_if)?|partition(?:_copy)?|stable_partition|reverse_copy|rotate(?:_copy)?|'
+    r'transform|set_union|set_symmetric_difference|includes|merge|remove_copy_if|replace_copy_if)\(')
 
 
 def _sequence_helpers(checked, algorithms, needed, features):
@@ -650,9 +675,13 @@ def _sequence_helpers(checked, algorithms, needed, features):
         checked = checked.replace('::range_minmax(values)', '::kuma_rt::range_minmax(values)')
     if 'sequence_search_n_idx' in needed:
         algorithms.add('search_n_idx')
-        needed.add('checked_range_index')
         checked = checked.replace('::search_n_idx(', '::kuma_rt::search_n_idx(')
+    if '::ac_detail::checked_range_index(' in checked:
+        needed.add('checked_range_index')
         checked = checked.replace('::ac_detail::checked_range_index(', '::kuma_rt::checked_range_index(')
+    if 'kth_owned_key' in needed:
+        checked = checked.replace('::ac_detail::io::is_tuple_v<K> || ::ac_detail::io::is_pair_v<K>',
+                                  'is_tuple<K>::value')
     return _sub_code(_SEQUENCE_CALL, lambda m: 'std::ranges::' + m[1] + '(', checked)
 
 
@@ -761,6 +790,8 @@ def standalone(generated, features, headers, entry, declarations, *, libraries=f
         algorithms.add('validate_ordered_finite')
     if algorithms & _BY_KEY:
         algorithms.update(('kuma_record_fields_own_values', 'validate_ordered_finite'))
+    if needed & {'kth_by', 'kth_view'}:
+        needed.add('is_tuple')
     checked = _checked_helpers(headers[entry], declarations, needed)
     if checked is None:
         return None
