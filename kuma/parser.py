@@ -69,6 +69,16 @@ def vector_index_arity(method: str, count: int) -> bool:
     return count >= 2 if arity is None else count == arity
 
 
+def vec_dimension(text: str, token: Token) -> int:
+    digits = text.lstrip("0")
+    if not digits or not re.fullmatch(r"[0-9]+", text):
+        raise KumaError("vec の次元数には正の10進整数リテラルを使ってください", token)
+    # A compact spelling must not expand into an unbounded recursive type.
+    if len(digits) > 3 or int(digits) > 128:
+        raise KumaError("vec の次元数が大きすぎます（上限は128）", token)
+    return int(digits)
+
+
 _TYPE_NAMES = _SCALARS | {"vec", "vector", "tuple", "auto", "prefix2d", *_CONSTRUCTORS}
 _BARE_CALLS = {
     "input", "print", "debug", "sort", "reverse", "sum", "len", "size",
@@ -582,6 +592,7 @@ class Parser:
         listed |= copy_list and family in _DIRECT_INIT_SCALARS
         if self.pure_mode and (parenthesized or listed):
             mark, depth, split = self.position, self.group_depth, len(self.type_splits)
+            ranked = re.fullmatch(r"vec<(.+),([0-9]+)>", type_) if self.pure_v2 and parenthesized else None
             brace_elements = None
             if family == "array" or family in self.record_types or (listed and family in _DIRECT_INIT_NESTED_BRACES):
                 brace_elements = "direct_init"
@@ -589,7 +600,8 @@ class Parser:
                 brace_elements = "adaptor_init"
             try:
                 arguments, keywords = self.arguments(opening=opening.text, brace_elements=brace_elements,
-                                                      fill_braces=parenthesized and family in _COUNTED_SEQUENCES)
+                                                      fill_braces=parenthesized and family in _COUNTED_SEQUENCES,
+                                                      fill_index=int(ranked[2]) if ranked else 1)
             except KumaError:
                 if not copy_list:
                     raise
@@ -602,6 +614,8 @@ class Parser:
                     raise KumaError("変数の値初期化には空の {} を使ってください", opening)
                 if not arguments and type_ == "auto":
                     raise KumaError("空の {} で初期化できる具体的な型が必要です", opening)
+                if ranked:
+                    return Node("direct_init", opening, "(", arguments, {"types": ranked.groups()})
                 return (Node("direct_init", opening, opening.text, arguments) if arguments
                         else Node("default_init", opening, type_))
         if copy_list:
@@ -1316,6 +1330,9 @@ class Parser:
             return name.text
         if name.text in _SCALARS | {"auto", "max_heap", "min_heap", "coordinate_compressor", "range_fenwick", "fenwick", "union_find", "dfs_result"} | self.user_types:
             return name.text
+        if self.pure_v2 and name.text == "vec":
+            self.expect("<")
+            return "vec<" + ",".join(self.vec_type_arguments()) + ">"
         if name.text in {"vec", "vector", "tuple", "prefix2d", *_CONSTRUCTORS}:
             self.expect("<")
             arguments = self.type_arguments_after_open()
@@ -1369,6 +1386,26 @@ class Parser:
         if name == "Point":
             return list(self.array_type_arguments("Point の次元"))
         return self.type_arguments_after_open()
+
+    def vec_type_arguments(self) -> list[str]:
+        """Keep the rank for construction, but use the existing pair element type."""
+        self.newlines()
+        element = self.type_name()
+        self.newlines()
+        parts = [element]
+        if self.accept(","):
+            self.newlines()
+            marker = self.current
+            if marker.kind == "NUMBER" or marker.text in ("-", "+"):
+                parts.append(str(vec_dimension(self.take().text, marker)))
+            else:
+                other = self.type_name()
+                parts = [f"pair<{element},{other}>"]
+            self.newlines()
+            if self.current.text == ",":
+                raise KumaError("vec の型引数は vec<T>、vec<T, 次元数>、vec<T, U> のいずれかです", self.current)
+        self.close_type_arguments()
+        return parts
 
     def array_type_arguments(self, size_label: str = "array の長さ") -> tuple[str, str]:
         self.newlines()
@@ -1809,12 +1846,14 @@ class Parser:
                      "range_assign_range_min", "range_assign_range_sum",
                      "disjoint_sparse_table", "sliding_window_aggregation", "sparse_table", "subset_sum_counter"}))
                     and self.accept("<")):
-                types = self.type_arguments_after_open()
+                vec = self.pure_v2 and token.text == "vec"
+                types = self.vec_type_arguments() if vec else self.type_arguments_after_open()
                 spread = self.named_call_spread(token) if checked_typed and self.current.text == "(" else None
                 if spread is not None:
                     spread.extra["types"] = types
                     return spread
-                arguments, keywords = self.arguments(fill_braces=self.pure_mode and token.text in _COUNTED_SEQUENCES)
+                arguments, keywords = self.arguments(fill_braces=self.pure_mode and token.text in _COUNTED_SEQUENCES,
+                                                      fill_index=int(types[1]) if vec and len(types) == 2 else 1)
                 return Node("call", token, token.text, arguments, {"types": types, "kwargs": keywords})
             if token.text == "bitset" and self.accept("<"):
                 width = self.bitset_width_literal(token)
@@ -2213,7 +2252,7 @@ class Parser:
         self.group_depth = depth
         return Node(kind, opening, "{" if kind == "direct_init" else None, parts)
 
-    def arguments(self, *, trace_names=False, adaptor_push=False, fill_braces=False, opening="(",
+    def arguments(self, *, trace_names=False, adaptor_push=False, fill_braces=False, fill_index=1, opening="(",
                   brace_elements: str | None = None) -> tuple[list[Node], dict[str, Node]]:
         closing = ")" if opening == "(" else "}"
         self.expect(opening)
@@ -2237,7 +2276,7 @@ class Parser:
                     raise KumaError("位置引数はオプション引数より前に置いてください", self.current)
                 first = self.current
                 kind = brace_elements or ("adaptor_init" if adaptor_push and not arguments else None)
-                if fill_braces and len(arguments) == 1:
+                if fill_braces and len(arguments) == fill_index:
                     kind = "direct_init"
                 argument = self.brace_initializer(kind) if kind else None
                 if argument is None:

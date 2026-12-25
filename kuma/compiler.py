@@ -23,7 +23,7 @@ from .declarations import DeclarationSupport
 from .lexer import lex, uses_cpp_line_numbers
 from .model import KumaError, Node, Token, arrow_patterns, safe_sorted_key, safe_sorted_function, safe_sorted_function_chain, safe_value_call_signature
 from .parser import (FIXED_MODULI, MESSAGE_EXCEPTIONS, QUEUE_STACK, STANDARD_EXCEPTIONS,
-                     VECTOR_INDEX_ARITIES, parse, vector_index_arity)
+                     VECTOR_INDEX_ARITIES, parse, vec_dimension, vector_index_arity)
 from .runtime import (CPP_RUNTIME, CPP_FLOOR_SUM, SEQUENCE_VIEW_FEATURES, SLICE_FEATURES, STOCK_HELPER_FEATURES,
                       GRAPH_STOCK_FEATURES, RuntimeFeature, graph_stock_proof,
                       runtime_parts, sequence_view_include, slice_include)
@@ -1093,6 +1093,21 @@ def v2_geometry():
     return geometry
 
 
+def vector_layers(element: Type, rank: int, token: Token) -> list[Type]:
+    if element == VOID:
+        raise KumaError("vec の要素型には void を使えません", token)
+    inner, depth = element, rank
+    while inner.name == "vec":
+        depth += 1
+        inner = inner.args[0]
+    vec_dimension(str(depth), token)
+    layers = []
+    for _ in range(rank):
+        element = Type("vec", (element,))
+        layers.append(element)
+    return layers
+
+
 def parse_type(text: str, token: Token, *, records=None, allow_owned_heaps=False, lazy_type=None,
                geometry_types=None) -> Type:
     tokens = re.findall(r"[A-Za-z_][A-Za-z_0-9]*|-?[0-9]+|[<>,()]", text.replace("long long", "longlong"))
@@ -1180,6 +1195,11 @@ def parse_type(text: str, token: Token, *, records=None, allow_owned_heaps=False
             return Type(name, (element, Type(length)))
         if close:
             args.append(one())
+            if (name == "vec" and close == ">" and pos + 2 < len(tokens)
+                    and tokens[pos] == "," and tokens[pos + 2] == ">" and tokens[pos + 1].isdecimal()):
+                rank = vec_dimension(tokens[pos + 1], token)
+                pos += 3
+                return vector_layers(args[0], rank, token)[-1]
             while pos < len(tokens) and tokens[pos] == ",":
                 pos += 1
                 args.append(one())
@@ -1373,7 +1393,7 @@ class Value:
     function: Function | None = None
     iterator_owner: IteratorBorrow | None = None
     dictionary_entry: bool = False
-    scalar_vector_slot: bool = False
+    vector_slot: bool = False
 
 
 @dataclass
@@ -3407,7 +3427,8 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
                 return self.range_structure_constructor(call, expected, direct=True)
             if expected is not None and expected.name == "vec":
                 if node.value == "{":
-                    if len(args) == 1:
+                    if len(args) == 1 and not (self.pure_v2 and expected.args[0].name == "pair"
+                                               and args[0].kind == "tuple"):
                         argument, = args
                         value = self.expr(argument, expected.args[0], copy_type=expected)
                         if value.type == expected:
@@ -3416,7 +3437,7 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
                         args = [Node("resolved_value", argument.token, value)]
                     listed = self.expr(Node("array", node.token, children=args), expected, array_initializer=True)
                     return Value(expected.cpp() + listed.code, expected)
-                return self.sequence_constructor(Node("call", node.token, "vec", args), expected)
+                return self.sequence_constructor(Node("call", node.token, "vec", args, node.extra), expected)
             if expected is not None and expected.name in (QUEUE_STACK | {"deque", "list", "min_heap", "max_heap", "setpq"}):
                 return self.direct_sequence_initializer(node, expected)
             if expected is not None and expected.name in ("pair", "tuple"):
@@ -3863,7 +3884,10 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
                 expectations = list(expected.args)
                 if len(expectations) != len(node.children):
                     self.fail("タプルの要素数が代入先と一致しません", node)
-            values = [self.expr(n, expectations[i] if expectations else None) for i, n in enumerate(node.children)]
+            if kind == "array" and expected and expected.name == "vec" and expected.args[0].name == "pair":
+                values = [self.vector_element(n, expected.args[0]) for n in node.children]
+            else:
+                values = [self.expr(n, expectations[i] if expectations else None) for i, n in enumerate(node.children)]
             for value in values:
                 self.owned(value, node)
             if kind == "array":
@@ -3991,7 +4015,7 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
                          origins=sequence.origins if sequence.lvalue else frozenset(),
                          readonly=sequence.readonly,
                          iterator_owner=sequence.iterator_owner if sequence.lvalue else None,
-                         scalar_vector_slot=sequence.type.name == "vec" and target in (*INTEGER, BOOL))
+                         vector_slot=sequence.type.name == "vec")
         if kind == "call_spread":
             return self.call_spread(node)
         if kind == "method" and node.value in ("x", "y", "z", "size", "empty", "at", "rot90_right", "rot90_left") and node.children:
@@ -5709,7 +5733,11 @@ static auto {self.exact_floyd_builder}(const ::ac_graph_detail::CheckedGraphAs<C
             self.fail("この操作はコンテナに使ってください", node)
         # Borrow receiver only while other arguments cannot invalidate it.
         with self.protect(receiver.origins):
-            rest = [self.expr(arg) for arg in args[1:]]
+            if (self.pure_v2 and kind == "vec" and name in ("push_back", "append")
+                    and receiver.type.args[0].name == "pair" and len(args) == 2 and args[1].kind == "tuple"):
+                rest = [self.vector_element(args[1], receiver.type.args[0])]
+            else:
+                rest = [self.expr(arg) for arg in args[1:]]
         for value in rest:
             self.owned(value, node)
         key_type = receiver.type.args[0] if kind in ("dict", "set", "vec", "array", "deque", "list") else CHAR
@@ -6393,9 +6421,21 @@ static int {self.graph_endpoint_reader}(Base base, int vertices, const char* ope
             return self.set_priority_constructor(Node("call", node.token, kind, [initial]), result)
         return Value(f"{result.cpp()}({listed})" if kind in QUEUE_STACK else listed, result)
 
+    def vector_element(self, node: Node, element: Type | None) -> Value:
+        # Only a literal in a pair-vector slot is contextual. Tuple values retain their own type.
+        if self.pure_v2 and element and element.name == "pair" and node.kind == "tuple":
+            return self.construct_collection(Node("call", node.token, "pair", node.children), element)
+        return self.expr(node, element)
+
     def sequence_constructor(self, node: Node, expected: Type | None, *, direct=False) -> Value:
         kind, args = node.value, node.children
         types = node.extra.get("types", ())
+        if self.pure_v2 and kind == "vec" and len(types) == 2:
+            rank = vec_dimension(types[1], node.token)
+            if node.extra.get("kwargs") or len(args) not in (rank, rank + 1):
+                self.fail(f"vec<T, {rank}> には長さを{rank}個、必要なら最後に初期値を1個指定してください", node)
+            element = self.parse_type(types[0], node.token)
+            return self.counted_sequence(node, self.expr(args[0]), element, rank=rank)
         if len(args) > 2 or len(types) > 1 or node.extra.get("kwargs"):
             self.fail(f"{kind}<T>([列]) または {kind}<T>(個数[, 初期値]) と書いてください", node)
         hint = self.parse_type(types[0], node.token) if types else None
@@ -6453,31 +6493,54 @@ static int {self.graph_endpoint_reader}(Base base, int vertices, const char* ope
 
         return self.ordered([source], result, copy, borrow=True)
 
-    def counted_sequence(self, node: Node, count: Value, element: Type | None) -> Value:
+    def counted_sequence(self, node: Node, count: Value, element: Type | None, *, rank=None) -> Value:
         kind = node.value
-        if count.type not in INTEGER_TYPES:
-            self.fail(f"{kind} の長さは整数にしてください", node.children[0])
-        values = [count]
-        if len(node.children) == 2:
-            fill = self.expr(node.children[1], element)
-            self.owned(fill, node.children[1])
+        levels = vector_layers(element, rank, node.token) if rank is not None else []
+        rank = rank or 1
+        values = []
+        for i, arg in enumerate(node.children[:rank]):
+            length = count if i == 0 else self.expr(arg)
+            if length.type not in INTEGER_TYPES:
+                self.fail(f"{kind} の長さは整数にしてください", arg)
+            values.append(length)
+        if len(node.children) == rank + 1:
+            arg = node.children[-1]
+            fill = self.vector_element(arg, element) if kind == "vec" else self.expr(arg, element)
+            self.owned(fill, arg)
             element = element or fill.type
-            values.append(self.checked_integer_argument(fill, element, node.children[1]))
-        result = STRING if kind == "string" else Type(kind, (element or I64,))
+            values.append(self.checked_integer_argument(fill, element, arg))
+        if not levels:
+            levels = [STRING if kind == "string" else Type(kind, (element or I64,))]
+        result = levels[-1]
         self.owned(Value("", result), node)
         if kind == "deque" and not self.adaptor_payload_supported(result.args[0]):
             self.fail("deque には対応する所有値を使ってください", node)
         self.runtime_features.add(RuntimeFeature.STOCK_VECTOR_INDEX)
-        cpp = result.cpp()
+
         def construct(names):
-            size = (f'::kuma_rt::checked_vector_index({names[0]}, {cpp}{{}}.max_size(), true, '
-                    f'"{kind}: size must be in 0..max_size")')
-            if len(names) == 2:
-                return f"{cpp}({size}, {names[1]})"
-            return ('[]<class Sequence>(std::size_t n) -> Sequence { '
-                    'if constexpr (std::is_default_constructible_v<typename Sequence::value_type>) return Sequence(n); '
-                    f'if (n != 0) throw std::invalid_argument("{kind}: this element type needs a fill value"); '
-                    f'return {{}}; }}.template operator()<{cpp}>({size})')
+            # Check every axis against its own vector before allocating even the innermost row.
+            checks, sizes = [], []
+            for name, level in zip(names, reversed(levels)):
+                cpp = level.cpp()
+                size = (f'::kuma_rt::checked_vector_index({name}, {cpp}{{}}.max_size(), true, '
+                        f'"{kind}: size must be in 0..max_size")')
+                if rank > 1:
+                    local = self.fresh("size")
+                    checks.append(f"const auto {local} = {size};")
+                    size = local
+                sizes.append((cpp, size))
+            cpp, size = sizes.pop()
+            if len(names) > rank:
+                body = f"{cpp}({size}, {names[-1]})"
+            else:
+                body = ('[]<class Sequence>(std::size_t n) -> Sequence { '
+                        'if constexpr (std::is_default_constructible_v<typename Sequence::value_type>) return Sequence(n); '
+                        f'if (n != 0) throw std::invalid_argument("{kind}: this element type needs a fill value"); '
+                        f'return {{}}; }}.template operator()<{cpp}>({size})')
+            for cpp, size in reversed(sizes):
+                body = f"({size} == 0 ? {cpp}{{}} : {cpp}({size}, {body}))"
+            return f"([&]() {{ {' '.join(checks)} return {body}; }}())" if checks else body
+
         return self.ordered(values, result, construct, snapshot=True)
 
     def ordered_owned_type_supported(self, type_: Type, *, allow_modint=False, allow_optional=False,
@@ -20725,7 +20788,7 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                 return (prefix + f"{{ auto&& {target} = {left.code}; auto&& {source} = {right.code}; "
                         f"kuma_rt::{helpers[node.value]}({target}, {source}); }}")
             with self.protect(protected):
-                right = self.expr(node.children[1], left.type)
+                right = self.vector_element(rhs, left.type) if left.vector_slot else self.expr(rhs, left.type)
                 if left.type.name != LAZY_SEGMENT_TREE or node.value != "=":
                     self.owned(right, node)
                 if node.value == "%=" and left.type.name.startswith("record:"):
@@ -20744,7 +20807,8 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                         f"{destination} = {result}; }}"
                     )
                 bitset_shift = left.type.name == "bitset" and node.value in ("<<=", ">>=")
-                if node.value == "=" and (lhs.kind == "name" or lhs.kind == "index" and left.scalar_vector_slot):
+                if node.value == "=" and (lhs.kind == "name" or lhs.kind == "index"
+                                          and left.vector_slot and left.type in (*INTEGER, BOOL)):
                     right = self.coerce_scalar_assignment(right, left.type, node)
                 else:
                     right = self.coerce(right, I64 if bitset_shift else left.type, node)
@@ -20823,6 +20887,9 @@ static auto {self.exact_ancestor_builder}(const ::ac_graph_detail::CheckedGraphA
                 self.fail("return はアロー関数の本体内だけで使えます", node)
             expression = node.children[0] if node.children else None
             expected = None
+            if (self.pure_v2 and expression and expression.kind == "array" and self.return_expected
+                    and self.return_expected.name == "vec" and self.return_expected.args[0].name == "pair"):
+                expected = self.return_expected
             if (self.graph_reader_return_type is not None and expression is not None
                     and self.builtin_weighted_graph_reader(expression)):
                 expected = self.graph_reader_return_type
