@@ -10,6 +10,28 @@ Kumaのソースを、読めるGNU C++23のソースへ変換するための独�
 
 元の開発用リポジトリやGit履歴、コンテストの解答、認証情報、端末設定は含めていません。生成C++のコンパイルに必要なヘッダは別途用意します。
 
+## 練習用の入力コードを生成する
+
+`kuma_input.py` は、終了済みのABC・ARC・AGCの公式ページを受け取り、純Kuma v2で入力を読むコードを作ります。対象は入力形式と制約から型と個数が分かる部分だけです。入力例は読み取り方の照合に使います。問題の取得、保存、解法の生成、提出は行いません。生成時にAIや外部サービスは使いません。
+
+次の関数には、公式の個別問題ページのHTML、コンテストID、問題ID、公式入力例の文字列のリストを渡します。`revision` にはこのファイルを取得した公開コミットの40桁のSHAを指定します。
+
+```python
+from kuma_input import practice
+
+def input_preview(html, contest, task, examples, revision):
+    plan = practice(html, contest, task, examples)
+    if plan.reason:
+        print(plan.reason)
+    for row in plan.reads:
+        print(row.describe())
+    return plan.referenced_code(revision)
+```
+
+`plan.status` は全体を読めると `full`、先頭までなら `prefix`、見送ると `none` です。`plan.automatic` が偽のときは、自動挿入を避けてください。巨大な整数や十進小数を文字列として保つ候補も確認が必要です。ケースやクエリごとに読み直す変数はループ内で使います。
+
+[AtCoder生成AI対策ルール（20261014版）](https://info.atcoder.jp/entry/llm-rules-ja) にはルールベースの入出力コード生成が許容例として挙げられています。このモジュールは練習用です。公開時期や参照URLに関する条件も各大会の規則で確認してください。
+
 ## v2 で変換する
 
 Python 3.10 以降を使います。[公開ヘッダ](https://github.com/facedolid/atcoder-headers/tree/8de134a1a846affad8838b07db94d087a733cb90) と [AtCoder Library](https://github.com/atcoder/ac-library/tree/864245a00b00dd008d1abfdc239618fdb7d139da) の指定版を展開してから、両方のパスを渡します。変換器が内容を照合し、必要なコードを選んで出力します。
