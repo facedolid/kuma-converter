@@ -357,15 +357,19 @@ def lex(source: str, *, cpp: bool = False) -> list[Token]:
 
 LINE_END = re.compile(r'[\r\n]')
 RAW_LITERAL_START = re.compile(r'(?:u8|u|U|L)?R"([^ ()\\\s]{0,16})\(')
+# Skip ordinary code in one search. Numbers must still be consumed as a unit
+# so a digit separator cannot start a character literal.
+_MASK_START = re.compile(r"""[./0-9"'RuUL]""")
 
 
 def code_mask(text: str, *, strings: list[tuple[int, int]] | None = None,
               spliced_comments: list[tuple[int, int]] | None = None,
               directive_mask=False, keep_literals=False) -> str:
     """Mask comments and, unless requested, literals without moving offsets."""
-    chars = list(text)
+    chars = None
     i = 0
-    while i < len(text):
+    while match := _MASK_START.search(text, i):
+        i = match.start()
         number = _NUMBER.match(text, i)
         if number:
             i = number.end()
@@ -410,6 +414,8 @@ def code_mask(text: str, *, strings: list[tuple[int, int]] | None = None,
                 strings.append((i, end))
         if end > i:
             if not literal or not keep_literals:
+                if chars is None:
+                    chars = list(text)
                 for j in range(i, end):
                     if chars[j] not in '\r\n' or (directive_mask and block_comment):
                         chars[j] = ' '
@@ -419,4 +425,4 @@ def code_mask(text: str, *, strings: list[tuple[int, int]] | None = None,
             i = end
         else:
             i += 1
-    return ''.join(chars)
+    return text if chars is None else ''.join(chars)

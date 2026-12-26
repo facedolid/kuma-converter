@@ -27,7 +27,8 @@ class SequenceFacts:
                                    'count_if', 'count', 'any', 'all', 'every', 'some', 'any_of', 'all_of', 'none_of'))
 
     def __init__(self, compiler, *, base_only=False):
-        from .compiler import INTEGER_TYPES, RANGE_EXTREMA_CALLS, VALUE_INDEX_CALLS
+        from .compiler import BOUND_QUERY_CALLS, INTEGER_TYPES, RANGE_EXTREMA_CALLS, VALUE_INDEX_CALLS
+        self.bounds = BOUND_QUERY_CALLS
         self.compiler = compiler
         self.integers = INTEGER_TYPES
         # When both new lowering and fully unoptimized output exceed the
@@ -106,13 +107,14 @@ class SequenceFacts:
             return self.compiler.expr(node, view_slice=True)
         return self.compiler.call(node, None, view_slice=True)
 
-    def comparison(self, node):
+    def comparison(self, node, *, equality=False):
         """Recognize only a bare parameter compared to one invariant scalar."""
         arrow = self.arrow(node)
         if not arrow:
             return None
         param, body = arrow
-        if body.kind != 'binary' or body.value not in ('<', '<=', '>', '>='):
+        operators = ('==', '!=') if equality else ('<', '<=', '>', '>=')
+        if body.kind != 'binary' or body.value not in operators:
             return None
         lhs, rhs = body.children
         left = body.value in ('<', '<=')
@@ -122,7 +124,7 @@ class SequenceFacts:
             return None
         if ((rhs.kind == 'name' and rhs.value != param)
                 or (rhs.kind == 'literal' and rhs.extra.get('type') == 'i64')):
-            return left, rhs
+            return (body.value == '!=' if equality else left), rhs
         return None
 
     def threshold(self, node, sequence):
@@ -134,19 +136,55 @@ class SequenceFacts:
             return None
         vector, callback = node.children
         order = self.compiler.sequence_order(vector, sequence)
-        if not order or sequence.type.args[0] not in INTEGER:
+        if not order or sequence.type.args[0] not in self.integers:
             return None
         test = self.comparison(callback)
         if test is None:
             return None
         left, bound = test
+        wide = sequence.type.args[0] not in INTEGER
         if bound.kind == 'name':
             symbol = self.symbol(bound.value)
-            if (not symbol or symbol.type not in INTEGER
+            if (not symbol or symbol.type not in self.integers
                     or (symbol is not self.loop_value and not self.independent(symbol))):
                 return None
-        # Compare signed i32/i64 only. Mixed signedness need not preserve order.
+            wide |= symbol.type not in INTEGER
+        if wide:
+            if not self.compiler.allow_sequence_refinements:
+                return None
+            # Use the actual Kuma predicate throughout. It widens to i128 or
+            # compares against u128 after checking the sign, never via C++'s
+            # implicit conversion of a negative operand to unsigned.
+            self.compiler.used_sequence_refinements = True
         return left == (order == 'less')
+
+    def ordered_reduction(self, node, sequence, name, source, predicate):
+        if (prefix := self.threshold(node, sequence)) is not None:
+            return self.threshold_reduce(name, source, predicate, prefix)
+        # Equality can hold in the middle, so it is NOT a monotone threshold.
+        # Use a pair of bounds only for exact, same-type integer comparisons.
+        if (not self.compiler.allow_sequence_refinements or not self.builtin(node)
+                or node.value not in ('count', 'count_if', 'filter') or len(node.children) != 2
+                or node.extra.get('kwargs')):
+            return None
+        owner, arrow = node.children
+        order = self.compiler.sequence_order(owner, sequence)
+        if not order or not (test := self.comparison(arrow, equality=True)):
+            return None
+        negate, bound = test
+        if bound.kind == 'name':
+            key = self.symbol(bound.value)
+            if not key or (key is not self.loop_value and not self.independent(key)):
+                return None
+        else:
+            key = self.compiler.literal(bound)
+        if sequence.type.args[0] != key.type:
+            return None
+        self.compiler.used_sequence_refinements = True
+        length = f'std::ranges::equal_range({source}, {key.code}, std::{order}<>{{}}).size()'
+        if negate:
+            length = f'{source}.size() - {length}'
+        return f'static_cast<long long>({length})'
 
     def predicate(self, node):
         """Only non-throwing tests. Interleaving two predicates must be invisible."""
@@ -180,6 +218,17 @@ class SequenceFacts:
             if source and order:
                 return source, order
         return None
+
+    def unordered_input(self, node, value):
+        """After normal type checking, drop a whole sort for an order-insensitive read."""
+        from .compiler import Value
+        if self.compiler.allow_sequence_refinements and (ordered := self.sorted_input(node)):
+            owner, _ = ordered
+            if owner.type == value.type:
+                self.compiler.used_sequence_refinements = True
+                return node.children[0], Value(owner.code, owner.type, lvalue=True,
+                                               origins=owner.origins, readonly=owner.readonly)
+        return node, value
 
     def direct_windows(self, node):
         if (not self.builtin(node) or node.value != 'windows' or len(node.children) != 2
@@ -224,7 +273,7 @@ class SequenceFacts:
         if node.kind == 'member':
             if (self.extended and node.value in ('first', 'second') and not node.extra.get('pointer')
                     and node.children[0].value in ('range_min', 'range_max', 'range_minmax', 'range_span',
-                                                   'minmax_element_idx', 'min_k_span')
+                                                   'minmax_element_idx', 'min_k_span', 'minmax', 'equal_range_idx')
                     and self.builtin(node.children[0])):
                 return self.observes(node.children[0])
             return self.index_field(node) is not None
@@ -244,6 +293,18 @@ class SequenceFacts:
             if not self.builtin(node):
                 return False
             args = node.children
+            if self.compiler.allow_sequence_refinements and node.value in self.bounds:
+                self.compiler.used_sequence_refinements = True
+                return (len(args) == 2 and self.vector(args[0]) is not None and self.observes(args[1])
+                        and all(self.observes(v) for v in node.extra.get('kwargs', {}).values()))
+            if self.compiler.allow_sequence_refinements and node.value in ('min', 'max', 'minmax'):
+                self.compiler.used_sequence_refinements = True
+                # scalar_extrema still snapshots both operands in source order.
+                return (node.kind == 'call' and len(args) == 2 and not node.extra.get('kwargs')
+                        and all(self.observes(arg) for arg in args))
+            if self.compiler.allow_sequence_refinements and node.value == 'reversed':
+                self.compiler.used_sequence_refinements = True
+                return len(args) == 1 and not node.extra.get('kwargs') and self.vector(args[0]) is not None
             if node.value == 'windows':
                 return self.direct_windows(node)
             if node.value in ('sum_all', 'row_sums', 'axis_sum', 'count_all'):
@@ -259,6 +320,11 @@ class SequenceFacts:
             if node.value == 'filter':
                 return (len(args) == 2 and not node.extra.get('kwargs') and self.vector(args[0]) is not None
                         and self.predicate(args[1]))
+            if (self.compiler.allow_sequence_refinements and node.value in ('count', 'count_if')
+                    and len(args) == 2 and not node.extra.get('kwargs')
+                    and (test := self.comparison(args[1], equality=True))):
+                self.compiler.used_sequence_refinements = True
+                return self.observes(args[0]) and self.observes(test[1])
             if (self.extended and node.value in self.threshold_queries and len(args) == 2
                     and (test := self.comparison(args[1]))):
                 return (self.observes(args[0]) and self.observes(test[1])
@@ -286,6 +352,38 @@ class SequenceFacts:
             return (self.owned(target) and target.type in self.integers
                     and self.observes(node.children[1]))
         return False
+
+    def inherit_order(self, node):
+        """A checked value declaration makes an independent, ordered subsequence."""
+        if (not self.compiler.allow_sequence_refinements or not self.facts or len(self.facts) == self.max_owners
+                or node.kind != 'declare' or len(node.value) != 1 or 'rest_index' in node.extra
+                or node.extra.get('type') not in (None, 'auto')):
+            return
+        expr = node.children[0]
+        reverse = False
+        if expr.kind == 'name':
+            source = expr
+        elif expr.kind == 'slice' and not expr.extra['present'][2]:
+            source = expr.children[0]
+        elif (self.builtin(expr) and expr.children
+              and expr.value in ('filter', 'unique_stable', 'sliced', 'reversed')):
+            # read_statement already rejected unknown callbacks and effects.
+            if expr.value == 'sliced' and (len(expr.children) > 3 or 'step' in expr.extra.get('kwargs', {})):
+                return
+            reverse = expr.value == 'reversed'
+            source = expr.children[0]
+        else:
+            return
+        owner = self.vector(source)
+        target = self.symbol(node.value[0])
+        if not owner or not target or owner is target or target.type != owner.type:
+            return
+        order = self.known(source.value)
+        if order in ('less', 'greater'):
+            if reverse:
+                order = 'greater' if order == 'less' else 'less'
+            self.compiler.used_sequence_refinements = True
+            self.establish(node.value[0], order)
 
     def producer(self, node):
         if node.kind not in ('exprstmt', 'declare') or len(node.children) != 1:
@@ -399,7 +497,9 @@ class SequenceFacts:
                 self.facts.clear()
         producer = self.producer(node)
         if not producer and self.read_statement(node):
-            return c._stmt(node)
+            result = c._stmt(node)
+            self.inherit_order(node)
+            return result
         # A recognized whole-vector order change on an independent integer
         # owner cannot affect the other owners. All other barriers kill all.
         if not (self.extended and producer and producer[1] in ('less', 'greater')
@@ -560,6 +660,28 @@ class SequenceFacts:
         from .compiler import Value, RuntimeFeature
         source, order = sorted_input
         element = source.type.args[0]
+        if self.compiler.allow_sequence_refinements:
+            known = next((self.known(k) for k, (owner, _) in self.facts.items() if owner is source), None)
+            if known in ('less', 'greater'):
+                self.compiler.used_sequence_refinements = True
+                reverse = known != order
+                seq = source.code
+                if ranked:
+                    offset = f'::kuma_rt::kth_offset({seq}.size(), {index.code})'
+                    if reverse:
+                        offset = f'{seq}.size() - ({offset} + 1)'
+                    body = f'return {seq}[{offset}];'
+                elif index is None:
+                    edge = 'back' if back != reverse else 'front'
+                    body = f'if ({seq}.empty()) throw std::out_of_range("vec: empty"); return {seq}.{edge}();'
+                else:
+                    # Normalize first. In particular, never negate the most
+                    # negative signed index or narrow a wide unsigned index.
+                    self.compiler.runtime_features.add(RuntimeFeature.STOCK_INDEX)
+                    slot = f'kuma_rt::checked_index({seq}, {index.code})'
+                    body = (f'const auto& slot = {slot}; return {seq}[{seq}.size() - 1 - (&slot - {seq}.data())];'
+                            if reverse else f'return {slot};')
+                return Value(f'([&]() -> {element.cpp()} {{ {body} }}())', element)
         if ranked:
             offset = f'::kuma_rt::kth_offset({source.code}.size(), {index.code})'
             if literal == 1:
@@ -1082,16 +1204,13 @@ def lower_sum(compiler, node):
     statements = []
     with compiler.protect(source.origins), observing(compiler):
         if comp:
-            compiler.scopes.append({})
-            try:
+            with compiler.local_scope():
                 compiler.bind_pattern(clauses[0].extra['pattern'], element, item, readonly=True, origins=source.origins)
                 for clause in clauses[1:]:
                     cond = compiler.expr(clause.children[0])
                     compiler.condition(cond, clause)
                     statements.append(f'if (!({cond.code})) continue;')
                 value = compiler.expr(root.children[0])
-            finally:
-                compiler.scopes.pop()
             current, current_type = value.code, value.type
         else:
             current, current_type = item, element

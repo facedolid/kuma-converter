@@ -737,3 +737,19 @@ inline R law_of_sines_angle(R a, R b, R A) {
     if (A+B > ::PI+::EPS) throw std::domain_error("law_of_sines_angle: no such triangle");
     return B;
 }
+
+//% cosine_rule_deg cosine_rule
+inline R law_of_cosines_side_deg(R a, R b, R C) {
+    return law_of_cosines_side(a,b,C*(::PI/180));
+}
+inline R law_of_cosines_angle_deg(R a, R b, R c) {
+    return law_of_cosines_angle(a,b,c)*(180/::PI);
+}
+
+//% sine_rule_deg sine_rule
+inline R law_of_sines_side_deg(R a, R A, R B) {
+    return law_of_sines_side(a,A*(::PI/180),B*(::PI/180));
+}
+inline R law_of_sines_angle_deg(R a, R b, R A) {
+    return law_of_sines_angle(a,b,A*(::PI/180))*(180/::PI);
+}

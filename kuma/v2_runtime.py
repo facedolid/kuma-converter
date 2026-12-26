@@ -4,7 +4,7 @@ Use the compiler's typed feature set and its own lowered helper references.
 An unsupported dependency stays with the pinned declaration selection. This
 decision precedes compilation and never examines or edits user C++ fragments.
 """
-from functools import cache
+from functools import cache, lru_cache
 import re
 
 from .lexer import code_mask
@@ -75,6 +75,8 @@ sequence_copy sequence_copy_if sequence_copy_to sequence_copy_within validate_co
 sequence_move_to sequence_move_within sequence_move_interval take_sequence_element
 sequence_partition sequence_partition_copy checked_reorder_interval sequence_search_n_idx
 sequence_rotate sequence_rotate_copy sequence_reverse_copy sequence_reorder_interval_copy sequence_transform
+suffix_array_ints z_algorithm_ints lcp_array_ints checked_suffix_upper checked_lcp_offsets
+acl_sequence_length sequence_as_vector
 suffix_array_bytes z_algorithm_bytes lcp_array_bytes checked_crt checked_crt_size checked_range_mex
 reverse reversed pop_back check_convolution_modulus convolution_mod_ntt_limit convolution_length_fits
 convolution_mod_crt checked_convolution_mod_runtime checked_convolution_mod checked_convolution_mod_mint
@@ -82,14 +84,27 @@ checked_convolution_ll checked_convolution998_mint
 kuma_mask_integral mask_reject_negative mask_has_bit mask_bit_count
 SetBitsView SubmasksView mask_set_bits mask_submasks
 """.split())
+# These are direct emitter references only. A local variable or member
+# called sum in another checked provider must not pull in the Range overload.
+_DIRECT_CHECKED = {'string_repeat', 'vector_repeat', 'sum'}
 
 
 @cache
 def _checked_units(body, declarations):
-    # DynamicModint grants friendship to checked_mint_raw. Constructing a
-    # value alone does not require the raw-residue factory.
-    return [(names, uses - {'checked_mint_raw'} if 'DynamicModint' in names else uses, text)
-            for names, uses, text in declarations(body) if names & CHECKED]
+    units = []
+    for names, uses, text in declarations(body):
+        if names & _DIRECT_CHECKED:
+            if 'sum' in names and 'sum(const Range&' not in text:
+                continue
+            # A local repetition count is not the checked rep loop bound.
+            uses = uses - {'count'}
+        elif 'DynamicModint' in names:
+            # Granting friendship does not call the raw-residue factory.
+            uses = uses - {'checked_mint_raw'}
+        elif not names & CHECKED:
+            continue
+        units.append((names, uses, text))
+    return units
 
 
 def _checked_helpers(body, declarations, needed):
@@ -101,7 +116,7 @@ def _checked_helpers(body, declarations, needed):
             break
         needed.update(new)
     provided = set().union(*(names for names, _, _ in units))
-    if (needed & CHECKED) - provided:
+    if (needed & (CHECKED | _DIRECT_CHECKED)) - provided:
         return None
     return ''.join(text for names, _, text in units if names & needed)
 
@@ -406,12 +421,18 @@ RENAME = {
     'kuma_rt::cpp_map': 'kuma_rt::map',
     'kuma_rt::cpp_filter': 'kuma_rt::filter',
 }
+# A program already importing ac.hpp (directly or via another library)
+# must keep its original global overloads and its existing I/O selection.
+_PURE_RENAME = RENAME | {
+    '::base_convert': '::kuma_rt::radix::base_convert',
+    '::ac_detail::radix::checked_digit_map_convert': '::kuma_rt::radix::checked_digit_map_convert',
+}
 PROVIDERS = {
     'map': _MAP, 'filter': _FILTER, 'kuma_reduce': _REDUCE, 'kuma_sum_cast': _SUM_CAST,
     'run_length_encode': _RUNS, 'is_chars': _CHARS, 'checked_range_index': _RANGE_INDEX,
     'fast_io': _FAST_IO, 'answer': _ANSWER, 'YN': _YN, 'split_words': _SPLIT_WORDS,
 }
-_REFS = re.compile(r'(?<![\w:>])(?:' + '|'.join(map(re.escape, RENAME)) + r')(?!\w)')
+_REFS = re.compile(r'(?<![\w:>])(?:' + '|'.join(map(re.escape, _PURE_RENAME)) + r')(?!\w)')
 
 
 def _sub_code(pattern, replace, source):
@@ -559,6 +580,22 @@ def _headers(features, headers):
     return selected
 
 
+def _window_header(header, declarations, needed):
+    # The checked emitter binds either a loop width or an individual row.
+    # The type trait (including its specialization) and range adapter are
+    # for C++ structured bindings. Keep WindowsView and its modulus checks.
+    omit = {'window_binding_values', 'window_binding_element', 'validate_window_binding_range',
+            'is_stock_windows_view'}
+    if 'check_window_binding' not in needed:
+        omit.update(('check_window_binding', 'StockWindowRow'))
+    if 'checked_window_binding_width' not in needed:
+        omit.add('checked_window_binding_width')
+    return ''.join(text for names, uses, text in declarations(header) if not (names or uses) & omit)
+
+
+# Only the immutable provider text is rewritten here. Key on its complete
+# contents after selection, never a filename or a subset of feature flags.
+@lru_cache(maxsize=32)
 def _standalone(providers):
     # The stock templates use exactly these three ac.hpp services. Keep
     # the checked failures and the order of tuple reads/prints unchanged.
@@ -693,12 +730,35 @@ def _wide_power(header, declarations):
     return _sub_code(re.compile(r'\bull\b'), lambda m: 'unsigned long long', text)
 
 
-def standalone(generated, features, headers, entry, declarations, *, libraries=frozenset(), print_kinds=None):
+def _radix(header, declarations, calls):
+    # The shared conversion loop accepts an optional digit map even for
+    # integer bases. Only the dictionary overload validates a set of digits.
+    helpers = {'digit_value', 'digit_char', 'convert'}
+    imports = ('using str = std::string;\nusing std::string_view, std::map, std::vector, std::size_t, '
+               'std::numeric_limits, std::invalid_argument;\n')
+    if 'checked_digit_map_convert' in calls:
+        helpers.update(('mapped_base', 'checked_digit_map_convert'))
+        imports += 'using std::set;\n'
+    parts = []
+    for names, uses, text in declarations(header, True):
+        if 'base_convert' in names:
+            caller = 'checked_digit_map_convert' if 'mapped_base' in uses else 'base_convert'
+            if caller not in calls:
+                continue
+        elif not names & helpers:
+            continue
+        parts.append(text.replace('ac_detail::radix::', '').replace('::base_convert(', 'base_convert('))
+    return 'namespace radix {\n' + imports + ''.join(parts) + '}\n'
+
+
+def standalone(generated, features, headers, entry, declarations, *, libraries=frozenset(), print_kinds=None,
+               checked_only=False):
     """Return the linked v2 providers or None if additional library code is required."""
     # The emitter already generated the iterator class and the requested methods.
     # Only their checked index and distance helpers need providers here.
     if (features is None or features - STOCK - HEADERS.keys() - SEQUENCE_VIEW_FEATURES - SLICE_FEATURES
             - {F.CHECKED_ABS, F.RECTANGLES, F.POWER, F.GRID_DISTANCE, F.STOCK_ASSOCIATIVE_READ,
+               F.FIND_SUBGRID, F.EXPAND_AT,
                F.CHECKED_ITERATOR, F.ITERATOR_RETREAT, F.ITERATOR_REFERENCE, F.ITERATOR_BASE,
                F.ITERATOR_ASSIGN, F.ITERATOR_SHIFT, F.ITERATOR_DISTANCE, F.ITERATOR_ORDER,
                F.ITERATOR_FROM_INDEX, F.ITERATOR_TO_INDEX,
@@ -707,7 +767,9 @@ def standalone(generated, features, headers, entry, declarations, *, libraries=f
         return None
     if F.RANGE_SLICE in features and F.INTEGER_RANGE not in features:
         return None
-    generated = _sub_code(_REFS, lambda m: RENAME[m[0]], generated)
+    pure = checked_only and not libraries
+    renames = _PURE_RENAME if pure else RENAME
+    generated = _sub_code(_REFS, lambda m: renames.get(m[0], m[0]), generated)
     masked = code_mask(generated)
     acl = set(re.findall(r'\batcoder::(\w+)', masked))
     if acl - _ACL_MATH - {'static_modint', 'modint998244353', 'modint1000000007'}:
@@ -748,6 +810,10 @@ def standalone(generated, features, headers, entry, declarations, *, libraries=f
         needed.add('answer')
     if F.POWER in features:
         needed.discard('power_m8')
+    if F.FIND_SUBGRID in features:
+        needed.discard('checked_find_subgrid')
+    if F.EXPAND_AT in features:
+        needed.discard('checked_expand_at')
     if F.GRID_DISTANCE in features:
         needed.discard('checked_grid_bfs_dist_if')
     if F.RECTANGLES in features:
@@ -765,7 +831,15 @@ def standalone(generated, features, headers, entry, declarations, *, libraries=f
         algorithms.add('validate_ordered_finite')
     if algorithms & _INDEX:
         needed.add('checked_range_index')
-    if needed - HELPERS.keys() - CHECKED - PROVIDERS.keys() - wide - algorithms - {
+    if not pure and needed & (_DIRECT_CHECKED | {'radix'}):
+        return None
+    radix = set()
+    if 'radix' in needed:
+        needed.remove('radix')
+        radix = set(re.findall(r'\bkuma_rt::radix::(\w+)', masked))
+    if 'sum' in needed and F.INTEGER_RANGE not in features:
+        return None
+    if needed - HELPERS.keys() - CHECKED - _DIRECT_CHECKED - PROVIDERS.keys() - wide - algorithms - {
             'sequence_length', 'bounded_sequence_length', 'parse_decimal'}:
         return None
     features = set(features) | {F.STOCK_INIT}
@@ -827,6 +901,8 @@ def standalone(generated, features, headers, entry, declarations, *, libraries=f
                  'checked_range_mex'}:
         features.add(F.VIEW_LENGTH)
     selected = _headers(features, headers)
+    if pure and F.WINDOWS_VIEW in features:
+        selected['kuma_windows.hpp'] = _window_header(headers['kuma_windows.hpp'], declarations, needed)
     # The qualified names below are internal to generated expressions only.
     # Do not add a global C++ alias, operator>> or operator<<.
     integer_read = F.STOCK_UNSIGNED_READ in features or ('i128' in wide and F.STOCK_READ in features)
@@ -863,6 +939,9 @@ void debug_print(PrintOptions options, const Ts&... values) {
 """]
     parts.extend(body for name, body in PROVIDERS.items() if name in needed)
     parts.append(_algorithms(headers['ac.hpp'], declarations, algorithms))
+    if radix:
+        parts.append(_radix(headers['ac.hpp'], declarations, radix))
+        algorithms.update(radix)
     if features & {F.AXIS_SUM, F.AXIS_EXTREME}:
         axis, selected_axes = _axes(headers['ac.hpp'], declarations, features)
         parts.append(axis)
@@ -887,7 +966,8 @@ void debug_print(PrintOptions options, const Ts&... values) {
     acl_headers = {'modint'} if dynamic or acl - _ACL_MATH else set()
     if acl & _ACL_MATH or 'checked_crt' in needed:
         acl_headers.add('math')
-    if needed & {'suffix_array_bytes', 'z_algorithm_bytes', 'lcp_array_bytes'}:
+    if needed & {'suffix_array_bytes', 'z_algorithm_bytes', 'lcp_array_bytes',
+                 'suffix_array_ints', 'z_algorithm_ints', 'lcp_array_ints'}:
         acl_headers.add('string')
     if integer_ntt or needed & {'convolution_mod_crt', 'checked_convolution_ll', 'checked_convolution998_mint'}:
         acl_headers.add('convolution')

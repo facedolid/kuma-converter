@@ -153,7 +153,7 @@ class Parser:
                                     "graph_cycle_result", "low_link_result", "comb", "gauss_jordan_result",
                                     "shaped_gauss_jordan_result", "linear_system_result"))
         self.bare_functions: set[str] = set()
-        self.lines = source.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        self.lines = self.source_lines
         self.indent_style: str | None = None
         self.indent_width: int | None = None
         self.space_indents: list[Token] = []
@@ -487,9 +487,7 @@ class Parser:
                          or self.pure_mode and self.current.text == "union_find"
                          and self.tokens[self.position + 2].text == "("))
                 or self.current.text == "("):
-            position = self.position
-            depth = self.group_depth
-            split_mark = len(self.type_splits)
+            mark = self.save_type_trial()
             try:
                 if readonly:
                     self.take()
@@ -498,7 +496,7 @@ class Parser:
                 # A tuple or contextual adaptor prefix may instead be an expression.
                 if start.text != "(" and not (adaptor_type_head or lazy_type_head or point_type_head or point_container_type_head):
                     raise
-                self.restore_type_trial(position, depth, split_mark)
+                self.restore_type_trial(*mark)
             else:
                 if self.pure_mode and not check_indent:
                     self.soft_newlines()
@@ -521,22 +519,20 @@ class Parser:
                     name = self.take()
                     family = declared_type.split("<", 1)[0]
                     if self.current.text == "(":
-                        position = self.position
-                        depth = self.group_depth
-                        split_mark = len(self.type_splits)
+                        mark = self.save_type_trial()
                         try:
                             params = self.parameters(typed=True)
                         except KumaError:
                             if not self.pure_mode or (family not in _DIRECT_INIT_PARENS
                                                      and family not in self.record_types):
                                 raise
-                            self.restore_type_trial(position, depth, split_mark)
+                            self.restore_type_trial(*mark)
                         else:
                             if readonly:
                                 raise KumaError("const は変数宣言に指定してください", start)
                             return self.function_body(start, name, params, declared_type)
                     return self.typed_declaration(start, name, declared_type, readonly=readonly)
-                self.restore_type_trial(position, depth, split_mark)
+                self.restore_type_trial(*mark)
 
         return self.assignment_or_expression(start, end_at=end_at)
 
@@ -591,7 +587,7 @@ class Parser:
         listed = opening.text == "{" and (family in _DIRECT_INIT_BRACES or family in self.record_types)
         listed |= copy_list and family in _DIRECT_INIT_SCALARS
         if self.pure_mode and (parenthesized or listed):
-            mark, depth, split = self.position, self.group_depth, len(self.type_splits)
+            mark = self.save_type_trial()
             ranked = re.fullmatch(r"vec<(.+),([0-9]+)>", type_) if self.pure_v2 and parenthesized else None
             brace_elements = None
             if family == "array" or family in self.record_types or (listed and family in _DIRECT_INIT_NESTED_BRACES):
@@ -606,7 +602,7 @@ class Parser:
                 if not copy_list:
                     raise
                 # Dictionary spreads and comprehensions are ordinary RHS expressions.
-                self.restore_type_trial(mark, depth, split)
+                self.restore_type_trial(*mark)
             else:
                 if keywords:
                     raise KumaError("型付き変数の初期値には位置引数を指定してください", opening)
@@ -834,7 +830,7 @@ class Parser:
                        and self.parenthesized_semicolon_ahead())
         if keyword != "switch" and not initialized and (not self.pure_mode or self.current.text != "("):
             return None, self.control_condition()
-        mark, depth, split = self.position, self.group_depth, len(self.type_splits)
+        mark, depth, split = self.save_type_trial()
         self.expect("(")
         self.group_depth += 1
         try:
@@ -860,7 +856,7 @@ class Parser:
     def condition_declaration(self, *, allow_short: bool = False) -> tuple[Node, Node] | None:
         self.soft_newlines()
         start = self.current
-        mark, depth, split = self.position, self.group_depth, len(self.type_splits)
+        mark = self.save_type_trial()
         if allow_short and start.kind == "IDENT":
             name = self.identifier()
             self.soft_newlines()
@@ -869,7 +865,7 @@ class Parser:
                 value = self.rhs()
                 return (Node("declare", name, [name.text], [value], {"type": None, "readonly": False}),
                         Node("name", name, name.text))
-            self.restore_type_trial(mark, depth, split)
+            self.restore_type_trial(*mark)
         readonly = bool(self.accept("const"))
         try:
             type_ = self.type_name()
@@ -877,10 +873,10 @@ class Parser:
             name = self.identifier()
             self.soft_newlines()
         except KumaError:
-            self.restore_type_trial(mark, depth, split)
+            self.restore_type_trial(*mark)
             return None
         if self.current.text not in ("=", "{"):
-            self.restore_type_trial(mark, depth, split)
+            self.restore_type_trial(*mark)
             return None
         value = self.typed_initial_value(type_)
         declaration = Node("declare", start, [name.text], [value],
@@ -1231,6 +1227,10 @@ class Parser:
     def for_iterable(self) -> Node:
         return self.expression()
 
+    def save_type_trial(self) -> tuple[int, int, int]:
+        """A speculative type can split >> in place, even inside a nested initializer."""
+        return self.position, self.group_depth, len(self.type_splits)
+
     def restore_type_trial(self, position: int, depth: int, split_mark: int) -> None:
         self.position = position
         self.group_depth = depth
@@ -1349,12 +1349,7 @@ class Parser:
         if not re.fullmatch(r"[0-9]+", width):
             raise KumaError("bitset の幅は 0 以上の10進整数リテラルにしてください", token)
         self.soft_newlines()
-        if self.current.text == ">>":
-            marker = self.current
-            self.type_splits.append((self.position, marker))
-            self.tokens[self.position] = Token(">", ">", marker.line, marker.column + 1, marker.indent)
-        else:
-            self.expect(">", "bitset の型引数を閉じる > が必要です")
+        self.close_type_arguments("bitset の型引数を閉じる > が必要です")
         return width
 
     def modint_id_argument(self) -> str:
@@ -1420,13 +1415,13 @@ class Parser:
         self.close_type_arguments()
         return element, length.text
 
-    def close_type_arguments(self) -> None:
+    def close_type_arguments(self, message: str = "型引数を閉じる > が必要です") -> None:
         if self.current.text == ">>":
             token = self.current
             self.type_splits.append((self.position, token))
             self.tokens[self.position] = Token(">", ">", token.line, token.column + 1, token.indent)
         else:
-            self.expect(">", "型引数を閉じる > が必要です")
+            self.expect(">", message)
 
     def type_arguments_after_open(self) -> list[str]:
         self.newlines()
@@ -1767,12 +1762,12 @@ class Parser:
                 arguments.insert(1 if arguments else 0, Node("literal", width, width.text, extra={"type": "i64"}))
                 return Node("call", token, token.text, arguments, {"kwargs": keywords})
             if self.queue_stack_type_head(token, self.current):
-                mark, depth, split = self.position, self.group_depth, len(self.type_splits)
+                mark = self.save_type_trial()
                 self.take()
                 try:
                     types = self.type_arguments_after_open()
                 except KumaError:
-                    self.restore_type_trial(mark, depth, split)
+                    self.restore_type_trial(*mark)
                 else:
                     # A bare user type in queue<T>(x) may be a value in a chained comparison.
                     payload = types[0]
@@ -1781,20 +1776,20 @@ class Parser:
                     if self.current.text == "(" and (known_type or self.tokens[self.position + 1].text == ")"):
                         arguments, keywords = self.arguments()
                         return Node("call", token, token.text, arguments, {"types": types, "kwargs": keywords})
-                    self.restore_type_trial(mark, depth, split)
+                    self.restore_type_trial(*mark)
             if (not self.cpp and token.text in {"Point", "Point2", "Point3"} and token.text not in self.user_types
                     and self.current.text == "<" and self.tokens[self.position + 1].text in _SCALARS):
-                mark, depth, split = self.position, self.group_depth, len(self.type_splits)
+                mark = self.save_type_trial()
                 self.take()
                 try:
                     types = self.point_type_arguments(token.text)
                 except KumaError:
-                    self.restore_type_trial(mark, depth, split)
+                    self.restore_type_trial(*mark)
                 else:
                     if self.current.text == "(":
                         arguments, keywords = self.arguments()
                         return Node("call", token, token.text, arguments, {"types": types, "kwargs": keywords})
-                    self.restore_type_trial(mark, depth, split)
+                    self.restore_type_trial(*mark)
             if not self.cpp and token.text in {"array", "in_array"} and self.accept("<"):
                 element, length = self.array_type_arguments()
                 arguments, keywords = self.arguments()
@@ -2232,7 +2227,7 @@ class Parser:
         """Try a positional brace initializer; leave dictionary syntax alone."""
         if self.current.text != "{":
             return None
-        mark, depth, split = self.position, self.group_depth, len(self.type_splits)
+        mark, depth, split = self.save_type_trial()
         opening = self.take()
         self.group_depth += 1
         parts = []

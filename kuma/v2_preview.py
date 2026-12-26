@@ -11,7 +11,7 @@ from .compile_config import stock_compiler_preprocessing
 
 _ROOT = Path(__file__).resolve().parents[1]
 _HEADERS_DIGEST = "2ad185eed8602eb8c287bb4bd542bba34064e2cf9d812b1bca94c878441f9560"
-_GRAPH_HEADERS_DIGEST = "1a1b0a54cea641676be2f28dafe21cf985f8c19a6424188807dab0148ba65a77"
+_GRAPH_HEADERS_DIGEST = "ff7d89f7005889150ad3b3fb47dc67dda0844f3904d4cf0506010bf7b534753c"
 FAMILIES = ("range-swag", "graph-imos", "core")
 CHECKED_RUNTIME_ENTRY = "kuma_v2_checked_runtime.hpp"
 _PAIR = ("range.add.sum.signed", "swag.checked")

@@ -178,9 +178,13 @@ class Read:
     vertical: bool = False
     width: str = ""  # A packed character grid consumes one word per row.
     literal: str = ""  # Preserve the spelling of a number that would lose precision.
+    binary: bool = False
+    choices: str = ""  # A tagged row with a single explicitly enumerated character.
 
     def source(self) -> str:
         fields = ", ".join(self.names)
+        if self.types == ("line",):
+            return fields + ' := input<str>(mode="line")'
         kinds = tuple("str" if t == "char" else t for t in self.types)
         if not self.size and set(kinds) == {"ll"}:
             return fields + " := input"
@@ -189,6 +193,8 @@ class Read:
         return f"{fields} := input<{', '.join(kinds)}>({', '.join(self.size)})"
 
     def describe(self) -> str:
+        if self.types == ("line",):
+            return f"{self.names[0]}（空白を含めて1行）"
         if self.literal:
             return f"{self.names[0]}（{self.literal}を丸めず文字列のまま読みます）"
         kinds = [{"ll": "整数", "str": "文字列", "char": "1文字"}[t] for t in self.types]
@@ -210,10 +216,12 @@ class Repeat:
     body: tuple[Read, ...] = ()
     variants: tuple[tuple[str, Read | None], ...] = ()
     inline: bool = False
-    triangle: bool = False
+    triangle: bool = False  # Strict upper triangle, starting with row 1.
+    lower_triangle: bool = False  # Diagonal included, starting at index 0.
 
     def source(self) -> str:
         header = (f"for row_index in range(1, {self.count})" if self.triangle
+                  else f"for row_index in range({self.count})" if self.lower_triangle
                   else f"for _ in range({self.count})")
         lines = [header]
         if self.variants:
@@ -232,6 +240,8 @@ class Repeat:
             return f"クエリを{self.count}件。先頭の整数で分けます。{kinds}"
         if self.triangle:
             return f"{self.body[0].names[0]} の上三角部分を1行ずつ、{self.count} - 1 個から1個まで読みます"
+        if self.lower_triangle:
+            return f"{self.body[0].names[0]} の対角を含む下三角部分を1行ずつ、1個から{self.count}個まで読みます"
         return f"{self.count}回繰り返します。" + "、".join(r.describe() for r in self.body)
 
 
@@ -239,6 +249,7 @@ class Repeat:
 class Plan:
     reads: tuple[Read | Repeat, ...] = ()
     reason: str = ""
+    review: tuple[str, ...] = ()
 
     @property
     def status(self) -> str:
@@ -250,19 +261,21 @@ class Plan:
 
     @property
     def automatic(self) -> bool:
-        return self.status == "full" and not any(isinstance(r, Read) and r.literal for r in self.reads)
+        return self.status == "full" and not self.review and not any(
+            isinstance(r, Read) and r.literal for r in self.reads)
 
     def referenced_code(self, revision: str) -> str:
-        """Keep the exact generator source visible in Kuma and its archived C++ source."""
+        """Distinguish unpublished practice extensions from the pinned reader."""
         if not self.reads:
             return ""
         if not re.fullmatch("[0-9a-f]{40}", revision):
             raise ValueError("入力生成器の公開コミットを確認できません")
-        return self.code + f"// Input: https://github.com/facedolid/kuma-converter/blob/{revision}/kuma_input.py\n"
+        label = "local practice candidate, base " if self.review else ""
+        return self.code + f"// Input: {label}https://github.com/facedolid/kuma-converter/blob/{revision}/kuma_input.py\n"
 
     def preview(self) -> dict:
         return dict(status=self.status, reason=self.reason, code=self.code,
-                    rows=[row.describe() for row in self.reads])
+                    rows=[*self.review, *(row.describe() for row in self.reads)])
 
 
 class _Sections(_StatementSectionParser):
@@ -429,7 +442,7 @@ def _size(expr, counts, bounds):
     return name
 
 
-def _facts(lines: list[str]):
+def _facts(lines: list[str], review=False):
     """Collect positive type statements, without inferring a type from a name."""
     facts, widths = {}, {}
     all_int = numeric_int = False
@@ -449,6 +462,18 @@ def _facts(lines: list[str]):
         text = re.sub(r"\s+", "", norm).replace("，", ",")
         text = re.sub(r"[(（]1<=?[ijk]<=?[A-Za-z](?:-1)?(?:,1<=?[ijk]<=?[A-Za-z])?[)）]$", "", text)
         text = re.sub(r"([A-Za-z])\[i\]\[j\]", r"\1_i,j", text)
+        if review:
+            text = text.replace("入力値は", "入力は").replace("および", ",")
+            text = text.replace("入力に含まれる数値は", "入力される数値は")
+            text = re.sub(r"\(1<=?[ijk]<=?\d{1,6}(?:,1<=?[ijk]<=?\d{1,6})?\)$", "", text)
+            enum = re.fullmatch(r"(.+?)in\\lbrace(-?[0-9]+(?:,-?[0-9]+)+)\\rbrace", text)
+            if enum:
+                for key in _subjects(enum[1]):
+                    mark(key, "ll")
+                continue
+            ordered = re.fullmatch(r"[0-9]+<([A-Za-z])_1<\1_2<\\(?:ldots|cdots|dots)<\1_[A-Z]<=?[0-9^*]+", text)
+            if ordered:
+                numeric.add(ordered[1] + "_i")
         if re.fullmatch(rf"(?:入力(?:される値|で与えられる値)?|与えられる入力)は{_ALL}は?整数(?:である)?", text) or re.fullmatch(
                 r"All (?:input values|values in (?:the )?input) are integers\.?", norm, re.I):
             all_int = True
@@ -473,6 +498,18 @@ def _facts(lines: list[str]):
             elif re.fullmatch(rf"(?:{_ALL}|いずれも|ともに|共に)?(?:正の?|非負の|負の|.{{1,60}}(?:以上|以下|未満)の(?:相異なる)?|[0-9A-Za-z<>=^*+-]+を満たす)?(?:整数|偶数|奇数)(?:である)?", predicate):
                 for key in names:
                     mark(key, "ll")
+            elif review and re.fullmatch(r"(?:素数|[0-9^*]+以下の正整数|.{1,60}の長さ以下の正の整数)(?:である)?", predicate):
+                for key in names:
+                    mark(key, "ll")
+            elif review and re.fullmatch(r"以下の各条件を満たす文字列長さ[1-9]\d*以上[1-9]\d*以下", predicate):
+                for key in names:
+                    mark(key, "str")
+            elif review and re.fullmatch(r"\(1,2,\\(?:ldots|cdots|dots),[A-Z]\)の順列(?:である)?", predicate):
+                for key in names:
+                    mark(key + "_i", "ll")
+            elif review and re.fullmatch(r"[.#A-Za-z<>^](?:,[.#A-Za-z<>^])+のいずれか(?:である)?", predicate):
+                for key in names:
+                    mark(key, "char")
             elif re.fullmatch(r"(?:正の|非負の|長さ.{1,20}の)?整数列(?:である)?", predicate):
                 for key in names:
                     mark(key + "_i", "ll")
@@ -552,7 +589,7 @@ def _horizontal(line: str):
     return name, row if col else None, width, packed
 
 
-def _group(lines: list[str], pos: int):
+def _group(lines: list[str], pos: int, review=False):
     """Return names, rank, dimensions, vertical, packed, next physical row."""
     line = lines[pos]
     words = line.split()
@@ -566,6 +603,10 @@ def _group(lines: list[str], pos: int):
         return tuple(words), 0, (), False, False, pos + 1
     if (len(words) == 3 and re.fullmatch(_NAME, words[0]) and re.fullmatch(r"[A-Za-z]_1", words[1])
             and words[2] == words[1][0] + "_2"):
+        return tuple(words), 0, (), False, False, pos + 1
+    if (review and 4 <= len(words) <= 8 and re.fullmatch(_NAME, words[0])
+            and re.fullmatch(r"[A-Za-z]_1", words[1])
+            and words[1:] == [f"{words[1][0]}_{i}" for i in range(1, len(words))]):
         return tuple(words), 0, (), False, False, pos + 1
     first = _horizontal(line)
     if first and first[1] is None:
@@ -586,7 +627,8 @@ def _group(lines: list[str], pos: int):
         return None
 
     begin = record(line)
-    if not begin or begin[1] not in (("0", "1") if first else ("1",)):
+    starts = ("0", "1") if first else ("1", "2") if review else ("1",)
+    if not begin or begin[1] not in starts:
         return None
     names, start = begin
     end = pos + 1
@@ -597,7 +639,7 @@ def _group(lines: list[str], pos: int):
         if not last or last[0] != names or (last[1].isdigit() and int(last[1]) <= end - pos):
             return None
         count = _extent(start, last[1])
-        if not count or (start == "0" and end - pos < 2):
+        if not count or (start != "1" and end - pos < 2):
             return None
         end += 2
     elif end - pos >= 2 and start == "1":
@@ -609,7 +651,7 @@ def _group(lines: list[str], pos: int):
     return names, 1, (count,), True, False, end
 
 
-def _ragged(lines, pos):
+def _ragged(lines, pos, review=False):
     """A repeated record ends in a vector sized by one of its own columns."""
     if pos + 4 > len(lines):
         return None
@@ -631,26 +673,38 @@ def _ragged(lines, pos):
     if not re.fullmatch(r"[A-Za-z]_1,1", tail) or not re.fullmatch(r"[A-Za-z]_[A-Za-z]", last):
         return None
     name, bound = tail[0], last[2]
+    second = f" {name}_1,2" in (lines[pos] if inline else lines[pos + 1])
+    if not second and not review:
+        return None
+    width = lines[pos + span - 1].rsplit(",", 1)[-1]
+    fixed = width if review and re.fullmatch("[A-Za-z]", width) else ""
     def record(i):
         start = " ".join(f"{key}_{i}" for key in head)
-        seq = f"{name}_{i},1 {name}_{i},2 ... {name}_{i},{head[-1]}_{i}"
+        last_col = fixed or f"{head[-1]}_{i}"
+        seq = f"{name}_{i},1" + (f" {name}_{i},2" if second else "") + f" ... {name}_{i},{last_col}"
         return [start + " " + seq] if inline else [start, seq]
     if (len(set(head + [name])) != len(head) + 1 or
             lines[pos:end] != record("1") + record("2") + [lines[pos + 2 * span]] + record(bound)):
         return None
-    return tuple(head), name, bound, inline, end
+    return tuple(head), name, bound, inline, end, fixed
 
 
-def _triangle(lines, pos):
-    """The four lines identify the strict upper triangle, excluding the diagonal."""
+def _triangle(lines, pos, review=False):
+    """Match every anchor including the diagonal convention and the final subscript."""
     if pos + 4 > len(lines):
         return None
+    if review:
+        start = re.fullmatch(r"([A-Za-z])_1,1", lines[pos])
+        end = re.fullmatch(r"([A-Za-z])_([A-Za-z]),1 \1_\2,2 \.\.\. \1_\2,\2", lines[pos + 3])
+        if (start and end and start[1] == end[1] and lines[pos + 2] in (":", "...")
+                and lines[pos + 1] == f"{end[1]}_2,1 {end[1]}_2,2"):
+            return end[1], end[2], True
     last = re.fullmatch(r"([A-Za-z])_([A-Za-z])-1,\2", lines[pos + 3])
     if not last:
         return None
     a, n = last.groups()
     if lines[pos:pos + 3] == [f"{a}_1,2 {a}_1,3 ... {a}_1,{n}", f"{a}_2,3 ... {a}_2,{n}", ":"]:
-        return a, n
+        return a, n, False
     return None
 
 
@@ -692,12 +746,12 @@ def _repeat_header(lines, prose):
     return None
 
 
-def _evidence(lines, widths):
+def _evidence(lines, widths, review=False):
     """An explicit row count or string length is integral. A range alone isn't."""
     sizes = set()
     pos = 0
     while pos < len(lines):
-        group = _group(lines, pos)
+        group = _group(lines, pos, review)
         if not group:
             break
         names, rank, dims, _, _, pos = group
@@ -709,16 +763,48 @@ def _evidence(lines, widths):
 
 
 class _Layout:
-    def __init__(self, constraints, limits, bounds):
-        self.all_int, self.facts, self.widths = _facts(constraints)
+    def __init__(self, constraints, limits, bounds, review=False):
+        self.all_int, self.facts, self.widths = _facts(constraints, review)
         self.limits = limits
         self.bounds = bounds
         self.literals = {}
+        self.review = review
+        self.notes = []
+        self.binary = set()
 
-    def types(self, fields, rank, packed=False):
+    def candidate(self, name, rank, known):
+        """Try a single reviewable interpretation. Never infer from sample values."""
+        key = name + ("", "_i", "_i,j")[rank]
+        if not re.fullmatch("[A-Za-z]", name):
+            return known
+        if known == {"ll", "str"} and self.all_int and rank == 0 and self.facts.get((name, 0)) == {"str"}:
+            if any(re.fullmatch(rf"{name}は0(?:と|,)1(?:のみ)?からなる長さ[A-Za-z]の文字列(?:である)?", c)
+                   for c in self.limits):
+                self.notes.append(f"{name} は整数指定と文字列指定が重なります。先頭の0を保つ文字列として読みます")
+                self.binary.add(name)
+                return {"str"}
+        if known or key not in self.bounds:
+            return known
+        lo, hi = self.bounds[key]
+        # An explicit integer endpoint on each side, or a named upper bound.
+        # Do not treat a bare name, a fraction or an arbitrary inequality as a type.
+        named = any(re.fullmatch(rf"[0-9]+<=?{_FACT}(?:,{_FACT})*<=?[A-Za-z]", c)
+                    and key in _subjects(re.split(r"<=?", c)[1]) for c in self.limits)
+        cardinal = rank == 0 and any(re.search(rf"(?<![A-Za-z_]){name}個(?:以上|以下|の)", c)
+                                     for c in self.limits)
+        summed = rank == 1 and lo is not None and lo >= 0 and any(
+            re.fullmatch(rf"(?:\\displaystyle)?\\sum_i=1\^[A-Za-z]{key}<=?[0-9^*]+", c) for c in self.limits)
+        if lo is None or (hi is None and not (named or cardinal or summed)) or (hi is not None and hi < lo):
+            return known
+        self.notes.append(f"{key} の型は未指定です。整数として読めるか確認してください")
+        return {"ll"}
+
+    def types(self, fields, rank, packed=False, *, row_vector=False):
         result = []
         for name in fields:
             known = self.facts.get((name, rank), set()) | ({"ll"} if self.all_int else set())
+            if self.review and not packed:
+                known = self.candidate(name, rank, known)
             if len(known) != 1 or not known <= {"ll", "str", "char"}:
                 if not known and (name if rank == 0 else name + "_i") in self.bounds:
                     raise ValueError(f"{name} は数値の範囲だけでは型を確定できません")
@@ -727,7 +813,7 @@ class _Layout:
             kind = next(iter(known))
             if packed and kind != "char":
                 raise ValueError(f"{name} の各マスが1文字か確認できません")
-            if rank == 2 and not packed and kind != "ll":
+            if rank == 2 and not packed and kind != "ll" and not (self.review and row_vector):
                 raise ValueError("行列の型を確定できません")
             if kind == "str":
                 lengths = [rf"\|{name}\|", *self.widths.get(name, ())]
@@ -779,27 +865,28 @@ class _Layout:
                 yield Read(fields, self.types(fields, 1), (size(key + "-1"),), True)
                 pos += 4
                 continue
-            triangle = _triangle(lines, pos)
+            triangle = _triangle(lines, pos, self.review)
             if triangle:
-                name, bound = triangle
+                name, bound, lower = triangle
                 fresh((name,))
-                size(bound + "-1")
-                yield Repeat(bound, (Read((name,), self.types((name,), 2), (bound + " - row_index",)),),
-                             triangle=True)
+                size(bound if lower else bound + "-1")
+                width = "row_index + 1" if lower else bound + " - row_index"
+                yield Repeat(bound, (Read((name,), self.types((name,), 2), (width,)),),
+                             triangle=not lower, lower_triangle=lower)
                 pos += 4
                 continue
-            ragged = _ragged(lines, pos)
+            ragged = _ragged(lines, pos, self.review)
             if ragged:
-                head, name, bound, inline, pos = ragged
+                head, name, bound, inline, pos, fixed = ragged
                 if names.intersection((*head, name)):
                     raise ValueError("可変長の行と外側で変数名が重複しています")
                 prefix = Read(head, self.types(head, 1))
-                if prefix.types[-1] != "ll" or not _in_range(head[-1] + "_i", self.bounds):
+                if not fixed and (prefix.types[-1] != "ll" or not _in_range(head[-1] + "_i", self.bounds)):
                     raise ValueError("行ごとの要素数を確認できません")
-                values = Read((name,), self.types((name,), 2), (head[-1],))
+                values = Read((name,), self.types((name,), 2, row_vector=True), (size(fixed) if fixed else head[-1],))
                 yield Repeat(size(bound), (prefix, values), inline=inline)
                 continue
-            parsed = _group(lines, pos)
+            parsed = _group(lines, pos, self.review)
             if not parsed:
                 raise ValueError(f"入力形式の {pos+1} 行目以降は未対応です")
             fields, rank, dims, vertical, packed, pos = parsed
@@ -816,7 +903,10 @@ class _Layout:
                     width = length
             if rank == 0:
                 counts.update(name for name, kind in zip(fields, kinds) if kind == "ll")
-            yield Read(fields, kinds, sizes[:1] if packed else sizes, vertical, width)
+            binary = self.binary.intersection(fields)
+            if binary and (len(fields) != 1 or not width):
+                raise ValueError("0と1の文字列の長さを確認できません")
+            yield Read(fields, kinds, sizes[:1] if packed else sizes, vertical, width, binary=bool(binary))
 
     def queries(self, formats, count, constraints, names, prose):
         if not 1 <= len(formats) <= 8 or any(len(block) != 1 for block in formats):
@@ -839,17 +929,29 @@ class _Layout:
                 m = re.fullmatch(rf"(?:全て|すべて)の(?:{i}種類目の)?クエリについて,(.+)", line.rstrip("。"))
                 if m:
                     scoped.append(m[1].split("であり,")[0])
-            layout = _Layout(scoped, self.limits, self.bounds)
+                if self.review and line.startswith(f"{i}種類目のクエリにおいて"):
+                    scoped.append(line.removeprefix(f"{i}種類目のクエリにおいて").removeprefix(","))
+            # Numeric ranges outside this variant cannot establish the type of its fields.
+            layout = _Layout(scoped, self.limits, {}, self.review)
             kinds = tuple(layout.types((w[0],), int(w.endswith("_i")))[0] for w in words)
+            self.notes.extend(layout.notes)
             if len(formats) == 1:
                 if not fields:
                     raise ValueError("クエリの項目がありません")
                 return Read(fields, kinds, (count,), True)
-            variants.append((str(i), Read(fields, kinds) if fields else None))
+            choices = ""
+            if self.review and kinds == ("char",):
+                options = {m[1].replace(",", "") for line in scoped
+                           if (m := re.fullmatch(rf"{words[0]}は([A-Za-z](?:,[A-Za-z])+)のいずれか(?:である)?",
+                                                 normalize_math(line).replace(" ", "").rstrip("。")))}
+                if len(options) > 1:
+                    raise ValueError("クエリの文字候補が一致しません")
+                choices = next(iter(options), "")
+            variants.append((str(i), Read(fields, kinds, choices=choices) if fields else None))
         return Repeat(count, variants=tuple(variants))
 
 
-def infer(page: str) -> Plan:
+def infer(page: str, *, review: bool = False) -> Plan:
     """Use the tagged input/constraint blocks exclusively. Examples are vetoes only."""
     if len(page) > 2_000_000:
         return Plan(reason="ページが大きすぎます")
@@ -874,6 +976,12 @@ def infer(page: str) -> Plan:
         return Plan(reason="入力形式が空です")
     lines, *rest = formats
     limits = [normalize_math(c).replace(" ", "").rstrip("。") for c in constraints]
+    if review:
+        for block in formats:
+            for i, line in enumerate(block):
+                # A pair of adjacent cells establishes that the row is packed.
+                if re.fullmatch(r"([A-Za-z])_([A-Za-z0-9]+),1\1_\2,2 *\.\.\. *\1_\2,[A-Za-z]", line):
+                    block[i] = line.replace(" ", "")
     # Keep unrepresentable numeric tokens as text only for standalone scalar
     # rows, with an explicit declaration and confirmation. Never use them as sizes.
     scalars = set(lines) if not rest and all(re.fullmatch("[A-Za-z]", x) for x in lines) else set()
@@ -885,7 +993,13 @@ def infer(page: str) -> Plan:
         elif _too_large(c, 2**63 - 1) or re.search(r"\^\{|\d+\^\d+\^|(?:\d{3,}|[2-9]\d|19)桁", c):
             return Plan(reason="整数の範囲を確認できません")
     bounds = _bounds(limits)
-    layout = _Layout(constraints, limits, bounds)
+    layout = _Layout(constraints, limits, bounds, review)
+    if review and len(lines) == 1 and scalars and not layout.all_int:
+        name = lines[0]
+        if not layout.facts.get((name, 0)) and any(
+                re.fullmatch(rf"{name}は.{{1,96}}(?:名である|ハンドルネームのいずれかと等しい)", c)
+                for c in limits):
+            return Plan((Read((name,), ("line",)),), review=("確認が必要な候補です。名称を1行の文字列として読みます",))
     for name in scalars:
         kinds = layout.facts.get((name, 0))
         if name in large and kinds == {"ll"}:
@@ -898,14 +1012,14 @@ def infer(page: str) -> Plan:
     end, kind, bound = header or (len(lines), "", "")
     # An explicit number of indexed rows or the exact length of a string
     # denotes a count. Bare upper/lower bounds cannot establish integral type.
-    evidence = _evidence(lines[:end], layout.widths)
+    evidence = _evidence(lines[:end], layout.widths, review)
     if kind:
         evidence.add(bound)
     if kind == "case" and len(rest) == 1:
-        evidence.update(_evidence(rest[0], layout.widths))
+        evidence.update(_evidence(rest[0], layout.widths, review))
     for name in evidence:
         lower = bounds.get(name, (None, None))[0]
-        if lower is not None and lower >= 0:
+        if (lower is not None and lower >= 0) or (review and lower is None and name in bounds):
             layout.facts.setdefault((name, 0), set()).add("ll")
     reads, names, counts = [], set(), set()
     try:
@@ -928,7 +1042,8 @@ def infer(page: str) -> Plan:
                 reads.append(layout.queries(rest, size, constraints, names, prose))
     except ValueError as exc:
         return Plan(tuple(reads), str(exc))
-    return Plan(tuple(reads))
+    notes = ("確認が必要な入力候補です", *layout.notes) if review else ()
+    return Plan(tuple(reads), review=notes)
 
 
 def _dimension(expr, counts):
@@ -949,6 +1064,8 @@ def matches(plan: Plan, sample: str) -> bool:
     """Check physical rows, nested scopes and exact stopping position, with bounded work."""
     if not plan.reads or len(sample) > 131072:
         return False
+    if isinstance(plan.reads[0], Read) and plan.reads[0].types == ("line",):
+        return len(plan.reads) == 1 and len(sample.splitlines()) == 1 and bool(sample.strip())
     lines = iter(line.split() for line in sample.splitlines() if line.strip())
     counts = {}
 
@@ -972,9 +1089,13 @@ def matches(plan: Plan, sample: str) -> bool:
                 if kind == "ll":
                     if not re.fullmatch(r"-?[0-9]{1,19}", value) or not -(2**63) <= int(value) < 2**63:
                         return False
+                    if plan.review and str(int(value)) != value:
+                        return False
                     if not row.size:
                         scope[row.names[i]] = int(value)
-                elif kind == "char" and len(value) != 1:
+                elif kind == "char" and (len(value) != 1 or (row.choices and value not in row.choices)):
+                    return False
+                elif row.binary and not re.fullmatch("[01]+", value):
                     return False
                 elif row.literal == "巨大な整数":
                     if not re.fullmatch("[1-9][0-9]*", value):
@@ -998,7 +1119,7 @@ def matches(plan: Plan, sample: str) -> bool:
             variants = dict(row.variants)
             for index in range(int(row.triangle), n):
                 local = counts.copy()
-                if row.triangle:
+                if row.triangle or row.lower_triangle:
                     local["row_index"] = index
                 if variants:
                     tag, *fields = next(lines)
@@ -1034,18 +1155,23 @@ def ended(page: str, url: str) -> bool:
         return False
 
 
-def checked(page: str, inputs: list[str]) -> Plan:
+def checked(page: str, inputs: list[str], *, review: bool = False) -> Plan:
     result = infer(page)
+    if review and result.status != "full" and inputs:
+        candidate = infer(page, review=True)
+        # Never extend a prefix with another partial or change a known read.
+        if candidate.status == "full" and candidate.reads[:len(result.reads)] == result.reads:
+            result = candidate
     if result.reads and (not inputs or not all(matches(result, s) for s in inputs)):
         return Plan(reason="入力例と一致することを確認できません")
     return result
 
 
-def practice(page: str, slug: str, task: str, inputs: list[str]) -> Plan:
+def practice(page: str, slug: str, task: str, inputs: list[str], *, review: bool = False) -> Plan:
     """Public entry point for init, Zed and Mobile. Fail closed on time/task ambiguity."""
     if not re.fullmatch(r"(abc|agc|arc)[0-9]{1,5}", slug) or not re.fullmatch(r"[a-z0-9_]{1,64}", task):
         return Plan(reason="練習用の ABC・ARC・AGC に限ります")
     url = f"https://atcoder.jp/contests/{slug}/tasks/{task}"
     if page.count('id="task-statement"') != 1 or not ended(page, url):
         return Plan(reason="終了を確認できた公式の過去問だけで使えます")
-    return checked(page, inputs)
+    return checked(page, inputs, review=review)

@@ -12,6 +12,56 @@ from .power import CPP_POWER
 
 CPP_RUNTIME: str = '#include "kuma.hpp"\n'
 
+CPP_FIND_SUBGRID: str = r"""
+namespace kuma_rt {
+template<class Row>
+std::pair<int, int> checked_find_subgrid(const std::vector<Row>& board, const std::vector<Row>& pattern) {
+    const auto width = [](const auto& rows) {
+        const auto w = rows.empty() ? std::size_t{0} : rows.front().size();
+        for (const auto& row : rows)
+            if (row.size() != w)
+                throw std::invalid_argument("find_subgrid: rows must have equal length");
+        return w;
+    };
+    const auto H = board.size(), W = width(board);
+    const auto h = pattern.size(), w = width(pattern);
+    if (!h || !w || h > H || w > W) return {-1, -1};
+    const auto limit = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    if (H > limit || W > limit)
+        throw std::length_error("find_subgrid: coordinates must fit i32");
+    for (std::size_t i = 0; i <= H - h; ++i) {
+        for (std::size_t j = 0; j <= W - w; ++j) {
+            std::size_t r = 0;
+            while (r < h && std::equal(pattern[r].begin(), pattern[r].end(), board[i + r].begin() + j))
+                ++r;
+            if (r == h) return {static_cast<int>(i), static_cast<int>(j)};
+        }
+    }
+    return {-1, -1};
+}
+}
+"""
+
+CPP_EXPAND_AT: str = r"""
+namespace kuma_rt {
+template<class C, class I, class Pred>
+long long checked_expand_at(const C& seq, I center, Pred&& pred) {
+    // Also rejects negative indices and wide integers before narrowing to size_t.
+    if (static_cast<unsigned __int128>(center) >= seq.size()) return 0;
+    std::size_t left = static_cast<std::size_t>(center), right = left + 1;
+    long long count = 0;
+    while (left && right < seq.size()) {
+        // Bind real values even when indexing vector<bool>.
+        const typename C::value_type& a = seq[--left];
+        const typename C::value_type& b = seq[right++];
+        if (!std::invoke(pred, a, b)) break;
+        ++count;
+    }
+    return count;
+}
+}
+"""
+
 CPP_GRID_BFS_DIST_IF: str = r"""
 namespace kuma_rt {
 template<class Grid, class Starts, class CanMove, class Dirs>
@@ -1253,6 +1303,8 @@ class RuntimeFeature(Enum):
     WIDE_DIJKSTRA = auto()
     WIDE_RANGE_ADD = auto()
     WIDE_FENWICK = auto()
+    FIND_SUBGRID = auto()
+    EXPAND_AT = auto()
     GRID_DISTANCE = auto()
     AXIS_SUM = auto()
     AXIS_EXTREME = auto()
@@ -1405,6 +1457,8 @@ _FEATURES = {
     RuntimeFeature.WIDE_DIJKSTRA: (CPP_WIDE_DIJKSTRA, (RuntimeFeature.WIDE_INTEGER_SUM,)),
     RuntimeFeature.WIDE_RANGE_ADD: (CPP_WIDE_RANGE_ADD, (RuntimeFeature.WIDE_INTEGER_SUM,)),
     RuntimeFeature.WIDE_FENWICK: (CPP_WIDE_FENWICK, (RuntimeFeature.WIDE_INTEGER_SUM,)),
+    RuntimeFeature.FIND_SUBGRID: (CPP_FIND_SUBGRID, ()),
+    RuntimeFeature.EXPAND_AT: (CPP_EXPAND_AT, ()),
     RuntimeFeature.GRID_DISTANCE: (CPP_GRID_BFS_DIST_IF, ()),
     RuntimeFeature.AXIS_SUM: (CPP_AXIS_SUM, ()),
     RuntimeFeature.AXIS_EXTREME: (CPP_AXIS_EXTREME, ()),

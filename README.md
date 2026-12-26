@@ -34,7 +34,7 @@ def input_preview(html, contest, task, examples, revision):
 
 ## v2 で変換する
 
-Python 3.10 以降を使います。[公開ヘッダ](https://github.com/facedolid/atcoder-headers/tree/8de134a1a846affad8838b07db94d087a733cb90) と [AtCoder Library](https://github.com/atcoder/ac-library/tree/864245a00b00dd008d1abfdc239618fdb7d139da) の指定版を展開してから、両方のパスを渡します。変換器が内容を照合し、必要なコードを選んで出力します。
+Python 3.10 以降を使います。[公開ヘッダ](https://github.com/facedolid/atcoder-headers/tree/c67e599b072d8fe73760ddbf5494249c0288b505) と [AtCoder Library](https://github.com/atcoder/ac-library/tree/864245a00b00dd008d1abfdc239618fdb7d139da) の指定版を展開してから、両方のパスを渡します。変換器が内容を照合し、必要なコードを選んで出力します。
 
 ```sh
 python3 convert.py example.kuma --headers atcoder-headers/include --acl ac-library -o example.cpp

@@ -157,6 +157,7 @@ class View:
     print_kinds: frozenset[str] = frozenset()
     stream_ops: set[str] = field(default_factory=set)
     rolling_windows: bool = False
+    used_sequence_refinements: bool = False
 
     @property
     def standard_headers(self):
@@ -336,6 +337,12 @@ def boundary_error(source, error):
                 or candidate.text == 'int' and tokens[index + 1].text == 'main'):
             token = candidate
             break
+    if (token is not None and token.text == 'int'
+            and [t.text for t in tokens[index + 1:index + 5]] == ['main', '(', ')', '{']
+            and any(t.text == ':=' for t in tokens[index + 5:])):
+        return KumaError('C++の宣言や式は範囲を明示してください', token, code='KUMA_V2_CPP',
+                         hint='Kumaでは main を自動生成します。int main() { を main: に替え、対応する } を外して'
+                              '中のKuma文を1段字下げしてください。C++の文は cpp { ... } に書きます。')
     return KumaError('C++の宣言や式は範囲を明示してください', token, code='KUMA_V2_CPP',
                      hint='型・関数は cpp global { ... }、文は cpp { ... }、式は cpp<T>{...} に書きます。'
                           'Kumaの実行文は行頭か main: の中に置けます。')

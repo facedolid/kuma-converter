@@ -186,11 +186,29 @@ invalid_argument out_of_range overflow_error logic_error length_error runtime_er
 """.split())
 
 
-def bind(generated, libraries, supplied, headers, entry, declarations, select, quote, *, native=(), shared=()):
+def _point_fenwick(code, data, declarations):
+    # The checked integer tree names both alternatives in conditional_t.
+    # A forward declaration suffices for the uninstantiated range tree. Leave
+    # unknown template arguments, wide specializations and overloads intact.
+    rest, count = re.subn(
+        r'\b(?:CheckedFenwick32<false>|CheckedFenwickInteger<(?:long long|unsigned int|unsigned long long), false>)',
+        '', code_mask(code))
+    if not count or re.search(r'\b(?:CheckedFenwickInteger|CheckedFenwick32|RangeFenwick|'
+                              r'FenwickIndexProduct|checked_fenwick_set)\b', rest):
+        return data
+    return ''.join('template <class T>\nclass RangeFenwick;\n' if names == {'RangeFenwick'} else text
+                   for names, _, text in declarations(data)).encode()
+
+
+def bind(generated, libraries, supplied, headers, entry, declarations, select, quote, *, native=(), shared=(),
+         checked_only=False):
     """Link private algorithm definitions and their exact arithmetic dependencies."""
     narrowed = _narrow(generated, libraries)
     if narrowed is None:
         return None
+    if checked_only and libraries == {'ac_fenwick.hpp'}:
+        data = _point_fenwick(narrowed, headers['ac_fenwick.hpp'], declarations)
+        headers = {**headers, 'ac_fenwick.hpp': data}
     if 'ac_range.hpp' in quote.findall(narrowed):
         # Select declarations from the two sections owned by this header.
         # Keep independent trees, imos and subsequences in their split files.
@@ -288,7 +306,14 @@ def bind(generated, libraries, supplied, headers, entry, declarations, select, q
         del selected[name]
         for parent in linked:
             linked[parent] = linked[parent].replace(f'#include "{name}"\n', includes)
-    symbols = set(re.findall(r'\b\w+\b', code_mask(''.join(linked.values()))))
+    provider_code = code_mask(''.join(linked.values()))
+    symbols = set(re.findall(r'\b\w+\b', provider_code))
+    if checked_only and 'set' in symbols:
+        # Only discount the known tree member declarations and calls. A
+        # deduced std::set(first, last) still requires the container header.
+        rest = re.sub(r'(?:\bvoid\s+|\.)set\(|(?<![\w:])set\(index, value\);', '', provider_code)
+        if not re.search(r'\bset\b', rest):
+            symbols.remove('set')
     aliases = {'ll': 'long long', 'ull': 'unsigned long long', 'i128': '__int128',
                'u128': 'unsigned __int128', 'vi': 'vector<int>', 'vb': 'vector<bool>',
                'vll': 'vector<long long>', 'ld': 'long double', 'pii': 'pair<int, int>',
