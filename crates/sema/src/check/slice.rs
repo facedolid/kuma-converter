@@ -22,7 +22,7 @@ fn copy_type(source: &Type) -> Result<Option<Type>> {
         "range" | "array" | "enumerate_view" | "zip_view" | "product_view" | "window_row" => {
             Type::new("vec", vec![source.iter_element()?])
         }
-        "SortedList" => return Err(unsupported("SortedList slice")),
+        "SortedList" => Type::new("vec", vec![source.loop_element()?]),
         _ => return Ok(None),
     }))
 }
@@ -33,6 +33,11 @@ fn copy_helper(scope: &mut Scope, source: &Type, result: &Type, signed: bool) ->
     effects.non_core_slice |= !(signed && *source == Type::new("vec", vec![Type::named("i64")]));
     effects.add("SLICE_BOUNDS");
     match source.name.as_str() {
+        "SortedList" => {
+            effects.add("SORTED_LIST");
+            effects.add("SORTED_LIST_SLICE");
+            Ok("sorted_list_slice".into())
+        }
         "range" => {
             effects.add("INTEGER_RANGE");
             effects.add("RANGE_SLICE");

@@ -14,7 +14,14 @@ pub struct Expr<'a> {
 #[derive(Debug)]
 pub struct Resolved(pub(crate) Box<crate::value::Value>);
 
-/// A vector comprehension retains clause order and the keyword locations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Collection {
+    Vector,
+    Set,
+    Dict,
+}
+
+/// A comprehension retains clause order and the keyword locations.
 /// Each source is checked before introducing its pattern.
 #[derive(Debug)]
 pub enum Clause<'a> {
@@ -37,14 +44,29 @@ pub enum ExprKind<'a> {
     },
     Interpolated(crate::literal::Interpolation<'a>),
     Name(&'a str),
+    AclVectorList,
+    Acl {
+        name: &'a str,
+        types: Vec<&'a str>,
+    },
+    StandardInit {
+        ty: &'a str,
+        braced: bool,
+    },
     Standard(&'a str),
+    StandardTemplate {
+        name: &'a str,
+        types: Vec<&'a str>,
+    },
     /// Invocation of a computed value. The first operand is the callee.
     Invoke {
         named: bool,
     },
-    DirectInit,
-    /// A braced vector declaration lists elements, unlike the counted constructor.
-    VectorList,
+    /// Preserve the delimiter until the expected type is known, including
+    /// direct initializers nested in records or other containers.
+    DirectInit {
+        braced: bool,
+    },
     DefaultInit,
     Native(Option<&'a str>),
     /// Original argument spellings, in source order, for the LOCAL diagnostic.
@@ -74,6 +96,7 @@ pub enum ExprKind<'a> {
     SpreadElement,
     SpreadEntry,
     Comprehension {
+        collection: Collection,
         clauses: Vec<Clause<'a>>,
     },
     Tuple,
@@ -148,7 +171,7 @@ impl<'a> Expr<'a> {
         fn append<'a>(pattern: &Pattern<'a>, names: &mut Vec<&'a str>) {
             match pattern {
                 Pattern::Name(name, _) => names.push(name),
-                Pattern::Tuple(fields, _) => {
+                Pattern::Tuple(fields, _) | Pattern::Unpack(fields, _, _) => {
                     for field in fields {
                         append(field, names);
                     }
@@ -227,10 +250,13 @@ impl<'a> Expr<'a> {
                 | ExprKind::Native(_)
                 | ExprKind::Trace(_)
                 | ExprKind::Invoke { .. }
-                | ExprKind::DirectInit
-                | ExprKind::VectorList
+                | ExprKind::DirectInit { .. }
                 | ExprKind::DefaultInit
+                | ExprKind::Acl { .. }
+                | ExprKind::AclVectorList
+                | ExprKind::StandardInit { .. }
                 | ExprKind::Standard(_)
+                | ExprKind::StandardTemplate { .. }
                 | ExprKind::Call { .. }
                 | ExprKind::KeywordCall { .. }
                 | ExprKind::TypedOptions { .. }
@@ -287,6 +313,8 @@ pub enum StatementKind<'a> {
     },
     /// Multiple declarations with a shared type, in the surrounding scope.
     DeclareGroup(Vec<Statement<'a>>),
+    /// Independently typed initializers share only the control statement's scope.
+    ControlInitializers(Vec<Statement<'a>>),
     Declare {
         names: Vec<&'a str>,
         annotation: Option<&'a str>,

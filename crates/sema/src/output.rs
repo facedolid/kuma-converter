@@ -85,6 +85,8 @@ fn check_output(ty: &Type, debug: bool, alias: bool) -> Result<(), Diagnostic> {
         "mint1000000007",
         "modint",
         "dynamic_modint",
+        "atcoder::modint",
+        "atcoder::dynamic_modint",
     ] {
         if ty.name != "prefix2d" && contains(ty, mint) {
             return Err(Diagnostic::new(format!(
@@ -378,11 +380,51 @@ fn imos_snapshot(scope: &mut Scope, value: Value, debug: bool) -> Result<Value, 
 
 /// Summaries use const queries. A traced checked container is not copied.
 pub(crate) fn summary(scope: &mut Scope, value: Value, debug: bool) -> Result<Value, Diagnostic> {
+    if value.ty.name.starts_with("geo:")
+        || (value.ty.name == "vec"
+            && value
+                .ty
+                .args
+                .first()
+                .is_some_and(|t| t.name.starts_with("geo:")))
+    {
+        return crate::check::geometry::output(scope, value);
+    }
     if matches!(value.ty.name.as_str(), "imos" | "imos2d") {
         return imos_snapshot(scope, value, debug);
     }
     let numeric = value.ty.args.first().is_none_or(Type::is_numeric);
+    let element = value.ty.args.first();
+    let integer = element.is_none_or(Type::is_integer);
+    // Read only the const size query. In particular, trace must never copy a
+    // queue or run the user's aggregation callback outside LOCAL.
+    let size = match value.ty.name.as_str() {
+        "sliding_window_aggregation" if integer => {
+            Some(("SlidingWindowAggregation", ".checked_range()"))
+        }
+        "sparse_table" if integer => Some(("SparseTable", ".checked_range()")),
+        "wavelet_matrix" if integer => Some(("WaveletMatrix", "")),
+        "k_smallest_sum" if numeric => Some(("KSmallestSum", "")),
+        _ => None,
+    };
+    if let Some((name, storage)) = size {
+        return Ok(Value::new(
+            format!(
+                r#"("{name}(size=" + std::to_string(({}){storage}.size()) + ")")"#,
+                value.code
+            ),
+            Type::named("string"),
+        ));
+    }
     let (name, count) = match value.ty.name.as_str() {
+        "range_add_range_sum"
+            if element.is_none_or(|t| matches!(t.name.as_str(), "i32" | "i64")) =>
+        {
+            ("RangeAddRangeSum", false)
+        }
+        "coordinate_compressor" if integer || element.is_some_and(|t| t.name == "string") => {
+            ("CoordinateCompressor", false)
+        }
         "union_find" => ("UnionFind", true),
         "weighted_union_find" if numeric => ("WeightedUnionFind", true),
         "fenwick" if numeric => ("Fenwick", false),
@@ -398,6 +440,89 @@ pub(crate) fn summary(scope: &mut Scope, value: Value, debug: bool) -> Result<Va
         };
         format!("\"{name}(size=\" + std::to_string({obj}.size()){extra} + \")\"")
     })
+}
+
+fn drawable(ty: &Type) -> bool {
+    let scalar = |t: &Type| t.is_numeric() || matches!(t.name.as_str(), "bool" | "char");
+    match ty.name.as_str() {
+        "string" | "bitset" => true,
+        "Point" => ty
+            .args
+            .get(1)
+            .is_some_and(|d| matches!(d.name.as_str(), "2" | "3")),
+        "pair" | "tuple" => matches!(ty.args.len(), 2 | 3) && ty.args.iter().all(scalar),
+        "vec" | "array" | "deque" | "list" | "optional" | "queue" | "stack" | "min_heap"
+        | "max_heap" | "set" | "unordered_set" => ty.args.first().is_some_and(drawable),
+        "multiset" | "unordered_multiset" | "dict" | "multimap" | "unordered_map"
+        | "unordered_multimap" => ty.args.iter().all(scalar),
+        _ => scalar(ty),
+    }
+}
+
+/// Leave the entire operation inside LOCAL so submission builds never evaluate
+/// drawing arguments, including input, updates or view materialization.
+pub(crate) fn graphical(
+    scope: &mut Scope,
+    args: &[crate::program::Expr<'_>],
+    mut values: Vec<Value>,
+) -> Result<Value, Diagnostic> {
+    let offset = if values.len() >= 3 && values[..2].iter().all(|v| v.ty.is_integer()) {
+        2
+    } else {
+        0
+    };
+    let graph = matches!(&values[offset..],[item] if item.ty.name == "graph");
+    if graph {
+        scope.effects.add("GRAPHICAL_GRAPH");
+    } else {
+        for (i, value) in values.iter_mut().enumerate().skip(offset) {
+            match value.ty.name.as_str() {
+                "matrix" if value.ty.args.first().is_some_and(drawable) => {
+                    *value=Value::new(format!("({}).values",value.code),Type::new("vec",vec![Type::new("vec",value.ty.args.clone())]));
+                }
+                "range"|"enumerate_view"|"zip_view"|"product_view"|"SortedList"|"window_row" => {
+                    let item=value.ty.loop_element()?;
+                    if !drawable(&item) {
+                        return Err(Diagnostic::new("graphical_print で描画できる要素の列を指定してください").at(args[i].site));
+                    }
+                    let ty=Type::new("vec",vec![item]);
+                    *value=if value.ty.name == "SortedList" {
+                        Value::new(format!("({}).snapshot()",value.code),ty)
+                    } else {
+                        let cpp=ty.cpp().ok_or_else(||unsupported(&ty.name))?;
+                        ordered_with_borrow(scope,std::slice::from_ref(value),ty,true,|ns|format!("([&]() {{ {cpp} output; for (const auto& item : {}) output.emplace_back(item); return output; }}())",ns[0]))?
+                    };
+                }
+                _ if !drawable(&value.ty) => return Err(Diagnostic::new("graphical_print には数値・座標・対応するコレクションかグラフ1個を指定してください").at(args[i].site)),
+                _=>{}
+            }
+        }
+    }
+    scope.effects.add("GRAPHICAL_PRINT");
+    if values.iter().any(|v| contains(&v.ty, "Point")) {
+        scope.effects.add("GRAPHICAL_POINT");
+    }
+    let void = Type::named("void");
+    let draw = ordered_with_borrow(
+        scope,
+        &values,
+        void.clone(),
+        args.iter().all(crate::program::Expr::pure),
+        |names| {
+            let mut bound = names.to_vec();
+            for n in &mut bound[..offset] {
+                *n = format!("static_cast<int>({n})");
+            }
+            if graph {
+                bound[offset].push_str(".native()");
+            }
+            format!("::graphical_print({})", bound.join(", "))
+        },
+    )?;
+    Ok(Value::new(
+        format!("([&]() {{\n#ifdef LOCAL\n{};\n#endif\n}}())", draw.code),
+        void,
+    ))
 }
 
 /// Keep all operand evaluation inside LOCAL, including calls and updates.

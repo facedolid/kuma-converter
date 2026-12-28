@@ -49,6 +49,7 @@ fn number_section(headers: &Headers, code: &str) -> Result<String, String> {
     let modint = code.match_indices("atcoder::").any(|(pos, _)| {
         !code[..pos].ends_with(word)
             && (code[pos..].starts_with("atcoder::static_modint")
+                || code[pos..].starts_with("atcoder::dynamic_modint")
                 || code[pos..].starts_with("atcoder::modint"))
     });
     let dynamic = code.contains("kuma_rt::DynamicModint<");

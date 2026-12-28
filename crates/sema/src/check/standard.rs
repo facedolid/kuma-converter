@@ -1,20 +1,22 @@
-//! Pure v2 standard-library calls over complete, named ranges.
-//! Range endpoints are validated as syntax and never escape as iterators.
-use super::{Checker, Result, dictionary::nested_check};
+//! Explicit standard algorithms keep their C++ spelling and overloads. Whole
+//! sequences are borrowed, never copied. Iterators crossing back into Kuma
+//! are represented by the same checked position as a.begin() and a.end().
+use super::{Checker, Result, dictionary::nested_check, iterator::iterator_type};
 use crate::{
     Diagnostic, Type,
     program::{Expr, ExprKind as E},
     scope::Scope,
-    value::{Value, ordered, ordered_with_borrow, unsupported},
+    value::{Value, ordered_with_borrow, unsupported},
 };
 use std::collections::BTreeSet;
 
-pub(super) struct StandardRange {
-    pub owner: Value,
-    pub element: Type,
-    pub readonly: bool,
-    pub begin: &'static str,
-    pub end: &'static str,
+mod construct;
+mod values;
+
+fn invalid(message: impl Into<String>) -> Diagnostic {
+    Diagnostic::new(message)
+        .with_code("KUMA_V2_CPP")
+        .with_hint("標準C++の別のオーバーロードには cpp<T>{...} または cpp { ... } を使えます。")
 }
 
 pub(super) fn ordered_element(ty: &Type) -> bool {
@@ -26,69 +28,201 @@ pub(super) fn ordered_element(ty: &Type) -> bool {
     }
 }
 
-fn arity(name: &str) -> usize {
-    if matches!(name, "accumulate" | "find") {
-        3
-    } else {
-        2
-    }
+fn endpoint(op: &str) -> bool {
+    matches!(op, "begin" | "end" | "cbegin" | "cend")
 }
 
-fn wrong_arity(name: &str) -> Diagnostic {
-    let count = arity(name);
-    Diagnostic::new(format!("std::{name} は位置引数を{count}個取ります"))
+pub(super) fn search_iterator(name: &str) -> bool {
+    let op = name.strip_prefix("ranges::").unwrap_or(name);
+    endpoint(op)
+        || matches!(
+            op,
+            "find" | "lower_bound" | "upper_bound" | "min_element" | "max_element"
+        )
+}
+
+pub(super) fn returns_iterator(name: &str) -> bool {
+    search_iterator(name)
+        || matches!(
+            name,
+            "ranges::sort" | "ranges::stable_sort" | "ranges::reverse" | "ranges::fill"
+        )
 }
 
 fn edge<'n, 'a>(name: &str, expr: &'n Expr<'a>) -> Result<(&'a str, &'n Expr<'a>)> {
-    if let E::Call {
-        name: method,
-        method: true,
-        types,
-    } = &expr.kind
-        && types.is_empty()
-        && let [owner] = expr.args.as_slice()
+    if let [owner] = expr.args.as_slice()
         && matches!(owner.kind, E::Name(_))
     {
-        return Ok((method, owner));
+        match &expr.kind {
+            E::Call {
+                name: method,
+                method: true,
+                types,
+            } if types.is_empty() => return Ok((method, owner)),
+            E::Standard(path) => {
+                let op = path.strip_prefix("ranges::").unwrap_or(path);
+                if endpoint(op) {
+                    return Ok((op, owner));
+                }
+            }
+            _ => {}
+        }
     }
-    Err(Diagnostic::new(format!(
+    Err(invalid(format!(
         "std::{name} には a.begin(), a.end() の形で範囲を指定してください"
     ))
     .at(expr.site))
 }
 
+fn edge_code(expr: &Expr<'_>, seq: &str, method: &str) -> String {
+    if let E::Standard(path) = expr.kind {
+        format!("::std::{path}({seq})")
+    } else {
+        format!("{seq}.{method}()")
+    }
+}
+
+fn comparator(arg: &Expr<'_>, fold: bool) -> Result<String> {
+    let error = || {
+        invalid(if fold {
+            "集約には std::plus<>() または std::multiplies<>() を指定してください"
+        } else {
+            "比較には std::less<>() または std::greater<>() を指定してください"
+        })
+        .at(arg.site)
+    };
+    let (name, suffix) = match &arg.kind {
+        E::StandardTemplate { name, types } if types.len() <= 1 => {
+            (*name, values::template(types)?.0)
+        }
+        E::Standard(name) => (*name, String::new()),
+        _ => return Err(error()),
+    };
+    if !arg.args.is_empty()
+        || !(if fold {
+            matches!(name, "plus" | "multiplies")
+        } else {
+            matches!(name, "less" | "greater")
+        })
+    {
+        return Err(error());
+    }
+    Ok(format!("::std::{name}{suffix}()"))
+}
+
 impl Checker<'_> {
-    /// Shared with std::find. Preserve the two independent name uses in the
-    /// editor while emitting just one C++ borrow of the underlying sequence.
-    pub(super) fn standard_range(
+    /// The old unqualified fallback remains available only with its written
+    /// header and only after Kuma overload resolution has failed.
+    pub(super) fn standard(
         &mut self,
         scope: &mut Scope,
         node: &Expr<'_>,
         name: &str,
         protected: &BTreeSet<String>,
-    ) -> Result<StandardRange> {
-        if node.args.len() != arity(name)
+    ) -> Result<Value> {
+        if name != "accumulate" {
+            return Err(unsupported(name));
+        }
+        if !self.standard_headers.contains("numeric") {
+            return Err(Diagnostic::new(
+                "std::accumulate には先頭に #include <numeric> が必要です",
+            )
+            .with_code("KUMA_V2_CPP"));
+        }
+        self.standard_algorithm(scope, node, name, protected, false)
+    }
+
+    pub(super) fn standard_algorithm(
+        &mut self,
+        scope: &mut Scope,
+        node: &Expr<'_>,
+        name: &str,
+        protected: &BTreeSet<String>,
+        position: bool,
+    ) -> Result<Value> {
+        let range = name.starts_with("ranges::");
+        let op = name.strip_prefix("ranges::").unwrap_or(name);
+        let legacy = matches!(node.kind, E::Call { .. });
+        let observer = endpoint(op) || matches!(op, "size" | "ssize" | "empty");
+        let whole = range || observer;
+        let has_key = matches!(
+            op,
+            "find"
+                | "lower_bound"
+                | "upper_bound"
+                | "binary_search"
+                | "count"
+                | "fill"
+                | "iota"
+                | "accumulate"
+        );
+        let optional = !legacy
+            && matches!(
+                op,
+                "sort"
+                    | "stable_sort"
+                    | "is_sorted"
+                    | "lower_bound"
+                    | "upper_bound"
+                    | "binary_search"
+                    | "next_permutation"
+                    | "prev_permutation"
+                    | "accumulate"
+                    | "min"
+                    | "max"
+                    | "min_element"
+                    | "max_element"
+            );
+        let edges = if whole { 1 } else { 2 };
+        let required = edges + usize::from(has_key);
+        let argc = node.args.len();
+        if !(required..=required + usize::from(optional)).contains(&argc)
             || matches!(&node.kind, E::Call { types, .. } if !types.is_empty())
         {
-            return Err(wrong_arity(name));
+            if legacy {
+                return Err(Diagnostic::new("std::accumulate は位置引数を3個取ります"));
+            }
+            let spec = kuma_syntax::standard::function(name).ok_or_else(|| unsupported(name))?;
+            return Err(invalid(format!(
+                "std::{name}({}) の形で指定してください",
+                spec.args
+            )));
         }
-        let (first, last) = (&node.args[0], &node.args[1]);
-        let (left, start) = edge(name, first)?;
-        let (right, finish) = edge(name, last)?;
-        let same = matches!((&start.kind, &finish.kind), (E::Name(a), E::Name(b)) if a == b);
-        let (begin, end) = match (left, right) {
-            ("begin", "end") if same => ("begin", "end"),
-            ("cbegin", "cend") if same => ("cbegin", "cend"),
-            _ => {
+        let first = &node.args[0];
+        let (owner, begin, end) = if whole {
+            if !matches!(first.kind, E::Name(_)) {
                 return Err(
-                    Diagnostic::new("同じ列の begin() と end() を順に指定してください")
+                    Diagnostic::new("標準範囲には変数に束縛した列を指定してください")
                         .with_code("KUMA_BORROW")
-                        .at(last.site),
+                        .at(first.site),
                 );
             }
+            let owner = self.expr(scope, first, None, protected)?;
+            if matches!(op, "cbegin" | "cend") {
+                (owner, "cbegin", "cend")
+            } else {
+                (owner, "begin", "end")
+            }
+        } else {
+            let last = &node.args[1];
+            let (left, start) = edge(name, first)?;
+            let (right, finish) = edge(name, last)?;
+            let same = matches!((&start.kind, &finish.kind), (E::Name(a), E::Name(b)) if a == b);
+            let (begin, end) = match (left, right) {
+                ("begin", "end") if same => ("begin", "end"),
+                ("cbegin", "cend") if same => ("cbegin", "cend"),
+                _ => {
+                    return Err(Diagnostic::new(
+                        "同じ列の begin() と end() を順に指定してください",
+                    )
+                    .with_code("KUMA_BORROW")
+                    .at(last.site));
+                }
+            };
+            let owner = self.expr(scope, start, None, protected)?;
+            self.expr(scope, finish, None, protected)?;
+            (owner, begin, end)
         };
-        let owner = self.expr(scope, start, None, protected)?;
-        self.expr(scope, finish, None, protected)?;
         if !matches!(owner.ty.name.as_str(), "vec" | "array" | "string" | "deque") {
             return Err(Diagnostic::new(format!(
                 "std::{name} には配列、固定長配列、文字列、deque を渡してください"
@@ -97,8 +231,14 @@ impl Checker<'_> {
         }
         let readonly = owner.readonly || begin == "cbegin";
         if matches!(
-            name,
-            "sort" | "stable_sort" | "reverse" | "next_permutation" | "prev_permutation"
+            op,
+            "sort"
+                | "stable_sort"
+                | "reverse"
+                | "next_permutation"
+                | "prev_permutation"
+                | "iota"
+                | "fill"
         ) {
             if begin == "cbegin" {
                 return Err(
@@ -107,112 +247,119 @@ impl Checker<'_> {
                         .at(first.site),
                 );
             }
-            owner.writable_in(scope, protected)?;
+            owner
+                .writable_in(scope, protected)
+                .map_err(|e| e.at(first.site))?;
         }
         let element = owner.ty.loop_element().map_err(|err| err.at(first.site))?;
-        Ok(StandardRange {
-            owner,
-            element,
-            readonly,
-            begin,
-            end,
-        })
-    }
-
-    pub(super) fn standard(
-        &mut self,
-        scope: &mut Scope,
-        node: &Expr<'_>,
-        name: &str,
-        protected: &BTreeSet<String>,
-    ) -> Result<Value> {
-        // Qualified spellings are checked by the parser. The unqualified
-        // fallback becomes a standard call only after Kuma name resolution.
-        if name == "accumulate"
-            && matches!(node.kind, E::Call { method: false, .. })
-            && !self.standard_headers.contains("numeric")
-        {
-            return Err(Diagnostic::new(
-                "std::accumulate には先頭に #include <numeric> が必要です",
-            )
-            .with_code("KUMA_V2_CPP"));
-        }
-        let result = match name {
-            "min" | "max" => {
-                let [a, b] = node.args.as_slice() else {
-                    return Err(wrong_arity(name));
-                };
-                let a = self.expr(scope, a, None, protected)?;
-                let b = self.expr(scope, b, None, protected)?;
-                if a.ty != b.ty
-                    || !(a.ty.is_numeric() || matches!(a.ty.name.as_str(), "char" | "bool"))
-                {
-                    return Err(Diagnostic::new(format!(
-                        "std::{name} は同じ型の数値、文字または bool を2個取ります"
-                    )));
-                }
-                let ty = a.ty.clone();
-                return ordered(scope, &[a, b], ty, |ns| {
-                    format!("::std::{name}({}, {})", ns[0], ns[1])
-                });
-            }
-            "sort" | "stable_sort" | "reverse" => Type::named("void"),
-            "is_sorted" | "next_permutation" | "prev_permutation" => Type::named("bool"),
-            "accumulate" => {
-                let StandardRange {
-                    owner,
-                    element,
-                    begin,
-                    end,
-                    ..
-                } = self.standard_range(scope, node, name, protected)?;
-                let mut guarded = protected.clone();
-                guarded.extend(owner.origins.iter().cloned());
-                let initial = &node.args[2];
-                let init = self.expr(scope, initial, None, &guarded)?;
-                if !(init.ty == element && element.is_numeric()
-                    || element.name == "i32" && init.ty.name == "i64")
-                {
-                    return Err(Diagnostic::new(
-                        "std::accumulate は数値列と同じ型の初期値を使ってください",
-                    )
-                    .at(initial.site));
-                }
-                let ty = init.ty.clone();
-                return ordered_with_borrow(scope, &[owner, init], ty, true, |ns| {
-                    format!(
-                        "::std::accumulate({0}.{begin}(), {0}.{end}(), {1})",
-                        ns[0], ns[1]
-                    )
-                });
-            }
-            _ => return Err(unsupported(name)),
-        };
-        let StandardRange {
-            owner,
-            element,
-            begin,
-            end,
-            ..
-        } = self.standard_range(scope, node, name, protected)?;
-        if name != "reverse" && !ordered_element(&element) {
-            return Err(Diagnostic::new(format!(
+        let ordered = !observer
+            && !matches!(
+                op,
+                "reverse" | "find" | "count" | "accumulate" | "fill" | "iota"
+            );
+        if ordered && !ordered_element(&element) {
+            return Err(invalid(format!(
                 "std::{name} には順序を比較できる要素が必要です"
             )));
         }
-        let check = if name == "reverse" {
-            String::new()
-        } else {
-            nested_check(scope, &element, "v")
+        let mut args = vec![owner];
+        if has_key {
+            let mut guarded = protected.clone();
+            guarded.extend(args[0].origins.iter().cloned());
+            let arg = &node.args[edges];
+            let key = self.expr(scope, arg, None, &guarded)?;
+            if legacy
+                && !(key.ty == element && element.is_numeric()
+                    || element.name == "i32" && key.ty.name == "i64")
+            {
+                return Err(Diagnostic::new(
+                    "std::accumulate は数値列と同じ型の初期値を使ってください",
+                )
+                .at(arg.site));
+            }
+            if !super::native::transferable(&key.ty)
+                || !(key.ty == element || element.is_numeric() && key.ty.is_numeric())
+            {
+                return Err(invalid(format!(
+                    "std::{name} の列の要素型 {element} と引数の型 {} を確認してください",
+                    key.ty
+                ))
+                .at(arg.site));
+            }
+            args.push(key);
+        }
+        let callback = node
+            .args
+            .get(required)
+            .map(|a| comparator(a, op == "accumulate"))
+            .transpose()?;
+        let mut guard = String::new();
+        if ordered {
+            guard = nested_check(scope, &element, "v");
+        }
+        let ty = match op {
+            _ if position && returns_iterator(name) => {
+                scope.effects.add("ITERATOR_FROM_INDEX");
+                scope.effects.add("STOCK_VECTOR_INDEX");
+                iterator_type(&args[0].ty, readonly, false)
+            }
+            "sort" | "stable_sort" | "reverse" | "iota" | "fill" => Type::named("void"),
+            "empty" | "is_sorted" | "next_permutation" | "prev_permutation" | "binary_search" => {
+                Type::named("bool")
+            }
+            "accumulate" => args[1].ty.clone(),
+            "count" | "ssize" => Type::named("i64"),
+            "size" => Type::named("u64"),
+            "min" | "max" => element,
+            _ => return Err(unsupported(name)),
         };
-        ordered_with_borrow(scope, &[owner], result, true, |ns| {
+        let ctor = if position {
+            Some(ty.cpp().ok_or_else(|| unsupported(name))?)
+        } else {
+            None
+        };
+        let mut value = ordered_with_borrow(scope, &args, ty, true, |ns| {
             let seq = &ns[0];
-            let call = format!("::std::{name}({seq}.{begin}(), {seq}.{end}())");
-            if check.is_empty() {
+            let mut params = if whole {
+                seq.clone()
+            } else {
+                let left = edge_code(&node.args[0], seq, begin);
+                let right = edge_code(&node.args[1], seq, end);
+                format!("{left}, {right}")
+            };
+            if has_key {
+                params.push_str(&format!(", {}", ns[1]));
+            }
+            if let Some(operation) = callback {
+                params.push_str(&format!(", {operation}"));
+            }
+            let mut call = format!("::std::{name}({params})");
+            if let Some(ctor) = ctor {
+                call = format!("{ctor}::from_index({seq}, {call} - {seq}.{begin}())");
+            } else if op == "size" {
+                call = format!("static_cast<unsigned long long>({call})");
+            } else if matches!(op, "count" | "ssize") {
+                call = format!("static_cast<long long>({call})");
+            }
+            let mut checks = String::new();
+            if matches!(op, "min" | "max") {
+                checks.push_str(&format!(
+                    "if ({seq}.empty()) throw ::std::out_of_range(\"std::{name}: empty range\"); "
+                ));
+            }
+            if !guard.is_empty() {
+                checks.push_str(&format!("for (const auto& v : {seq}) {{ {guard} }} "));
+            }
+            if checks.is_empty() {
                 call
             } else {
-                format!("([&]() {{ for (const auto& v : {seq}) {{ {check} }} return {call}; }}())")
+                format!("([&]() {{ {checks}return {call}; }}())")
             }
-        })
+        })?;
+        if position {
+            value.origins = args[0].origins.clone();
+            value.iterator_owner = Some(args[0].iterator_origin());
+        }
+        Ok(value)
     }
 }

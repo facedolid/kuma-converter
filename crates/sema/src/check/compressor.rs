@@ -102,6 +102,11 @@ impl Checker<'_> {
                 _ => 0,
             };
             let receiver = self.receiver_with_probes(scope, node, owner, protected, extra)?;
+            if matches!(name, "lower_bound" | "upper_bound")
+                && super::map_entries::associative(&receiver.ty.name)
+            {
+                return self.entry_lookup(scope, node, name, receiver, protected);
+            }
             return self.compressor_query(scope, node, receiver, protected);
         }
         if named || types.len() > 1 || node.args.len() > 1 {
@@ -246,10 +251,6 @@ impl Checker<'_> {
             E::KeywordCall { name, .. } => (*name, true),
             _ => return Err(unsupported(COMPRESSOR)),
         };
-        let (COMPRESSOR, [element]) = (receiver.ty.name.as_str(), receiver.ty.args.as_slice())
-        else {
-            return Err(unsupported(name));
-        };
         let arity = if matches!(name, "size" | "values") {
             1
         } else {
@@ -260,15 +261,36 @@ impl Checker<'_> {
                 "coordinate_compressor の {name} の引数を確認してください"
             )));
         }
+        self.compressor_access(scope, receiver, name, node.args.get(1), protected)
+    }
+
+    pub(super) fn compressor_access(
+        &mut self,
+        scope: &mut Scope,
+        receiver: Value,
+        name: &str,
+        argument: Option<&Expr<'_>>,
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        let (COMPRESSOR, [element]) = (receiver.ty.name.as_str(), receiver.ty.args.as_slice())
+        else {
+            return Err(unsupported(name));
+        };
         check_key_work(&self.records, element)?;
         let owner = scope.fresh(COMPRESSOR);
         let mut guarded = protected.clone();
         guarded.extend(receiver.origins.iter().cloned());
         let tail = if name == "indices" {
-            self.compressor_indices(scope, &owner, element, &node.args[1], &guarded)?
+            self.compressor_indices(
+                scope,
+                &owner,
+                element,
+                argument.ok_or_else(|| unsupported(name))?,
+                &guarded,
+            )?
         } else {
             let mut inputs = Vec::new();
-            if let Some(arg) = node.args.get(1) {
+            if let Some(arg) = argument {
                 let index_ty = Type::named("i64");
                 let expected = if name == "value" { &index_ty } else { element };
                 let mut query = self.expr(scope, arg, Some(expected), &guarded)?;

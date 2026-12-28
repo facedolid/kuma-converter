@@ -109,7 +109,16 @@ impl Checker<'_> {
                 .cloned()
                 .unwrap_or_else(|| Type::named("graph"))
         };
+        let mut args = node.args.as_slice();
         let directed = match &node.kind {
+            E::TypedOptions { keywords, .. } => {
+                if keywords.as_slice() != ["directed"] || args.is_empty() {
+                    return Err(invalid());
+                }
+                let (last, pos) = args.split_last().ok_or_else(invalid)?;
+                args = pos;
+                Some(last)
+            }
             E::KeywordCall { keywords, .. } => match keywords.as_slice() {
                 [("directed", arg)] if node.args.len() <= 1 => Some(arg),
                 _ => return Err(invalid()),
@@ -121,8 +130,40 @@ impl Checker<'_> {
         }
         scope.effects.uses_graph_path = true;
         let mut values = Vec::with_capacity(node.args.len());
-        if let Some(arg) = node.args.first() {
-            let size = self.expr(scope, arg, None, protected)?;
+        if let Some(arg) = args.first() {
+            let direct = matches!(node.kind, E::DirectInit { .. }) && node.args.len() == 1;
+            let reader = match &arg.kind {
+                E::Call {
+                    name,
+                    method: false,
+                    ..
+                }
+                | E::KeywordCall {
+                    name,
+                    method: false,
+                    ..
+                }
+                | E::TypedOptions {
+                    name,
+                    method: false,
+                    ..
+                } => {
+                    matches!(*name, "read_weighted_tree" | "read_weighted_graph")
+                        && scope.find(name).is_none()
+                }
+                _ => false,
+            };
+            let size = self.expr(scope, arg, (direct && reader).then_some(&result), protected)?;
+            if direct && size.ty.name == "graph" {
+                if size.ty != result {
+                    return Err(
+                        Diagnostic::new("graph のコピー元と宣言の重み型を揃えてください")
+                            .at(arg.site),
+                    );
+                }
+                size.ty.owned(false).map_err(|e| e.at(arg.site))?;
+                return Ok(size);
+            }
             if !size.ty.is_integer() {
                 return Err(Diagnostic::new("graph の頂点数は整数にしてください").at(arg.site));
             }
@@ -137,7 +178,7 @@ impl Checker<'_> {
         }
         let ty = cpp(&result)?;
         ordered_with_borrow(scope, &values, result, true, |ns| {
-            let size = if node.args.is_empty() { "0LL" } else { &ns[0] };
+            let size = if args.is_empty() { "0LL" } else { &ns[0] };
             let directed = if directed.is_some() {
                 ns.last().map_or("false", String::as_str)
             } else {

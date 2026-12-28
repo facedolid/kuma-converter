@@ -86,18 +86,25 @@ impl Checker<'_> {
         &mut self,
         scope: &mut Scope,
         node: &Expr<'_>,
+        method: bool,
         protected: &BTreeSet<String>,
     ) -> Result<Value> {
-        if matches!(&node.kind, E::KeywordCall { .. } | E::TypedOptions { .. }) {
+        let usage = if method {
+            "a.swap(b) と書いてください"
+        } else {
+            "swap(a, b) と書いてください"
+        };
+        if !method && matches!(&node.kind, E::KeywordCall { .. } | E::TypedOptions { .. }) {
             return Err(Diagnostic::new(
                 "この組み込み関数は名前付き引数に対応していません",
             ));
         }
         let [first, second] = node.args.as_slice() else {
-            return Err(Diagnostic::new("swap(a, b) と書いてください"));
+            return Err(Diagnostic::new(usage));
         };
-        if !matches!(&node.kind, E::Call{types,..} if types.is_empty()) {
-            return Err(Diagnostic::new("swap(a, b) と書いてください"));
+        let qualified = matches!(node.kind, E::Standard("swap"));
+        if !qualified && !matches!(&node.kind, E::Call{types,..} if types.is_empty()) {
+            return Err(Diagnostic::new(usage));
         }
         let left = self.expr(scope, first, None, protected)?;
         let container = matches!(
@@ -120,7 +127,15 @@ impl Checker<'_> {
                 | "unordered_map"
                 | "unordered_multimap"
         );
-        if !container
+        if method && !container && left.ty.name != "optional" {
+            return Err(if left.ty.name == "matrix" {
+                Diagnostic::new("行列の交換は swap(a, b) と書いてください")
+            } else {
+                Diagnostic::new(format!("{} に .swap は使えません", left.ty.name))
+            });
+        }
+        if !method
+            && !container
             && left.ty.name != "matrix"
             && !super::spread::equality(&self.records, &left.ty, false)
         {
@@ -145,6 +160,19 @@ impl Checker<'_> {
             true,
             |scope, names| {
                 let (a, b) = (&names[0], &names[1]);
+                if qualified {
+                    if boolean {
+                        // A named vector<bool>::reference is an lvalue. Passing
+                        // two to the generic std::swap can save a proxy to a
+                        // bit already overwritten. Swap owned bools instead.
+                        let x = scope.fresh("left_bit");
+                        let y = scope.fresh("right_bit");
+                        return format!(
+                            "([&]() {{ bool {x} = {a}, {y} = {b}; ::std::swap({x}, {y}); {a} = {x}; {b} = {y}; }}())"
+                        );
+                    }
+                    return format!("::std::swap({a}, {b})");
+                }
                 if container {
                     return format!("{a}.swap({b})");
                 }

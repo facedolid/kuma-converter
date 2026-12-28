@@ -267,7 +267,7 @@ impl Checker<'_> {
             });
         let default = Type::named("i64");
         let mut source = if let Some(data) = node.args.first() {
-            self.tree_source(
+            self.table_source(
                 scope,
                 data,
                 element.as_ref(),
@@ -278,6 +278,16 @@ impl Checker<'_> {
         } else {
             Value::new("0LL", default.clone())
         };
+        if matches!(node.kind, E::DirectInit { .. })
+            && node.args.len() == 1
+            && Some(&source.ty) == hint
+        {
+            source
+                .ty
+                .owned(false)
+                .map_err(|e| e.at(node.args[0].site))?;
+            return Ok(source);
+        }
         let length = source.ty.is_integer();
         let mut guard = protected.clone();
         if !length {
@@ -647,7 +657,7 @@ impl Checker<'_> {
             identity = Some(value);
         }
         let force_hint = arrow.is_some() && inferred.is_some() && matches!(data.kind, E::Array);
-        let mut source = self.tree_source(
+        let mut source = self.table_source(
             scope,
             data,
             requested,

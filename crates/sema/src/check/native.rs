@@ -185,8 +185,8 @@ impl Regions {
     }
 }
 
-fn transferable(ty: &Type) -> bool {
-    if ty.modulus().is_some() || ty.is_numeric() {
+pub(super) fn transferable(ty: &Type) -> bool {
+    if ty.modulus().is_some() || ty.is_acl_dynamic() || ty.is_numeric() {
         return true;
     }
     match ty.name.as_str() {

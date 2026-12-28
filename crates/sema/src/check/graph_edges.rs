@@ -23,9 +23,25 @@ impl Checker<'_> {
         protected: &BTreeSet<String>,
     ) -> Result<Value> {
         let invalid = || Diagnostic::new("graph_from_edges の入力とオプションを確認してください");
-        let (types, keywords) = match &node.kind {
-            E::Call { types, .. } => (types.as_slice(), &[][..]),
-            E::KeywordCall { keywords, .. } => (&[][..], keywords.as_slice()),
+        let args = node.args.as_slice();
+        let (types, args, mut keywords) = match &node.kind {
+            E::Call { types, .. } => (types.as_slice(), args, vec![]),
+            E::KeywordCall { keywords, .. } => (
+                &[][..],
+                args,
+                keywords.iter().map(|(k, v)| (*k, v)).collect::<Vec<_>>(),
+            ),
+            E::TypedOptions {
+                types, keywords, ..
+            } => {
+                let (pos, values) =
+                    args.split_at(args.len().checked_sub(keywords.len()).ok_or_else(invalid)?);
+                (
+                    types.as_slice(),
+                    pos,
+                    keywords.iter().copied().zip(values).collect(),
+                )
+            }
             _ => return Err(invalid()),
         };
         let forced = if let [name] = types {
@@ -39,7 +55,7 @@ impl Checker<'_> {
         } else {
             hint.filter(|ty| ty.name == "graph").map(weight)
         };
-        let [count, edges, extra @ ..] = node.args.as_slice() else {
+        let [count, edges, extra @ ..] = args else {
             return Err(invalid());
         };
         let options = ["directed", "index_base"];
@@ -116,13 +132,8 @@ impl Checker<'_> {
         let mut slots = [None, None];
         // Older syntax snapshots store options in a map sorted by name.
         // Keep temporaries and side effects in the user's evaluation order.
-        let mut ordered: Vec<_> = keywords.iter().collect();
-        ordered.sort_by_key(|(_, v)| (v.site.line, v.site.column));
-        for (key, value) in options
-            .into_iter()
-            .zip(extra)
-            .chain(ordered.into_iter().map(|(k, v)| (*k, v)))
-        {
+        keywords.sort_by_key(|(_, v)| (v.site.line, v.site.column));
+        for (key, value) in options.into_iter().zip(extra).chain(keywords) {
             let input = self.expr(scope, value, None, &guarded)?;
             if key == "directed" && input.ty.name != "bool" {
                 return Err(Diagnostic::new("directed は bool にしてください").at(value.site));

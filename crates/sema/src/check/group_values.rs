@@ -113,9 +113,6 @@ impl Checker<'_> {
             .then(|| Type::new("vec", vec![Type::named("i64")]));
         let sequence = self.expr(scope, &args[0], hint.as_ref(), protected)?;
         let kind = sequence.ty.name.as_str();
-        if matches!(kind, "SortedList" | "deque" | "matrix") {
-            return Err(unsupported(&format!("{}.{name}", sequence.ty)));
-        }
         if !dictionary::source_type(&sequence.ty) || !partition && kind == "window_row" {
             return Err(if partition {
                 Diagnostic::new("partition_vec は走査できる列に使ってください")
@@ -146,7 +143,7 @@ impl Checker<'_> {
             infer::condition(&result)?;
             return partition_items(&self.records, scope, sequence, element, code);
         }
-        let element = sequence.ty.iter_element().map_err(|e| e.at(args[0].site))?;
+        let element = sequence.ty.loop_element().map_err(|e| e.at(args[0].site))?;
         element.owned(false)?;
         let (mut key_code, key) =
             self.group_projection(scope, &args[1], &element, &guarded, "キー")?;
@@ -176,7 +173,11 @@ impl Checker<'_> {
         }
         let output = Type::new("dict", vec![key, value]);
         let source = scope.fresh("sum_by_key_source");
-        let actual = actual_source(&source, adapt(&sequence.ty, &element)?.as_deref());
+        let actual = if kind == "SortedList" {
+            format!("{source}.snapshot()")
+        } else {
+            actual_source(&source, adapt(&sequence.ty, &element)?.as_deref())
+        };
         let prefix = format!("([&]() {{ const auto& {source} = {}; ", sequence.code);
         let code = if has_dynamic(&element) {
             let key_name = scope.fresh("sum_by_key_callback");
@@ -227,12 +228,17 @@ fn partition_items(
     element: Type,
     code: String,
 ) -> Result<Value> {
+    let sorted_list = sequence.ty.name == "SortedList";
     let adapted = adapt(&sequence.ty, &element)?;
     let moduli = partition_moduli(records, &element)?;
     let part = Type::new("vec", vec![element]);
     let output = Type::new("pair", vec![part.clone(), part]);
     dictionary::ordered_keys(scope, &[sequence], output, true, |scope, names| {
-        let source = actual_source(&names[0], adapted.as_deref());
+        let source = if sorted_list {
+            format!("({}).values_view()", names[0])
+        } else {
+            actual_source(&names[0], adapted.as_deref())
+        };
         if moduli.is_empty() {
             return format!("::partition_vec({source}, {code})");
         }

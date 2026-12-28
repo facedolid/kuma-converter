@@ -198,9 +198,6 @@ impl Checker<'_> {
         let expected = empty_hint(source, hint.filter(|_| name == "unique_stable"));
         let sequence = self.expr(scope, source, expected.as_ref(), protected)?;
         let kind = sequence.ty.name.as_str();
-        if matches!(kind, "SortedList" | "matrix") {
-            return Err(unsupported(&format!("{}.{name}", sequence.ty)));
-        }
         if !dictionary::source_type(&sequence.ty) || name == "unique_by" && kind == "window_row" {
             return Err(match name {
                 "unique_stable" => Diagnostic::new("unique_stable は対応する列に使ってください"),
@@ -234,7 +231,11 @@ impl Checker<'_> {
                     );
                     return Ok(format!("{function}({owner})"));
                 }
-                let actual = forward(kind, owner, &element)?;
+                let actual = if kind == "SortedList" {
+                    format!("{owner}.snapshot()")
+                } else {
+                    forward(kind, owner, &element)?
+                };
                 if !accepts_key(&self.records, &element, KeyOrder::Plain)
                     && floating(&self.records, &element)
                 {
@@ -267,7 +268,9 @@ impl Checker<'_> {
                     "(std::ranges::adjacent_find({owner}) == {owner}.end())"
                 ));
             }
-            let mut actual = if index_view(kind) {
+            let mut actual = if kind == "SortedList" {
+                format!("{owner}.values_view()")
+            } else if index_view(kind) {
                 forward(kind, owner, &element)?
             } else {
                 owner.to_owned()
@@ -338,6 +341,11 @@ impl Checker<'_> {
         let result = Type::new("vec", vec![element]);
         let output = cpp(&result)?;
         borrow(scope, sequence, result, |scope, owner| {
+            let owner = if sequence.ty.name == "SortedList" {
+                format!("{owner}.snapshot()")
+            } else {
+                owner.to_owned()
+            };
             let check = projection_guard(&self.records, scope, &key, "key")?;
             Ok(format!(
                 "([&]() {{ {output} output; auto project = {code}; std::set<{}> seen; for (const auto& item : {owner}) {{ auto key = project(item); {check} if (!seen.insert(std::move(key)).second) continue; output.emplace_back(item); }} return output; }}())",

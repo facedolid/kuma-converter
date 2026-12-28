@@ -1,4 +1,4 @@
-//! Vector comprehensions and algorithms over checked sequences.
+//! Collection comprehensions and algorithms over checked sequences.
 use super::{
     Checker, Result,
     dictionary::{nested_check, ordered_keys, source_type},
@@ -7,7 +7,7 @@ use crate::{
     Diagnostic, Type,
     binding::Pattern,
     infer::{self, Context},
-    program::{Clause, Expr, ExprKind as E},
+    program::{Clause, Collection, Expr, ExprKind as E},
     scope::Scope,
     value::{Value, unsupported},
 };
@@ -34,6 +34,8 @@ fn cpp(ty: &Type) -> Result<String> {
 
 struct Collector<'n, 'a> {
     body: &'n Expr<'a>,
+    collection: Collection,
+    mapped: Option<&'n Expr<'a>>,
     expected: Option<&'n Type>,
     output: String,
 }
@@ -69,21 +71,33 @@ impl Checker<'_> {
         hint: Option<&Type>,
         protected: &BTreeSet<String>,
     ) -> Result<Value> {
-        let (E::Comprehension { clauses }, [body]) = (&node.kind, node.args.as_slice()) else {
+        let E::Comprehension {
+            clauses,
+            collection,
+        } = &node.kind
+        else {
             return Err(unsupported("comprehension"));
+        };
+        let (body, mapped) = match (collection, node.args.as_slice()) {
+            (Collection::Vector | Collection::Set, [body]) => (body, None),
+            (Collection::Dict, [key, value]) => (key, Some(value)),
+            _ => return Err(unsupported("comprehension")),
         };
         let collector = Collector {
             body,
-            expected: hint
-                .filter(|t| t.name == "vec")
-                .and_then(|t| t.args.first()),
+            collection: *collection,
+            mapped,
+            expected: hint.filter(|t| match collection {
+                Collection::Vector => t.name == "vec",
+                Collection::Set => matches!(t.name.as_str(), "set" | "unordered_set"),
+                Collection::Dict => matches!(t.name.as_str(), "dict" | "unordered_map"),
+            }),
             output: scope.fresh("collected"),
         };
         if !matches!(clauses.first(), Some(Clause::For { .. })) {
             return Err(Diagnostic::new("内包表記にはforが必要です"));
         }
-        let (code, element) = self.collect_clauses(scope, &collector, clauses, protected)?;
-        let result = Type::new("vec", vec![element]);
+        let (code, result) = self.collect_clauses(scope, &collector, clauses, protected)?;
         let output = collector.output;
         Ok(Value::new(
             format!(
@@ -102,14 +116,68 @@ impl Checker<'_> {
         protected: &BTreeSet<String>,
     ) -> Result<(String, Type)> {
         let Some((clause, tail)) = clauses.split_first() else {
-            let mut value = self.expr(scope, collector.body, collector.expected, protected)?;
+            let output = &collector.output;
+            let hint = collector.expected.and_then(|t| t.args.first());
+            let mut value = self.expr(scope, collector.body, hint, protected)?;
             value.ty.owned(false)?;
-            if let Some(expected) = collector.expected {
+            if let Some(expected) = hint {
                 value = value.convert(expected, Context::Implicit)?;
             }
+            if collector.collection == Collection::Vector {
+                return Ok((
+                    format!("{output}.emplace_back({});", value.code),
+                    Type::new("vec", vec![value.ty]),
+                ));
+            }
+            let default = if collector.collection == Collection::Dict {
+                "dict"
+            } else {
+                "set"
+            };
+            let kind = collector.expected.map_or(default, |t| t.name.as_str());
+            let hashed = matches!(kind, "unordered_map" | "unordered_set");
+            super::projections::check_key_work(&self.records, &value.ty)?;
+            if hashed {
+                if !super::sets::hashable(&value.ty) {
+                    return Err(Diagnostic::new(format!("{kind} のキー型には数値・文字列・char・bool、または32/64ビット整数のPointを使ってください")).at(collector.body.site));
+                }
+            } else if !super::dictionary::supports_key(Some(&self.records), &value.ty) {
+                return Err(Diagnostic::new(format!(
+                    "{kind} のキー型には比較できる所有値を使ってください"
+                ))
+                .at(collector.body.site));
+            }
+            // Assemble the key, including finite/growth checks, before evaluating the mapped value.
+            let key = scope.fresh("key");
+            let mut check = super::dictionary::key_check(&self.records, scope, &value.ty, &key);
+            if hashed {
+                check.push_str(&super::dictionary::hash_growth(scope, output, &key, true));
+            }
+            let prepare = format!("{{ {} {key} = {}; {check}", cpp(&value.ty)?, value.code);
+            if let Some(mapped) = collector.mapped {
+                let hint = collector.expected.and_then(|t| t.args.get(1));
+                let mut item = self.expr(scope, mapped, hint, protected)?;
+                item.ty.owned(false)?;
+                if let Some(expected) = hint {
+                    item = item.convert(expected, Context::Implicit)?;
+                }
+                if !super::spread::storage(&self.records, &item.ty)? {
+                    return Err(
+                        Diagnostic::new("辞書の内包表記には格納できる値を使ってください")
+                            .at(mapped.site),
+                    );
+                }
+                return Ok((
+                    format!(
+                        "{prepare}{output}.insert_or_assign(std::move({key}), {}); }}",
+                        item.code
+                    ),
+                    Type::new(kind, vec![value.ty, item.ty]),
+                ));
+            }
             return Ok((
-                format!("{}.emplace_back({});", collector.output, value.code),
-                value.ty,
+                format!("{prepare}{output}.insert(std::move({key})); }}"),
+                Type::new(kind, vec![value.ty]),
             ));
         };
         match clause {
@@ -140,17 +208,29 @@ impl Checker<'_> {
                 }
                 let iterable = compact.is_none().then(|| scope.fresh("iterable"));
                 let item = scope.fresh("item");
-                let (body, ty) = scope.with_block(|scope| {
-                    if !super::windows::bind_row(scope, source, pattern, &item_type, &item)? {
-                        scope.bind_pattern(pattern, &item_type, &item, true, &values.origins)?;
-                    }
+                let (bindings, body, ty) = scope.with_block(|scope| {
+                    let bindings = if matches!(pattern, Pattern::Unpack(..)) {
+                        scope.unpack(pattern, &item_type, &item, true)?
+                    } else {
+                        if !super::windows::bind_row(scope, source, pattern, &item_type, &item)? {
+                            scope.bind_pattern(
+                                pattern,
+                                &item_type,
+                                &item,
+                                true,
+                                &values.origins,
+                            )?;
+                        }
+                        String::new()
+                    };
                     let mut guarded = protected.clone();
                     guarded.extend(values.origins);
-                    self.collect_clauses(scope, collector, tail, &guarded)
+                    let (body, ty) = self.collect_clauses(scope, collector, tail, &guarded)?;
+                    Ok::<_, Diagnostic>((bindings, body, ty))
                 })?;
                 if let Some(range) = compact {
                     let code = format!(
-                        "{} {{\nconst {item_cpp} {item} = {};\n\n{body}\n}}",
+                        "{} {{\nconst {item_cpp} {item} = {};\n{bindings}\n{body}\n}}",
                         range.head, range.item
                     );
                     return Ok((
@@ -175,7 +255,7 @@ impl Checker<'_> {
                 };
                 Ok((
                     format!(
-                        "{{ auto&& {name} = {input};\nfor (const {item_cpp}& {item} : {name}{view}) {{\n\n{body}\n}}\n}}"
+                        "{{ auto&& {name} = {input};\nfor (const {item_cpp}& {item} : {name}{view}) {{\n{bindings}\n{body}\n}}\n}}"
                     ),
                     ty,
                 ))
@@ -191,7 +271,14 @@ impl Checker<'_> {
         root: &Expr<'_>,
         protected: &BTreeSet<String>,
     ) -> Result<Option<Value>> {
-        let (E::Comprehension { clauses }, [body]) = (&root.kind, root.args.as_slice()) else {
+        let (
+            E::Comprehension {
+                collection: Collection::Vector,
+                clauses,
+            },
+            [body],
+        ) = (&root.kind, root.args.as_slice())
+        else {
             return Ok(None);
         };
         let [

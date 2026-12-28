@@ -20,6 +20,17 @@ template<int Modulus> struct kuma_gen_input<::atcoder::static_modint<Modulus>> {
 #endif
 "#;
 
+// ACL dynamic input shares the native token check. Its storage and
+// modulus are independent of the checked DynamicModint<Id> specialization.
+pub(super) fn acl_dynamic_read(body: &mut String) {
+    body.push_str(
+        &FIXED_READ
+            .replace("static_modint", "dynamic_modint")
+            .replace("Modulus", "Id")
+            .replace("fixed modint", "native modint"),
+    );
+}
+
 pub(super) const DYNAMIC_READ: &str = r#"template<int Id> struct kuma_gen_input<DynamicModint<Id>> {
     static DynamicModint<Id> run() { return DynamicModint<Id>(read<long long>()); }
 };

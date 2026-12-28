@@ -181,10 +181,7 @@ impl Checker<'_> {
         if !dictionary::source_type(&sequence.ty) {
             return Err(Diagnostic::new("sorted_by は対応する列に使ってください"));
         }
-        if matches!(sequence.ty.name.as_str(), "SortedList" | "deque") {
-            return Err(unsupported(&format!("{}.{name}", sequence.ty)));
-        }
-        let element = sequence.ty.iter_element().map_err(|e| e.at(source.site))?;
+        let element = sequence.ty.loop_element().map_err(|e| e.at(source.site))?;
         element.owned(false)?;
         let mut guarded = protected.clone();
         guarded.extend(sequence.origins.iter().cloned());
@@ -212,6 +209,7 @@ impl Checker<'_> {
         }
         let owner = scope.fresh("sorted_by_source");
         let actual = match sequence.ty.name.as_str() {
+            "SortedList" => format!("{owner}.snapshot()"),
             "range" | "enumerate_view" | "zip_view" | "product_view" | "dict" | "multimap"
             | "unordered_map" | "unordered_multimap" => {
                 format!("::kuma_rt::forward_values<{}>({owner})", cpp(&element)?)
@@ -282,9 +280,6 @@ impl Checker<'_> {
         let stable = name == "stable_sort";
         let inplace = stable || name == "sort";
         let linked = kind == "list";
-        if kind == "SortedList" {
-            return Err(unsupported(&format!("{}.{name}", sequence.ty)));
-        }
         let materialize = !matches!(
             kind,
             "vec" | "array" | "list" | "deque" | "string" | "matrix"
@@ -378,7 +373,9 @@ impl Checker<'_> {
         } else {
             cpp(&result)?
         };
-        let initial = if materialize {
+        let initial = if kind == "SortedList" {
+            format!("({}).snapshot()", sequence.code)
+        } else if materialize {
             format!(
                 "::kuma_rt::sequence_copy<{}>({})",
                 cpp(&element)?,

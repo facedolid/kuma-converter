@@ -671,8 +671,13 @@ pub(crate) fn standalone(
     }
     body.push_str(&acl.providers(headers, &mut selected)?);
     body.push_str(&checked);
-    if dynamic && features.contains("STOCK_READ") {
-        body.push_str(modint::DYNAMIC_READ);
+    if features.contains("STOCK_READ") {
+        if dynamic {
+            body.push_str(modint::DYNAMIC_READ);
+        }
+        if qualified(&masked, "atcoder::").any(|name| matches!(name, "dynamic_modint" | "modint")) {
+            modint::acl_dynamic_read(&mut body);
+        }
     }
     let mut header = standard_includes(&(masked + &body));
     acl.includes(&needed, &mut header);

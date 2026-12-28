@@ -30,7 +30,7 @@ pub(super) fn owned(records: &Records<'_>, ty: &Type) -> Result<bool> {
     Ok(plain(records, ty))
 }
 
-pub(super) fn source(scope: &Scope, arg: &Expr<'_>) -> bool {
+fn source(scope: &Scope, arg: &Expr<'_>) -> bool {
     match &arg.kind {
         E::Call {
             name: "SortedList",
@@ -238,56 +238,5 @@ impl Checker<'_> {
             ),
             result,
         ))
-    }
-
-    pub(super) fn sorted_slice(
-        &mut self,
-        scope: &mut Scope,
-        base: &Expr<'_>,
-        rest: &[Expr<'_>],
-        present: [bool; 3],
-        protected: &BTreeSet<String>,
-    ) -> Result<Value> {
-        let receiver = self.expr(scope, base, None, protected)?;
-        if receiver.ty.name != "SortedList" || present.iter().filter(|p| **p).count() != rest.len()
-        {
-            return Err(unsupported("slice"));
-        }
-        let element = receiver
-            .ty
-            .args
-            .first()
-            .ok_or_else(|| unsupported("SortedList element"))?;
-        let mut guarded = protected.clone();
-        guarded.extend(receiver.origins);
-        let bounds = rest
-            .iter()
-            .map(|e| self.expr(scope, e, None, &guarded))
-            .collect::<Result<Vec<_>>>()?;
-        if bounds.iter().any(|b| !b.ty.is_integer()) {
-            return Err(Diagnostic::new("スライスの端点・stepは整数にしてください"));
-        }
-        let source = scope.fresh("slice_source");
-        let mut code = format!("([&]() {{ auto&& {source} = {}; ", receiver.code);
-        let mut it = bounds.into_iter();
-        let mut args = Vec::new();
-        for has_bound in present {
-            if has_bound {
-                let value = it.next().ok_or_else(|| unsupported("slice bound"))?;
-                let name = scope.fresh("slice_bound");
-                code += &format!("auto {name} = ::kuma_rt::slice_argument({}); ", value.code);
-                args.push(format!("std::optional<::i128>({name})"));
-            } else {
-                args.push("std::nullopt".to_owned());
-            }
-        }
-        scope.effects.add("SORTED_LIST");
-        scope.effects.add("SLICE_BOUNDS");
-        scope.effects.add("SORTED_LIST_SLICE");
-        code += &format!(
-            "return kuma_rt::sorted_list_slice({source}, {}); }}())",
-            args.join(", ")
-        );
-        Ok(Value::new(code, Type::new("vec", vec![element.clone()])))
     }
 }

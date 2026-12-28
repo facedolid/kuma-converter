@@ -550,6 +550,21 @@ impl Value {
                 boolean,
             ));
         }
+        let kinds = [a.ty.name.as_str(), b.ty.name.as_str()];
+        if matches!(op, "+" | "-" | "*" | "/") {
+            if kinds.contains(&"array") {
+                return crate::check::coordinates::array_binary(scope, op, a, b);
+            }
+            if kinds
+                .iter()
+                .any(|name| matches!(*name, "pair" | "tuple" | "Point"))
+            {
+                return crate::check::coordinates::binary(scope, op, a, b);
+            }
+        }
+        if matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=") && kinds.contains(&"Point") {
+            return crate::check::coordinates::compare(scope, op, a, b);
+        }
         let record = |ty: &Type| ty.name.starts_with("record:");
         if record(&a.ty) || record(&b.ty) {
             let hint = "構造体を受け取る名前付き関数を定義して呼び出してください。";
@@ -564,6 +579,26 @@ impl Value {
                     Diagnostic::new("Kumaの構造体には演算子 % を使えません").with_hint(hint)
                 );
             }
+        }
+        if a.ty.name == "bitset" || b.ty.name == "bitset" {
+            let result = match op {
+                "<<" | ">>"
+                    if a.ty.name == "bitset" && matches!(b.ty.name.as_str(), "i32" | "i64") =>
+                {
+                    a.ty.clone()
+                }
+                "&" | "|" | "^" if a.ty == b.ty => a.ty.clone(),
+                "==" | "!=" if a.ty == b.ty => Type::named("bool"),
+                _ => {
+                    return Err(Diagnostic::new(format!(
+                        "演算 {op} に {} と {} は使えません",
+                        a.ty, b.ty
+                    )));
+                }
+            };
+            return ordered(scope, &[a, b], result, |n| {
+                format!("({} {op} {})", n[0], n[1])
+            });
         }
         if crate::wide::wide_scalar(&a.ty)
             || crate::wide::wide_scalar(&b.ty)

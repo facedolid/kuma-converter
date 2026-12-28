@@ -55,6 +55,9 @@ pub(super) fn handles(scope: &Scope, node: &Expr<'_>) -> bool {
         return matches!(name, COORD | SMALLEST | WAVELET | WEIGHTED | "compress")
             && scope.find(name).is_none();
     }
+    if matches!(name, "has_index" | "in_range") {
+        return true;
+    }
     // indices() is unique to coordinate compressors. An inferred arrow
     // return type becomes known only after type-checking its receiver.
     if name == "indices"
@@ -93,6 +96,64 @@ fn probes(kind: &str, name: &str) -> u64 {
 }
 
 impl Checker<'_> {
+    fn has_index(
+        &mut self,
+        scope: &mut Scope,
+        node: &Expr<'_>,
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        let source = &node.args[0];
+        let owner = self.expr(scope, source, None, protected)?;
+        let sequence = |name: &str| matches!(name, "vec" | "array" | "deque" | "string");
+        let kind = owner.ty.name.as_str();
+        if !sequence(kind) && kind != "Point" {
+            return Err(Diagnostic::new(
+                "has_index は配列・固定長配列・deque・文字列・Point に使ってください",
+            ));
+        }
+        let grid = !matches!(kind, "string" | "Point")
+            && owner.ty.args.first().is_some_and(|row| sequence(&row.name));
+        if node.args.len() == 3 && !grid {
+            return Err(Diagnostic::new(
+                "has_index(r, c) には行ごとに添字でアクセスできる配列が必要です",
+            ));
+        }
+        let guarded = guarded(protected, &owner);
+        let mut values = vec![owner];
+        for index in &node.args[1..] {
+            values.push(self.expr(scope, index, None, &guarded)?);
+        }
+        let coord = &values[1].ty;
+        let pair =
+            grid && values.len() == 2 && matches!(coord.name.as_str(), "pair" | "tuple" | "Point");
+        if pair {
+            if coord.name != "Point" && coord.args.len() != 2 {
+                return Err(Diagnostic::new(
+                    "has_index(p) の座標は (行, 列) の2要素にしてください",
+                )
+                .at(node.args[1].site));
+            }
+            if !super::utility::point(coord) {
+                return Err(
+                    Diagnostic::new("has_index(p) の行・列には整数を指定してください")
+                        .at(node.args[1].site),
+                );
+            }
+        } else if values[1..].iter().any(|v| !v.ty.is_integer()) {
+            return Err(Diagnostic::new(
+                "has_index の添字には整数を指定してください",
+            ));
+        }
+        ordered_with_borrow(scope, &values, Type::named("bool"), true, |ns| {
+            let indices = if pair {
+                super::utility::grid_indices(&ns[1], coord).join(", ")
+            } else {
+                ns[1..].join(", ")
+            };
+            format!("::kuma_rt::has_index({}, {indices})", ns[0])
+        })
+    }
+
     pub(super) fn sequence_index(
         &mut self,
         scope: &mut Scope,
@@ -111,6 +172,29 @@ impl Checker<'_> {
             }
             _ => return Err(unsupported("sequence index")),
         };
+        if method && name == "has_index" {
+            if options || !types.is_empty() || !matches!(n.args.len(), 2 | 3) {
+                return Err(Diagnostic::new(
+                    "has_index(i) または has_index(r, c) を使ってください",
+                ));
+            }
+            return self.has_index(scope, n, protected);
+        }
+        if method && name == "in_range" {
+            if options || !types.is_empty() || n.args.len() != 2 {
+                return Err(Diagnostic::new("x.in_range(整数範囲) と書いてください"));
+            }
+            let x = self.expr(scope, &n.args[0], None, protected)?;
+            let range = self.expr(scope, &n.args[1], None, protected)?;
+            if !x.ty.is_integer() || range.ty.name != "range" {
+                return Err(Diagnostic::new(
+                    "in_range は整数に使い、引数に整数範囲を指定してください",
+                ));
+            }
+            return snapshots(scope, &[x, range], Type::named("bool"), |ns| {
+                format!("{}.contains({})", ns[1], ns[0])
+            });
+        }
         if !method && self.records.contains(name) {
             if matches!(n.kind, E::Call { .. }) {
                 scope.record_use(name, n.site);

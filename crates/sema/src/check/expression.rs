@@ -52,7 +52,9 @@ impl Checker<'_> {
                     .get("trace")
                     .map_or_else(|| "trace".to_owned(), |f| f.signature.code.clone()),
             ),
-            E::Standard(name) => Some(format!("std::{name}")),
+            E::Acl { name, .. } => Some(format!("atcoder::{name}")),
+            E::StandardInit { ty, .. } => Some(format!("std::{ty}")),
+            E::Standard(name) | E::StandardTemplate { name, .. } => Some(format!("std::{name}")),
             E::CallSpread { name, .. }
             | E::KeywordCall { name, .. }
             | E::TypedOptions { name, .. } => Some((*name).to_owned()),
@@ -178,6 +180,9 @@ impl Checker<'_> {
         copy_type: Option<&Type>,
         protected: &BTreeSet<String>,
     ) -> Result<Value> {
+        if super::qualified_acl::handles(scope, n, hint) {
+            return self.qualified_acl(scope, n, hint, protected);
+        }
         if super::recursion::handles(scope, n, &self.records) {
             return self.recursive_call(scope, n, protected);
         }
@@ -214,25 +219,24 @@ impl Checker<'_> {
         {
             return self.compressor(scope, n, hint, protected);
         }
-        if matches!(
-            &n.kind,
-            E::Call {
-                name: "swap",
-                method: false,
-                ..
-            } | E::KeywordCall {
-                name: "swap",
-                method: false,
-                ..
-            } | E::TypedOptions {
-                name: "swap",
-                method: false,
-                ..
-            }
-        ) && scope.find("swap").is_none()
-            && !self.records.contains("swap")
+        if let E::Call {
+            name: "swap",
+            method,
+            ..
+        }
+        | E::KeywordCall {
+            name: "swap",
+            method,
+            ..
+        }
+        | E::TypedOptions {
+            name: "swap",
+            method,
+            ..
+        } = &n.kind
+            && (*method || scope.find("swap").is_none() && !self.records.contains("swap"))
         {
-            return self.swap_values(scope, n, protected);
+            return self.swap_values(scope, n, *method, protected);
         }
         if let E::Call { name, method, .. } | E::KeywordCall { name, method, .. } = &n.kind
             && super::sequence_write::handles(name, *method)
@@ -692,6 +696,11 @@ impl Checker<'_> {
                     name: "graph_from_edges",
                     method: false,
                     ..
+                }
+                | E::TypedOptions {
+                    name: "graph_from_edges",
+                    method: false,
+                    ..
                 },
                 _,
             ) if scope.find("graph_from_edges").is_none() => {
@@ -706,6 +715,17 @@ impl Checker<'_> {
                 _,
             ) if scope.find("graph").is_none() => {
                 self.construct_graph(scope, n, &[], hint, protected)
+            }
+            (
+                E::TypedOptions {
+                    name: "graph",
+                    method: false,
+                    types,
+                    ..
+                },
+                _,
+            ) if scope.find("graph").is_none() => {
+                self.construct_graph(scope, n, types, hint, protected)
             }
             (
                 E::Call {
@@ -779,13 +799,91 @@ impl Checker<'_> {
             ) if matches!(*name, "has_value" | "value_or" | "value") => {
                 self.optional_member(scope, n, name, protected)
             }
-            (E::VectorList, _) => {
+            (E::AclVectorList, _) => {
                 let ty = hint
-                    .filter(|ty| ty.name == "vec")
-                    .ok_or_else(|| unsupported("vector initializer"))?;
-                self.vector_list(scope, args, ty, protected)
+                    .filter(|ty| ty.name == "vec" && ty.args.first().is_some_and(Type::is_modint))
+                    .ok_or_else(|| unsupported("ACL vector initializer"))?;
+                self.vector_list_with_acl(scope, args, ty, protected, true)
             }
-            (E::DirectInit | E::DefaultInit, _) => {
+            (E::DirectInit { .. } | E::DefaultInit, _) => {
+                if let (E::DirectInit { braced }, Some(ty)) = (&n.kind, hint) {
+                    if args.is_empty() && ty.name != "void" {
+                        let cpp = ty.cpp().ok_or_else(|| unsupported("initializer type"))?;
+                        return Ok(Value::new(
+                            format!("std::type_identity_t<{cpp}>{{}}"),
+                            ty.clone(),
+                        ));
+                    }
+                    match ty.name.as_str() {
+                        kind if super::map_entries::associative(kind) => {
+                            return self.direct_associative(scope, n, ty, *braced, protected);
+                        }
+                        "matrix" => return self.direct_matrix(scope, n, ty, *braced, protected),
+                        "union_find" | "weighted_union_find" | "fenwick" | "range_fenwick" => {
+                            return self.acl_container(scope, n, hint, protected);
+                        }
+                        "comb" => return self.math_call(scope, n, hint, protected),
+                        "graph" => return self.construct_graph(scope, n, &[], hint, protected),
+                        "segment_tree" if args.len() < 3 => {
+                            return self.additive_tree(scope, n, &[], hint, protected);
+                        }
+                        "segment_tree" => {
+                            return self.named_segment_tree(scope, n, &[], hint, protected);
+                        }
+                        "array" => return self.direct_array(scope, n, ty, *braced, protected),
+                        kind if *braced
+                            && (super::adaptors::handles(kind)
+                                || matches!(kind, "deque" | "list" | "setpq")) =>
+                        {
+                            return self.listed_sequence(scope, n, ty, protected);
+                        }
+                        "setpq" => return self.storage(scope, n, hint, hint, protected),
+                        "deque" | "list" => return self.linear(scope, n, hint, protected),
+                        "pair" | "tuple" if args.len() == 1 => {
+                            let arg = &args[0];
+                            let v = self.expr(scope, arg, hint, protected)?;
+                            v.ty.owned(false).map_err(|e| e.at(arg.site))?;
+                            return v
+                                .convert(ty, infer::Context::Implicit)
+                                .map_err(|e| e.at(arg.site));
+                        }
+                        "pair" => return self.pair(scope, args, &[], hint, protected),
+                        "tuple" => {
+                            if ty.args.len() != args.len() {
+                                return Err(Diagnostic::new(
+                                    "タプルの要素数が代入先と一致しません",
+                                ));
+                            }
+                            let fields = args
+                                .iter()
+                                .zip(&ty.args)
+                                .map(|(arg, t)| self.expr(scope, arg, Some(t), protected))
+                                .collect::<Result<Vec<_>>>()?;
+                            return Value::tuple(scope, fields, hint);
+                        }
+                        _ if ty.is_modint() => {
+                            let [arg] = args else {
+                                return Err(Diagnostic::new(
+                                    "modint の直接初期化には値を1つ指定してください",
+                                ));
+                            };
+                            let v = self.expr(scope, arg, None, protected)?;
+                            if &v.ty == ty {
+                                return Ok(v);
+                            }
+                            if !v.ty.is_integer() {
+                                return Err(Diagnostic::new(format!(
+                                    "{} の引数は整数にしてください",
+                                    ty.name
+                                ))
+                                .at(arg.site));
+                            }
+                            let cpp = ty.cpp().ok_or_else(|| unsupported("modint type"))?;
+                            return Ok(Value::new(format!("{cpp}({})", v.code), ty.clone()));
+                        }
+                        _ => {}
+                    }
+                }
                 if hint.is_some_and(|ty| {
                     matches!(
                         ty.name.as_str(),
@@ -819,6 +917,9 @@ impl Checker<'_> {
                 }
                 if hint.is_some_and(|ty| ty.name == "optional") {
                     return self.optional(scope, n, hint, protected);
+                }
+                if let Some(ty) = hint.filter(|ty| ty.name == "lazy_segment_tree") {
+                    return self.direct_lazy(scope, n, ty, protected);
                 }
                 if hint.is_some_and(|ty| super::adaptors::handles(&ty.name)) {
                     return self.adaptor(scope, n, hint, protected);
@@ -868,7 +969,29 @@ impl Checker<'_> {
                         return Ok(Value::new("{}", ty.clone()));
                     }
                 } else if ty.name == "vec" {
+                    if matches!(n.kind, E::DirectInit { braced: true }) {
+                        return self.vector_list(scope, args, ty, protected);
+                    }
                     return self.vector(scope, args, &[], Some(ty), protected);
+                } else if matches!(ty.name.as_str(), "pair" | "tuple") {
+                    if args.len() != ty.args.len() {
+                        return Err(Diagnostic::new("組の要素数を宣言した型に揃えてください"));
+                    }
+                    let fields = args
+                        .iter()
+                        .zip(&ty.args)
+                        .map(|(arg, target)| {
+                            self.expr(scope, arg, Some(target), protected)?
+                                .convert(target, infer::Context::Implicit)
+                                .map_err(|e| e.at(arg.site))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let cpp = ty
+                        .cpp()
+                        .ok_or_else(|| unsupported("aggregate initializer"))?;
+                    return crate::value::ordered(scope, &fields, ty.clone(), |names| {
+                        format!("{cpp}{{{}}}", names.join(", "))
+                    });
                 } else if let Some(record) = ty.name.strip_prefix("record:") {
                     return self.construct_record(scope, n, record, true, protected);
                 } else if ty.is_numeric() || matches!(ty.name.as_str(), "bool" | "char" | "string")
@@ -1018,6 +1141,14 @@ impl Checker<'_> {
                 _,
             ) if super::adaptors::handles(name) => self.adaptor(scope, n, hint, protected),
             (
+                E::TypedOptions {
+                    name: "max_heap",
+                    method: false,
+                    ..
+                },
+                _,
+            ) if scope.find("max_heap").is_none() => self.adaptor(scope, n, hint, protected),
+            (
                 E::KeywordCall {
                     name: "array" | "in_array",
                     method: false,
@@ -1077,6 +1208,27 @@ impl Checker<'_> {
                 },
                 _,
             ) => Err(Diagnostic::new("集約には位置引数を指定してください")),
+            (
+                E::Call {
+                    name: "graphical_print",
+                    method: false,
+                    types,
+                },
+                _,
+            ) if scope.find("graphical_print").is_none()
+                && !self.records.contains("graphical_print") =>
+            {
+                if !types.is_empty() || args.is_empty() {
+                    return Err(Diagnostic::new(
+                        "graphical_print には描画する値を位置引数で指定してください",
+                    ));
+                }
+                let values = args
+                    .iter()
+                    .map(|arg| self.expr(scope, arg, None, protected))
+                    .collect::<Result<Vec<_>>>()?;
+                output::graphical(scope, args, values)
+            }
             (E::Trace(labels), _) => {
                 let mut values = Vec::with_capacity(args.len());
                 for arg in args {
@@ -1293,13 +1445,21 @@ impl Checker<'_> {
                 Ok(Value::new("", Type::named("function")))
             }
             (E::Native(annotation), _) => self.native(scope, n, *annotation, protected),
-            (E::Standard("find"), _) => self.iterator(scope, n, "find", protected),
+            (E::Standard(name), _) if super::standard::search_iterator(name) => {
+                self.iterator(scope, n, name, protected)
+            }
             (E::ScalarUpdate { .. }, [_]) => self.scalar_update(scope, n, protected, false),
             (E::Unary("*"), [_]) => self.iterator(scope, n, "*", protected),
             (E::Binary("==" | "!=" | "<" | "<=" | ">" | ">=" | "+" | "-"), [_, _]) => {
                 self.iterator_binary(scope, n, protected, false)
             }
-            (E::Standard(name), _) => self.standard(scope, n, name, protected),
+            (E::StandardInit { ty, braced }, _) => {
+                self.standard_init(scope, n, ty, *braced, protected)
+            }
+            (E::Standard(name), _) => self.qualified(scope, n, name, None, protected),
+            (E::StandardTemplate { name, types }, _) => {
+                self.qualified(scope, n, name, Some(types), protected)
+            }
             (E::Unary(op), [child]) => {
                 if *op == "-"
                     && let E::Literal { ty: "i64", raw } = child.kind
@@ -1329,9 +1489,6 @@ impl Checker<'_> {
                     return super::modint::binary(scope, op, a, b);
                 }
                 Value::binary_operand(scope, op, a, b, left.is_print_call())
-            }
-            (E::Slice(parts), [base, rest @ ..]) if super::sorted_list::source(scope, base) => {
-                self.sorted_slice(scope, base, rest, *parts, protected)
             }
             (E::Slice(_), _) => self.slice(scope, n, protected),
             (E::Index, [owner, subscript]) => Ok(self
@@ -1428,6 +1585,21 @@ impl Checker<'_> {
                 },
                 _,
             ) => {
+                if *method
+                    && let Some(base) = args.first()
+                    && (matches!(*name, "x" | "y" | "z" | "rot90_right" | "rot90_left")
+                        || matches!(*name, "size" | "at" | "empty")
+                            && super::coordinates::point_receiver(scope, base))
+                {
+                    return self.point_method(scope, n, name, protected);
+                }
+                if !*method
+                    && *name == "make_point"
+                    && scope.find(name).is_none()
+                    && !self.records.contains(name)
+                {
+                    return self.make_point(scope, n, protected);
+                }
                 if *method && *name == "what" {
                     return self.exception_what(scope, args, !types.is_empty(), protected);
                 }
@@ -1937,6 +2109,8 @@ impl Checker<'_> {
                                 | "push_back"
                                 | "push_front"
                                 | "append"
+                                | "add_assign"
+                                | "sub_assign"
                                 | "pop_back"
                                 | "clear"
                                 | "empty"
@@ -2177,7 +2351,7 @@ impl Checker<'_> {
                         Value::extrema(scope, op, values.try_into().unwrap())
                     }
                     "i32" | "i64" | "i128" | "u32" | "u64" | "u128" | "ld" | "f64" | "double"
-                    | "ll" | "int"
+                    | "ll" | "longlong" | "int"
                         if !*method && values.len() == 1 =>
                     {
                         let (value, feature) =

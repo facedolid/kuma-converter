@@ -24,6 +24,10 @@ pub(super) fn extra(name: &str) -> bool {
     is_map(name) || matches!(name, "multiset" | "unordered_set" | "unordered_multiset")
 }
 
+pub(super) fn associative(kind: &str) -> bool {
+    matches!(kind, "dict" | "set") || extra(kind)
+}
+
 pub(super) fn handles(scope: &Scope, node: &Expr<'_>) -> bool {
     let (name, method) = match node.kind {
         E::Call { name, method, .. } | E::KeywordCall { name, method, .. } => (name, method),
@@ -34,8 +38,19 @@ pub(super) fn handles(scope: &Scope, node: &Expr<'_>) -> bool {
             return false;
         }
         if name != "contains" {
-            return is_map(name);
+            return is_map(name) || name == "get_or";
         }
+    }
+    if matches!(
+        name,
+        "lower_bound" | "upper_bound" | "equal_range" | "extract" | "merge"
+    ) {
+        return node.args.first().is_some_and(|owner| {
+            matches!(name, "equal_range" | "extract")
+                || super::utility::declared_type(scope, owner)
+                    .is_some_and(|ty| associative(&ty.name))
+                || matches!(owner.kind, E::Call { name, method:false,.. } if associative(name))
+        });
     }
     if !bucket_method(name)
         && !matches!(
@@ -96,6 +111,155 @@ fn bucket_method(name: &str) -> bool {
 }
 
 impl Checker<'_> {
+    /// Braces are ordered element initializers. A same-type copy must keep the
+    /// original hash policy, so recognize it before converting a row sequence.
+    pub(super) fn direct_associative(
+        &mut self,
+        scope: &mut Scope,
+        node: &Expr<'_>,
+        ty: &Type,
+        braced: bool,
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        let kind = ty.name.as_str();
+        let key = &ty.args[0];
+        let mapped = ty.args.get(1);
+        if !braced {
+            let [arg] = node.args.as_slice() else {
+                return Err(Diagnostic::new(format!(
+                    "{kind} の型引数と引数を確認してください"
+                )));
+            };
+            let row = if mapped.is_some() {
+                Type::new("tuple", ty.args.clone())
+            } else {
+                key.clone()
+            };
+            let hint = Type::new("vec", vec![row]);
+            let source = self.expr_with_copy(scope, arg, Some(&hint), Some(ty), protected)?;
+            if &source.ty == ty {
+                source.ty.owned(false).map_err(|e| e.at(arg.site))?;
+                return Ok(source);
+            }
+            let call = Expr {
+                site: node.site,
+                kind: E::Call {
+                    name: kind,
+                    types: vec![],
+                    method: false,
+                },
+                args: vec![super::reference::resolved(arg.site, source)],
+            };
+            return match kind {
+                "dict" => self.dictionary(scope, &call, kind, &[], Some(ty), protected),
+                "set" | "multiset" => self.ordered_set(scope, &call, Some(ty), protected),
+                "unordered_set" | "unordered_multiset" => {
+                    self.hash_set(scope, &call, Some(ty), protected)
+                }
+                _ => self.construct_entries(scope, &call, kind, ty.args.clone(), protected),
+            };
+        }
+        if kind.starts_with("unordered_") {
+            if !hashable(key) {
+                return Err(Diagnostic::new(format!(
+                    "{kind} のキー型には数値・文字列・char・bool、または32/64ビット整数のPointを使ってください"
+                )));
+            }
+        } else {
+            check_key_work(&self.records, key)?;
+            if !(accepts_key(&self.records, key, KeyOrder::Optional)
+                || accepts_key(&self.records, key, KeyOrder::Collection))
+            {
+                return Err(Diagnostic::new(format!(
+                    "{kind} のキー型には比較できる所有値を使ってください"
+                )));
+            }
+        }
+        let method = if matches!(kind, "dict" | "unordered_map") {
+            "insert_or_assign"
+        } else {
+            "emplace"
+        };
+        let copy = (node.args.len() == 1).then_some(ty);
+        let target = scope.fresh("initial_container");
+        let mut lines = vec![format!("{} {target};", cpp(ty)?)];
+        let k = cpp(key)?;
+        for item in &node.args {
+            let name = scope.fresh("initial_key");
+            let check = dictionary::nested_check_with(
+                Some(&self.records),
+                scope,
+                key,
+                &name,
+                "::ac_detail::validate_ordered_finite",
+            );
+            let Some(elem) = mapped else {
+                let value = self.expr_with_copy(scope, item, Some(key), copy, protected)?;
+                value.ty.owned(false).map_err(|e| e.at(item.site))?;
+                if copy == Some(&value.ty) {
+                    return Ok(value);
+                }
+                let v = value
+                    .convert(key, Context::Implicit)
+                    .map_err(|e| e.at(item.site))?;
+                lines.push(format!(
+                    "{{ {k} {name} = {}; {check}{target}.emplace(std::move({name})); }}",
+                    v.code
+                ));
+                continue;
+            };
+            let invalid =
+                || Diagnostic::new("辞書の初期値はキーと値の組にしてください").at(item.site);
+            let (setup, kv, v) = if matches!(item.kind, E::DirectInit { .. } | E::Tuple) {
+                let [a, b] = item.args.as_slice() else {
+                    return Err(invalid());
+                };
+                let kv = self
+                    .expr(scope, a, Some(key), protected)?
+                    .convert(key, Context::Implicit)
+                    .map_err(|e| e.at(a.site))?;
+                let v = self
+                    .expr(scope, b, Some(elem), protected)?
+                    .convert(elem, Context::Implicit)
+                    .map_err(|e| e.at(b.site))?;
+                (String::new(), kv, v)
+            } else {
+                let row = self.expr_with_copy(
+                    scope,
+                    item,
+                    Some(&Type::new("pair", ty.args.clone())),
+                    copy,
+                    protected,
+                )?;
+                if copy == Some(&row.ty) {
+                    row.ty.owned(false).map_err(|e| e.at(item.site))?;
+                    return Ok(row);
+                }
+                if !matches!(row.ty.name.as_str(), "pair" | "tuple") || row.ty.args.len() != 2 {
+                    return Err(invalid());
+                }
+                let tmp = scope.fresh("initial_row");
+                let field = |i: usize| {
+                    Value::new(
+                        format!("std::get<{i}>(std::move({tmp}))"),
+                        row.ty.args[i].clone(),
+                    )
+                    .convert(&ty.args[i], Context::Implicit)
+                    .map_err(|e| e.at(item.site))
+                };
+                (format!("auto {tmp} = {}; ", row.code), field(0)?, field(1)?)
+            };
+            kv.ty.owned(false).map_err(|e| e.at(item.site))?;
+            v.ty.owned(false).map_err(|e| e.at(item.site))?;
+            lines.push(format!("{{ {setup}{k} {name} = {}; {check}{} value = {}; {target}.{method}(std::move({name}), std::move(value)); }}",kv.code,cpp(elem)?,v.code));
+        }
+        lines.push(format!("return {target};"));
+        Ok(Value::new(
+            format!("([&]() {{ {} }}())", lines.join(" ")),
+            ty.clone(),
+        ))
+    }
+
     pub(super) fn map_entries(
         &mut self,
         scope: &mut Scope,
@@ -113,6 +277,9 @@ impl Checker<'_> {
             E::KeywordCall { name, .. } => (*name, &[][..], true),
             _ => return Err(unsupported("associative call")),
         };
+        if name == "get_or" {
+            return self.get_or(scope, node, protected);
+        }
         if is_map(name) {
             if keywords || node.args.len() > 1 || !types.is_empty() && types.len() != 2 {
                 return Err(Diagnostic::new(format!(
@@ -209,6 +376,204 @@ impl Checker<'_> {
         }
     }
 
+    fn get_or(
+        &mut self,
+        scope: &mut Scope,
+        node: &Expr<'_>,
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        if !matches!(&node.kind,E::Call{types,..} if types.is_empty()) || node.args.len() != 3 {
+            return Err(Diagnostic::new("get_or(d, key, fallback) と書いてください"));
+        }
+        let args = &node.args;
+        let d = self.expr(scope, &args[0], None, protected)?;
+        if d.ty.name != "dict" && !is_map(&d.ty.name) {
+            return Err(Diagnostic::new("get_or には辞書を渡してください").at(args[0].site));
+        }
+        let guard = super::dispatch_graph::guarded(protected, &d);
+        let key = &d.ty.args[0];
+        let mapped = &d.ty.args[1];
+        let mut values = Vec::with_capacity(2);
+        for (arg, ty) in args[1..].iter().zip(&d.ty.args) {
+            let value = self
+                .expr(scope, arg, Some(ty), &guard)?
+                .convert(ty, Context::Implicit)
+                .map_err(|e| e.at(arg.site))?;
+            value.ty.owned(false)?;
+            values.push(value);
+        }
+        let owner = scope.fresh("get_or_source");
+        let lookup =
+            dictionary::ordered_keys(scope, &values, mapped.clone(), false, |scope, ns| {
+                let check = dictionary::key_check(&self.records, scope, key, &ns[0]);
+                let call = format!("::get_or({owner}, {}, {})", ns[0], ns[1]);
+                if check.is_empty() {
+                    call
+                } else {
+                    format!("([&]() {{ {check}return {call}; }}())")
+                }
+            })?;
+        Ok(Value::new(
+            format!(
+                "([&]() {{ auto&& {owner} = {}; return {}; }}())",
+                d.code, lookup.code
+            ),
+            mapped.clone(),
+        ))
+    }
+
+    fn merge_entries(
+        &mut self,
+        scope: &mut Scope,
+        node: &Expr<'_>,
+        owner: Value,
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        if !matches!(&node.kind,E::Call{types,..} if types.is_empty()) || node.args.len() != 2 {
+            return Err(Diagnostic::new(
+                "集合・辞書の merge(移動元) と書いてください",
+            ));
+        }
+        owner
+            .writable_in(scope, protected)
+            .map_err(|e| e.at(node.args[0].site))?;
+        let other = &node.args[1];
+        let src = self.expr(
+            scope,
+            other,
+            None,
+            &super::dispatch_graph::guarded(protected, &owner),
+        )?;
+        let hashed = owner.ty.name.starts_with("unordered_");
+        if !associative(&src.ty.name)
+            || owner.ty.args != src.ty.args
+            || hashed != src.ty.name.starts_with("unordered_")
+        {
+            return Err(Diagnostic::new(
+                "merge では順序付き・ハッシュ型の種類とキー・値の型を揃えてください",
+            )
+            .at(other.site));
+        }
+        src.writable_in(scope, protected)
+            .map_err(|e| e.at(other.site))?;
+        let same = owner.ty == src.ty;
+        let unique = matches!(owner.ty.name.as_str(), "unordered_set" | "unordered_map");
+        if hashed {
+            scope.effects.header_features.insert(HeaderFeature::Hash);
+        }
+        crate::value::ordered_with_borrow(scope, &[owner, src], Type::named("void"), true, |ns| {
+            let (a, b) = (&ns[0], &ns[1]);
+            let mut call = format!("{a}.merge({b})");
+            if hashed {
+                call = format!(
+                    "::ac_detail::algorithm::check_hash_merge_growth<{unique}>({a}, {b}); {call}"
+                );
+            }
+            if same {
+                format!(
+                    "([&]() {{ if (std::addressof({a}) != std::addressof({b})) {{ {call}; }} }}())"
+                )
+            } else if hashed {
+                format!("([&]() {{ {call}; }}())")
+            } else {
+                call
+            }
+        })
+    }
+
+    pub(super) fn entry_lookup(
+        &mut self,
+        scope: &mut Scope,
+        node: &Expr<'_>,
+        name: &str,
+        owner: Value,
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        let kind = owner.ty.name.as_str();
+        if !associative(kind) {
+            return Err(unsupported(name));
+        }
+        let extract = name == "extract";
+        if node.args.len() != 2
+            || !matches!(&node.kind,E::Call{types,..} if types.is_empty())
+            || (kind.starts_with("unordered_") && matches!(name, "lower_bound" | "upper_bound"))
+        {
+            return Err(Diagnostic::new(if extract {
+                format!("{kind}.extract(key) と書いてください")
+            } else {
+                format!("{kind} の {name} の引数を確認してください")
+            }));
+        }
+        if extract {
+            owner
+                .writable_in(scope, protected)
+                .map_err(|e| e.at(node.args[0].site))?;
+        }
+        let guard = super::dispatch_graph::guarded(protected, &owner);
+        let key = owner.ty.args[0].clone();
+        let arg = &node.args[1];
+        let needle = self
+            .expr(scope, arg, Some(&key), &guard)?
+            .convert(&key, Context::Implicit)
+            .map_err(|e| e.at(arg.site))?;
+        let mapped = owner.ty.args.len() == 2;
+        let entry = if mapped {
+            Type::new("pair", owner.ty.args.clone())
+        } else {
+            key.clone()
+        };
+        let result = Type::new(
+            if name == "equal_range" {
+                "vec"
+            } else {
+                "optional"
+            },
+            vec![entry.clone()],
+        );
+        let multi = matches!(kind, "multiset" | "multimap");
+        let out = cpp(&result)?;
+        let item = cpp(&entry)?;
+        dictionary::ordered_keys(scope, &[owner, needle], result, true, |scope, ns| {
+            let (base, key_name) = (&ns[0], &ns[1]);
+            let check = dictionary::nested_check(scope, &key, key_name);
+            if extract {
+                let lookup = if multi {
+                    format!(
+                        "const auto [first, last] = {base}.equal_range({key_name}); if (first == last) return std::nullopt; "
+                    )
+                } else {
+                    format!(
+                        "const auto first = {base}.find({key_name}); if (first == {base}.end()) return std::nullopt; "
+                    )
+                };
+                let parts = if mapped {
+                    "std::move(node.key()), std::move(node.mapped())"
+                } else {
+                    "std::move(node.value())"
+                };
+                // If a move can throw, erase only after constructing the returned value.
+                return format!(
+                    "([&]() -> {out} {{ {check}{lookup}if constexpr (std::is_nothrow_move_constructible_v<{item}>) {{ \
+                    auto node = {base}.extract(first); return {out}(std::in_place, {parts}); \
+                    }} else {{ using Container = std::remove_reference_t<decltype({base})>; \
+                    struct EraseOnSuccess {{ Container& owner; typename Container::iterator first; \
+                    int exceptions = std::uncaught_exceptions(); \
+                    ~EraseOnSuccess() {{ if (exceptions == std::uncaught_exceptions()) owner.erase(first); }} }}; \
+                    const EraseOnSuccess commit{{{base}, first}}; return {out}(std::in_place, *first); }} }}())"
+                );
+            }
+            let call = format!("{base}.{name}({key_name})");
+            let body = if name == "equal_range" {
+                format!("const auto [first, last] = {call}; return {out}(first, last);")
+            } else {
+                format!(
+                    "const auto found = {call}; if (found == {base}.end()) return {out}{{}}; return {out}(std::in_place, *found);"
+                )
+            };
+            format!("([&]() {{ {check}{body} }}())")
+        })
+    }
+
     pub(super) fn associative_method(
         &mut self,
         scope: &mut Scope,
@@ -220,6 +585,15 @@ impl Checker<'_> {
         let args = &node.args[1..];
         let kind = owner.ty.name.as_str();
         let plain = matches!(&node.kind, E::Call { types,.. } if types.is_empty());
+        if matches!(
+            name,
+            "lower_bound" | "upper_bound" | "equal_range" | "extract"
+        ) {
+            return self.entry_lookup(scope, node, name, owner, protected);
+        }
+        if name == "merge" && associative(kind) {
+            return self.merge_entries(scope, node, owner, protected);
+        }
         if name == "at" && kind == "unordered_map" {
             return self.dictionary_at(scope, node, owner, false, protected);
         }

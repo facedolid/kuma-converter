@@ -176,7 +176,7 @@ fn next_start(code: &[char], mut pos: usize) -> Option<(Kind, usize, usize)> {
         {
             let mut open = pos + 4;
             while let Some(&c) = code.get(open) {
-                if !name_char(c) && !matches!(c, ',' | '<' | '>' | '(' | ')' | ' ' | '\t') {
+                if !name_char(c) && !matches!(c, ',' | '<' | '>' | '(' | ')' | ':' | ' ' | '\t') {
                     break;
                 }
                 open += 1;

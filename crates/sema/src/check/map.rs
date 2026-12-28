@@ -25,8 +25,8 @@ impl Checker<'_> {
             "windows_view" => return self.window_callback(scope, node, sequence, protected),
             "vec" => "map",
             "string" => "cpp_map",
-            "range" if matches!(node.kind, E::Call { method: true, .. }) => "cpp_map",
-            "range" | "bool" | "char" | "i32" | "i64" | "f64" => {
+            "dict" | "range" if matches!(node.kind, E::Call { method: true, .. }) => "cpp_map",
+            "dict" | "range" | "bool" | "char" | "i32" | "i64" | "f64" => {
                 return Err(Diagnostic::new(
                     "map は配列・文字列に対応しています（辞書・整数範囲・windowsにはメンバ記法を使ってください）",
                 ));
@@ -46,8 +46,17 @@ impl Checker<'_> {
         };
         result.owned(false)?;
         let source = scope.fresh("source");
+        // Map entries expose a value pair, not the map's pair<const K, V>.
+        let items = if sequence.ty.name == "dict" {
+            format!(
+                "::kuma_rt::forward_values<{}>({source})",
+                super::graph::cpp(&element)?
+            )
+        } else {
+            source.clone()
+        };
         let code = format!(
-            "([&]() {{ auto&& {source} = {}; return kuma_rt::{method}({source}, {arrow}); }}())",
+            "([&]() {{ auto&& {source} = {}; return kuma_rt::{method}({items}, {arrow}); }}())",
             sequence.code
         );
         Ok(Value::new(code, Type::new("vec", vec![result])))

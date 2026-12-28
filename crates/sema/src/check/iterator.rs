@@ -1,6 +1,6 @@
 //! Explicit iterators are non-escaping checked positions. Only iterator-aware
 //! operands may yield one. A dereference reads a value and releases the borrow.
-use super::{Checker, Result, standard::ordered_element};
+use super::{Checker, Result, standard};
 use crate::{
     Diagnostic, Type,
     program::{Expr, ExprKind as E},
@@ -24,7 +24,7 @@ pub(super) fn read_position(pos: Value, site: crate::Location) -> Result<Value> 
     ))
 }
 
-fn iterator_type(owner: &Type, readonly: bool, reverse: bool) -> Type {
+pub(super) fn iterator_type(owner: &Type, readonly: bool, reverse: bool) -> Type {
     let readonly = readonly
         || matches!(
             owner.name.as_str(),
@@ -88,7 +88,55 @@ fn binding_only(name: &str) -> Diagnostic {
     ))
 }
 
+fn position(scope: &Scope, name: &str) -> Result<Value> {
+    let sym = scope.lookup(name)?;
+    Ok(Value {
+        lvalue: true,
+        readonly: sym.readonly,
+        origins: sym.origins.clone(),
+        iterator_owner: sym.iterator_owner.clone(),
+        ..Value::new(&sym.code, sym.ty.clone())
+    })
+}
+
 impl Checker<'_> {
+    pub(super) fn assign_iterator(
+        &mut self,
+        scope: &mut Scope,
+        name: &str,
+        op: &str,
+        rhs: &Expr<'_>,
+        protected: &BTreeSet<String>,
+    ) -> Result<String> {
+        let left = position(scope, name)?;
+        if left.readonly || !matches!(op, "=" | "+=" | "-=") {
+            return Err(borrow(
+                "イテレータの再代入には変更可能なローカル変数と =・+=・-= を使ってください",
+            ));
+        }
+        let mut guarded = protected.clone();
+        guarded.extend(left.origins.iter().cloned());
+        let right = if op == "=" {
+            self.iterator_operand(scope, rhs, &guarded)?
+        } else {
+            let amount = self.expr(scope, rhs, None, &guarded)?;
+            shift(scope, &op[..1], [left.clone(), amount], 0, true)?
+        };
+        if right.ty != left.ty
+            && !(left.ty.name.strip_prefix("const_") == Some(right.ty.name.as_str())
+                && left.ty.args == right.ty.args)
+        {
+            return Err(borrow(
+                "イテレータの再代入では列の型・走査方向・読み取り専用の型を確認してください",
+            )
+            .at(rhs.site));
+        }
+        // Type checking cannot establish that both positions refer to the
+        // same object. The runtime rejects mismatched owners before storing.
+        scope.effects.add("ITERATOR_ASSIGN");
+        Ok(format!("({}).assign_position({});", left.code, right.code))
+    }
+
     /// The only contexts accepting iterator-valued expressions are local
     /// inference, iterator operations, and adjacent comparisons.
     pub(super) fn iterator_operand(
@@ -100,17 +148,12 @@ impl Checker<'_> {
         let result = match &node.kind {
             E::Name(name) if scope.find(name).is_some_and(|s| container(&s.ty).is_some()) => {
                 scope.record_use(name, node.site);
-                let sym = scope.lookup(name)?;
-                Ok(Value {
-                    lvalue: true,
-                    readonly: sym.readonly,
-                    origins: sym.origins.clone(),
-                    iterator_owner: sym.iterator_owner.clone(),
-                    ..Value::new(&sym.code, sym.ty.clone())
-                })
+                position(scope, name)
             }
             E::ScalarUpdate { .. } => self.scalar_update(scope, node, protected, true),
-            E::Standard("find") => self.find_iterator(scope, node, protected, true),
+            E::Standard(name) if standard::returns_iterator(name) => {
+                self.standard_algorithm(scope, node, name, protected, true)
+            }
             E::Call {
                 name: "idx_iter",
                 method: false,
@@ -141,7 +184,11 @@ impl Checker<'_> {
         protected: &BTreeSet<String>,
     ) -> Result<Value> {
         match name {
-            "find" => self.find_iterator(scope, node, protected, false),
+            name if matches!(node.kind, E::Standard(_)) && standard::search_iterator(name) => {
+                Err(borrow(format!(
+                    "std::{name} の結果は変数への束縛・比較・逆参照に使ってください"
+                )))
+            }
             "iter_idx" | "idx_iter" => self.iterator_index(scope, node, name, protected, false),
             "*" => {
                 let [arg] = node.args.as_slice() else {
@@ -155,53 +202,6 @@ impl Checker<'_> {
             }
             _ => Err(unsupported(name)),
         }
-    }
-
-    fn find_iterator(
-        &mut self,
-        scope: &mut Scope,
-        node: &Expr<'_>,
-        protected: &BTreeSet<String>,
-        allow: bool,
-    ) -> Result<Value> {
-        let range = self.standard_range(scope, node, "find", protected)?;
-        let mut guarded = protected.clone();
-        guarded.extend(range.owner.origins.iter().cloned());
-        let key = self.expr(scope, &node.args[2], None, &guarded)?;
-        if !allow {
-            return Err(borrow(
-                "std::find の結果は変数への束縛・比較・逆参照に使ってください",
-            ));
-        }
-        // std::find compares directly, including an i64 key outside i32 range.
-        let compatible = key.ty == range.element
-            || matches!(
-                (range.element.name.as_str(), key.ty.name.as_str()),
-                ("i32", "i64") | ("i64", "i32")
-            );
-        if !compatible || !ordered_element(&range.element) {
-            return Err(Diagnostic::new(
-                "std::find は同じ型の値、または i32 と i64 の間で比較できます",
-            )
-            .at(node.args[2].site));
-        }
-        scope.effects.add("ITERATOR_FROM_INDEX");
-        scope.effects.add("STOCK_VECTOR_INDEX");
-        let ty = iterator_type(&range.owner.ty, range.readonly, false);
-        let ctor = cpp(&ty)?;
-        let origins = range.owner.origins.clone();
-        let borrow = range.owner.iterator_origin();
-        let mut value = ordered_with_borrow(scope, &[range.owner, key], ty, true, |ns| {
-            let first = format!("{}.{}()", ns[0], range.begin);
-            let last = format!("{}.{}()", ns[0], range.end);
-            format!(
-                "{ctor}::from_index({}, ::std::find({first}, {last}, {}) - {first})",
-                ns[0], ns[1]
-            )
-        })?;
-        value.origins = origins;
-        value.iterator_owner = Some(borrow);
-        Ok(value)
     }
 
     fn iterator_source(
@@ -423,7 +423,7 @@ impl Checker<'_> {
                 });
             }
         }
-        let (owner, pos) = match (container(&left.ty), container(&right.ty)) {
+        let pos = match (container(&left.ty), container(&right.ty)) {
             (None, None) if left.ty.is_modint() || right.ty.is_modint() => {
                 return super::modint::binary(scope, op, left, right);
             }
@@ -472,37 +472,46 @@ impl Checker<'_> {
                     format!("{} {op} {}", ns[0], ns[1])
                 });
             }
-            (Some(owner), None) => (owner, 0),
-            (None, Some(owner)) => (owner, 1),
+            (Some(_), None) => 0,
+            (None, Some(_)) => 1,
         };
-        let movable = random_access(owner);
-        let values = [left, right];
-        let offset = 1 - pos;
-        if !matches!(op, "+" | "-")
-            || op == "-" && pos != 0
-            || !values[offset].ty.is_integer()
-            || !movable
-        {
-            return Err(Diagnostic::new(
-                "イテレータの位置移動にはランダムアクセスできる列と整数を使ってください",
-            ));
-        }
-        if !allow {
-            return Err(borrow(
-                "移動後のイテレータはローカル変数への束縛・比較・逆参照に使ってください",
-            ));
-        }
-        scope.effects.add("ITERATOR_SHIFT");
-        let mut value = ordered(scope, &values, values[pos].ty.clone(), |ns| {
-            format!(
-                "{}.template shifted<{}>({})",
-                ns[pos],
-                op == "-",
-                ns[offset]
-            )
-        })?;
-        value.origins = values[pos].origins.clone();
-        value.iterator_owner = values[pos].iterator_owner.clone();
-        Ok(value)
+        shift(scope, op, [left, right], pos, allow)
     }
+}
+
+fn shift(
+    scope: &mut Scope,
+    op: &str,
+    values: [Value; 2],
+    pos: usize,
+    allow: bool,
+) -> Result<Value> {
+    let movable = container(&values[pos].ty).is_some_and(random_access);
+    let offset = 1 - pos;
+    if !matches!(op, "+" | "-")
+        || op == "-" && pos != 0
+        || !values[offset].ty.is_integer()
+        || !movable
+    {
+        return Err(Diagnostic::new(
+            "イテレータの位置移動にはランダムアクセスできる列と整数を使ってください",
+        ));
+    }
+    if !allow {
+        return Err(borrow(
+            "移動後のイテレータはローカル変数への束縛・比較・逆参照に使ってください",
+        ));
+    }
+    scope.effects.add("ITERATOR_SHIFT");
+    let mut value = ordered(scope, &values, values[pos].ty.clone(), |ns| {
+        format!(
+            "{}.template shifted<{}>({})",
+            ns[pos],
+            op == "-",
+            ns[offset]
+        )
+    })?;
+    value.origins = values[pos].origins.clone();
+    value.iterator_owner = values[pos].iterator_owner.clone();
+    Ok(value)
 }

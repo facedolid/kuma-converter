@@ -129,6 +129,9 @@ impl Checker<'_> {
                     keywords.iter().copied().zip(opts).collect(),
                 )
             }
+            E::DirectInit { braced: false } if hint.is_some_and(|t| t.name == "setpq") => {
+                ("setpq", false, &[][..], args, vec![])
+            }
             _ => return Err(unsupported("storage call")),
         };
         if method {

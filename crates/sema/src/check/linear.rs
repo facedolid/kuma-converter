@@ -32,6 +32,13 @@ impl Checker<'_> {
                 method: false,
                 ..
             } => (*name, &[][..], true),
+            E::DirectInit { braced: false } => (
+                hint.ok_or_else(|| unsupported("linear type"))?
+                    .name
+                    .as_str(),
+                &[][..],
+                false,
+            ),
             _ => return Err(unsupported("linear constructor")),
         };
         let args = &node.args;
@@ -52,9 +59,10 @@ impl Checker<'_> {
         if let Some(ty) = &explicit {
             scope.effects.annotation(ty);
         }
+        let direct = matches!(node.kind, E::DirectInit { .. });
         let element = explicit
             .as_ref()
-            .or_else(|| contextual.filter(|_| kind == "list"));
+            .or_else(|| contextual.filter(|_| direct || kind == "list"));
         let Some(first) = args.first() else {
             let result =
                 self.linear_type(kind, element.cloned().unwrap_or_else(|| Type::named("i64")))?;
@@ -90,7 +98,13 @@ impl Checker<'_> {
                     .or_else(|| super::utility::empty_array(first).then(|| Type::named("i64")))
                     .map(|ty| Type::new("vec", vec![ty]))
             };
-            self.expr(scope, first, expected.as_ref(), protected)?
+            self.expr_with_copy(
+                scope,
+                first,
+                expected.as_ref(),
+                hint.filter(|_| direct),
+                protected,
+            )?
         };
         if args.len() == 2 || source.ty.is_integer() {
             if !source.ty.is_integer() {
@@ -319,7 +333,7 @@ impl Checker<'_> {
         // Push infers its operand independently. Convert to the stored type
         // only after checking the argument, while guarding the receiver.
         let element = receiver.ty.args.first().ok_or_else(|| unsupported(kind))?;
-        let item = if matches!(arg.kind, E::DirectInit) {
+        let item = if matches!(arg.kind, E::DirectInit { .. }) {
             if !matches!(element.name.as_str(), "pair" | "tuple" | "Point")
                 && !element.name.starts_with("record:")
             {

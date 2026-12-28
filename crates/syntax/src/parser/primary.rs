@@ -42,6 +42,16 @@ impl Parser {
         if self.text() == "(" && self.parenthesized_lambda() {
             return self.lambda_parameters();
         }
+        if self.pure_v2
+            && self.text() == "::"
+            && matches!(self.next(1), "std" | "atcoder")
+            && self.next(2) == "::"
+        {
+            self.take();
+        }
+        if self.pure_v2 && self.text() == "std" && self.standard_type_head(0) {
+            return self.standard_init();
+        }
         let token = self.take();
         if matches!(token.kind.as_str(), "NUMBER" | "STRING" | "CHAR")
             || matches!(token.text.as_str(), "true" | "false")
@@ -53,15 +63,10 @@ impl Parser {
             return self.collection(token);
         }
         if self.pure_v2 && token.text == "std" && self.accept("::") {
-            let name = self.identifier()?;
-            let Some(header) = std_header(&name.text) else {
-                return Err(
-                    KumaError::new("この標準関数は cpp の中で呼び出してください", name)
-                        .with_code("KUMA_V2_CPP"),
-                );
-            };
-            types::require_std_header(&name, header, &self.standard_headers)?;
-            return self.simple_call("std_call", name);
+            return self.standard_call();
+        }
+        if self.pure_v2 && token.text == "atcoder" && self.accept("::") {
+            return self.acl_call();
         }
         if self.pure_mode
             && token.text == "cpp"
@@ -119,7 +124,7 @@ impl Parser {
             && ty.ends_with('>')
             && ty
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "_,<>() \t".contains(c))
+                .all(|c| c.is_ascii_alphanumeric() || "_,<>() :\t".contains(c))
     }
     pub(super) fn cpp_region(&mut self, start: Token, expression: bool) -> Result<Node, KumaError> {
         let ty = if expression {
@@ -142,6 +147,149 @@ impl Parser {
                 .with_value(ty)
                 .with_children(refs),
         )
+    }
+    fn acl_call(&mut self) -> Result<Node, KumaError> {
+        let name = self.identifier()?;
+        let mut path = name.text.clone();
+        if crate::acl::header(&path).is_none() {
+            return Err(KumaError::new(
+                format!("atcoder::{path} の型や変更対象は未対応です"),
+                name,
+            )
+            .with_code("KUMA_V2_CPP")
+            .with_hint("固定ACLのヘッダを明示して cpp { ... } で呼び出せます。"));
+        }
+        let types = if self.accept("<") {
+            match path.as_str() {
+                "convolution" | "static_modint" => vec![self.modulus_argument(&path)?],
+                "dynamic_modint" => vec![self.modint_id_argument()?],
+                _ => {
+                    return Err(
+                        KumaError::new("このACL呼び出しに型引数は指定できません", name)
+                            .with_code("KUMA_V2_CPP"),
+                    );
+                }
+            }
+        } else {
+            vec![]
+        };
+        if self.accept("::") {
+            let method = self.identifier()?;
+            let dynamic = matches!(path.as_str(), "modint" | "dynamic_modint");
+            if !(method.text == "mod" && crate::acl::type_header(&path) == Some("modint")
+                || dynamic && method.text == "set_mod")
+            {
+                return Err(
+                    KumaError::new("このACL型の静的メソッドは未対応です", method)
+                        .with_code("KUMA_V2_CPP"),
+                );
+            }
+            path.push_str("::");
+            path.push_str(&method.text);
+        }
+        let opening = self.current().clone();
+        let (args, kwargs) = self.arguments(Arguments {
+            opening: (opening.text == "{" && crate::acl::type_header(&path).is_some())
+                .then_some(opening.text.as_str()),
+            ..Default::default()
+        })?;
+        if !kwargs.is_empty() {
+            return Err(
+                KumaError::new("ACLには位置引数を渡してください", name).with_code("KUMA_V2_CPP")
+            );
+        }
+        Ok(Node::new("acl_call", name)
+            .with_value(path)
+            .with_children(args)
+            .with("types", types))
+    }
+    fn standard_init(&mut self) -> Result<Node, KumaError> {
+        let name = self.peek(2).clone();
+        let spelling = if matches!(name.text.as_str(), "pair" | "vector" | "tuple" | "array")
+            && matches!(self.next(3), "(" | "{")
+        {
+            self.position += 3;
+            name.text.clone()
+        } else {
+            self.type_name()?
+        };
+        let braced = self.text() == "{";
+        let (args, kwargs) = self.arguments(Arguments {
+            opening: braced.then_some("{"),
+            brace_elements: braced.then_some("direct_init"),
+            ..Default::default()
+        })?;
+        if !kwargs.is_empty() {
+            return Err(
+                KumaError::new("標準型の初期値には位置引数を指定してください", name)
+                    .with_code("KUMA_V2_CPP"),
+            );
+        }
+        Ok(Node::new("std_init", name)
+            .with_value(spelling)
+            .with_children(args)
+            .with("braced", braced))
+    }
+    fn standard_call(&mut self) -> Result<Node, KumaError> {
+        let ranges = self.text() == "ranges" && self.next(1) == "::";
+        if ranges {
+            self.position += 2;
+        }
+        let name = self.identifier()?;
+        let path = if ranges {
+            format!("ranges::{}", name.text)
+        } else {
+            name.text.clone()
+        };
+        if crate::standard::function(&path).is_none() {
+            return Err(KumaError::new(
+                format!("std::{path} の戻り値と変更対象をKumaで検査できません"),
+                name,
+            )
+            .with_code("KUMA_V2_CPP")
+            .with_hint("C++の式は cpp<T>{...}、文は cpp { ... } に書いてください。"));
+        }
+        let types = if self.accept("<") {
+            if path == "get" {
+                let index = self.take();
+                if index.kind != "NUMBER" || !index.text.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(KumaError::new(
+                        "std::get<I> の I は0始まりの整数にしてください",
+                        index,
+                    )
+                    .with_code("KUMA_V2_CPP"));
+                }
+                self.close_type_arguments()?;
+                Some(vec![index.text])
+            } else if self.accept(">") {
+                Some(Vec::new())
+            } else {
+                Some(self.type_arguments_after_open()?)
+            }
+        } else {
+            None
+        };
+        let (args, kwargs) = if matches!(path.as_str(), "less" | "greater" | "plus" | "multiplies")
+            && self.accept("{")
+        {
+            self.expect("}")?;
+            Default::default()
+        } else {
+            self.arguments(Arguments::default())?
+        };
+        if !kwargs.is_empty() {
+            return Err(KumaError::new("標準C++には位置引数を渡してください", name)
+                .with_code("KUMA_V2_CPP"));
+        }
+        let node = Node::new("std_call", name)
+            .with_value(path)
+            .with_children(args)
+            .with("kwargs", kwargs);
+        Ok(if let Some(types) = types {
+            node.with("types", types)
+        } else {
+            node
+        })
     }
     fn simple_call(&mut self, kind: &str, name: Token) -> Result<Node, KumaError> {
         let (args, kwargs) = self.arguments(Arguments::default())?;

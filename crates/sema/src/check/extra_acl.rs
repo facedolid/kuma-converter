@@ -38,7 +38,7 @@ pub(super) fn family<'a>(scope: &'a Scope, source: &'a Expr<'_>) -> Option<&'a s
             name,
             method: false,
             ..
-        } if scope.find(name).is_none() => Some(name),
+        } if scope.find(name).is_none() => Some(range_add_factory(name).unwrap_or(name)),
         E::Index => {
             let E::Name(n) = source.args.first()?.kind else {
                 return None;
@@ -57,11 +57,14 @@ pub(super) fn family<'a>(scope: &'a Scope, source: &'a Expr<'_>) -> Option<&'a s
 
 pub(super) fn handles(scope: &Scope, node: &Expr<'_>, hint: Option<&Type>) -> bool {
     let E::Call { name, method, .. } = node.kind else {
-        return matches!(node.kind, E::DirectInit | E::DefaultInit)
+        return matches!(node.kind, E::DirectInit { .. } | E::DefaultInit)
             && hint.is_some_and(|t| graph_feature(&t.name).is_some());
     };
     if !method {
-        return graph_feature(name).is_some() || preset(name) || name == "make_sum_segtree";
+        return graph_feature(name).is_some()
+            || preset(name)
+            || range_add_factory(name).is_some()
+            || name == "make_sum_segtree";
     }
     match node.args.first().and_then(|a| family(scope, a)) {
         Some("segment_tree" | "make_sum_segtree") => matches!(name, "size" | "all_prod"),
@@ -108,7 +111,7 @@ impl Checker<'_> {
                 method,
                 types,
             } => (*name, *method, types.as_slice()),
-            E::DefaultInit | E::DirectInit => (
+            E::DefaultInit | E::DirectInit { .. } => (
                 hint.ok_or_else(|| unsupported("ACL type"))?.name.as_str(),
                 false,
                 &[][..],
@@ -117,7 +120,7 @@ impl Checker<'_> {
         };
         let args = node.args.as_slice();
         if !method {
-            if preset(name) || name == "make_sum_segtree" {
+            if preset(name) || range_add_factory(name).is_some() || name == "make_sum_segtree" {
                 return self.range_storage(scope, node, hint, protected);
             }
             let count = match name {
@@ -140,7 +143,7 @@ impl Checker<'_> {
                 .header_features
                 .insert(graph_feature(name).ok_or_else(|| unsupported(name))?);
             let storage = cpp(&ty)?;
-            let direct = matches!(node.kind, E::DirectInit);
+            let direct = matches!(node.kind, E::DirectInit { .. });
             let Some(arg) = args.first() else {
                 let code = if direct {
                     format!("std::type_identity_t<{storage}>{{}}")
@@ -423,6 +426,15 @@ fn flow(
     ))
 }
 
+fn range_add_factory(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "make_range_add_sum_segtree" => "range_add_range_sum",
+        "make_range_add_min_segtree" => "range_add_range_min",
+        "make_range_add_max_segtree" => "range_add_range_max",
+        _ => return None,
+    })
+}
+
 fn preset(kind: &str) -> bool {
     matches!(
         kind,
@@ -458,9 +470,14 @@ impl Checker<'_> {
         };
         let name = *name;
         let tree = name == "make_sum_segtree";
-        let kind = if tree { "segment_tree" } else { name };
+        let factory = range_add_factory(name);
+        let kind = if tree {
+            "segment_tree"
+        } else {
+            factory.unwrap_or(name)
+        };
         if node.args.len() != 1 || types.len() > 1 {
-            return Err(Diagnostic::new(if tree {
+            return Err(Diagnostic::new(if tree || factory.is_some() {
                 format!("{name}(列) と書いてください")
             } else {
                 format!("{name}(n) または {name}(列) と書いてください")
@@ -498,28 +515,19 @@ impl Checker<'_> {
                 .then(|| vector(expected.clone()));
             self.expr(scope, arg, empty.as_ref(), protected)?
         };
+        if factory.is_some() && value.ty.is_integer() {
+            return Err(
+                Diagnostic::new(format!("{name} には整数の列を渡してください")).at(arg.site),
+            );
+        }
         let mut element = expected.clone();
-        if tree || !value.ty.is_integer() {
-            let Ok(item) = value.ty.loop_element() else {
-                return Err(
-                    Diagnostic::new(format!("{name} には走査できる列を渡してください"))
-                        .at(arg.site),
-                );
-            };
-            if let Some(t) = &target
-                && *t != item
-            {
-                if item.is_integer() && t.is_integer() {
-                    return Err(unsupported("checked range conversion"));
-                }
-                return Err(
-                    Diagnostic::new(format!("{name} の列の要素型は {t} に揃えてください"))
-                        .at(arg.site),
-                );
-            }
-            if value.ty.name != "vec" {
-                return Err(unsupported("range initialization from non-vector"));
-            }
+        let value = if tree || !value.ty.is_integer() {
+            super::range_tables::check_source(scope, arg, value, name, target.as_ref())?
+        } else {
+            value
+        };
+        if value.ty.name == "vec" {
+            let item = value.ty.args[0].clone();
             if tree {
                 if !item.is_numeric() && !item.is_modint() {
                     return Err(Diagnostic::new(format!(
@@ -549,7 +557,7 @@ impl Checker<'_> {
                 ))
                 .at(arg.site));
             }
-            if target.is_none() && !ordinary(&item) {
+            if target.is_none() && (factory.is_some() || !ordinary(&item)) {
                 element = item;
             }
         }

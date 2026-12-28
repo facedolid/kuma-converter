@@ -26,6 +26,11 @@ pub struct Lowered {
     pub generated: String,
     /// Frozen includes and macro guards, before the generated program.
     pub preamble: String,
+    /// Include GNU's aggregate header only for explicit standard C++.
+    /// This dependency must not switch the checked runtime to mixed lookup.
+    pub gnu_standard: bool,
+    /// Only pinned ACL families explicitly requested by checked source.
+    pub qualified_acl: Names,
     pub roots: Names,
     pub fragments: Vec<String>,
     /// Byte ranges in the slot are relative to its start. Each slice must
@@ -339,7 +344,26 @@ impl Lowered {
                 generated = compact::line_names(&generated);
             }
         }
-        let mut expanded = inline(&generated, &selected, &acl, &self.preamble, compact)?;
+        let mut preamble = self.preamble;
+        const BITS: &str = "#include <bits/stdc++.h>\n";
+        if self.gnu_standard && !preamble.lines().any(|line| line == BITS.trim_end()) {
+            preamble.insert_str(0, BITS);
+        }
+        for header in &self.qualified_acl {
+            if !matches!(header.as_str(), "dsu" | "convolution" | "modint")
+                || !acl.contains_key(header)
+            {
+                return Err("未確認のACLヘッダです".into());
+            }
+            if !preamble
+                .lines()
+                .filter_map(acl_include)
+                .any(|h| h == header)
+            {
+                preamble.push_str(&format!("#include <atcoder/{header}>\n"));
+            }
+        }
+        let mut expanded = inline(&generated, &selected, &acl, &preamble, compact)?;
         if !self.roots.is_empty() {
             expanded.text = compact::header_indent(&expanded.text);
         }

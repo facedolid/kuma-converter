@@ -116,6 +116,13 @@ impl Effects {
 
     /// Compiler.parse_type records features even for unused parameter types.
     pub fn annotation(&mut self, ty: &Type) {
+        if let Some((_, section)) = ty
+            .name
+            .strip_prefix("geo:")
+            .and_then(super::geometry::shape)
+        {
+            self.geometry_sections.insert(section);
+        }
         if ty.is_modint() {
             self.acl_modints.insert(ty.name.clone());
         }

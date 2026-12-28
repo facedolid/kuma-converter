@@ -3,13 +3,22 @@
 use super::{
     Checker, Result, dictionary::ordered_keys, linear, utility::snapshot, vector::element_cast,
 };
-use crate::{Diagnostic, Type, program::Expr, scope::Scope, value::Value};
+use crate::{
+    Diagnostic, Type,
+    program::Expr,
+    scope::Scope,
+    value::{Value, snapshots},
+};
 use std::collections::BTreeSet;
 
 pub(super) fn handles(name: &str, method: bool) -> bool {
     matches!(
         (name, method),
-        ("string", false) | ("substr" | "compare", true)
+        ("string", false)
+            | (
+                "substr" | "compare" | "pad_start" | "pad_end" | "zfill",
+                true
+            )
     )
 }
 
@@ -26,17 +35,125 @@ fn subview(scope: &mut Scope, name: &str, names: &[String], values: &[Value]) ->
         return format!("{view}.substr({checked})");
     };
     let pos = scope.fresh("position");
-    let guard = if matches!(values[2].ty.name.as_str(), "u32" | "u64" | "u128") {
+    let (guard, length) = string_count(name, count, &values[2].ty);
+    format!(
+        "([&]() {{ const auto {pos} = {checked}; {guard}return {view}.substr({pos}, {length}); }}())"
+    )
+}
+
+fn string_count(name: &str, count: &str, ty: &Type) -> (String, String) {
+    let guard = if matches!(ty.name.as_str(), "u32" | "u64" | "u128") {
         String::new()
     } else {
         format!("if ({count} < 0) throw std::out_of_range(\"{name}: negative count\"); ")
     };
-    format!(
-        "([&]() {{ const auto {pos} = {checked}; {guard}return {view}.substr({pos}, static_cast<std::size_t>(std::min<::u128>({count}, std::string_view::npos))); }}())"
+    (
+        guard,
+        format!("static_cast<std::size_t>(std::min<::u128>({count}, std::string_view::npos))"),
     )
 }
 
 impl Checker<'_> {
+    pub(super) fn string_position_edit(
+        &mut self,
+        scope: &mut Scope,
+        name: &str,
+        receiver: Value,
+        args: &[Expr<'_>],
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        let replacing = name == "replace";
+        let source = if replacing { 3 } else { 2 };
+        let arity = match name {
+            "erase" => 0..=2,
+            "insert" => 2..=4,
+            _ => 3..=5,
+        };
+        if !arity.contains(&args.len()) {
+            return Err(Diagnostic::new(format!(
+                "文字列の {name} の引数を確認してください"
+            )));
+        }
+        receiver.writable_in(scope, protected)?;
+        let mut guarded = protected.clone();
+        guarded.extend(receiver.origins.iter().cloned());
+        let mut values = vec![receiver];
+        for arg in args {
+            let mut value = self.expr(scope, arg, None, &guarded)?;
+            if value.ty.name == "string" {
+                guarded.extend(value.origins.iter().cloned());
+            } else if value.ty.is_integer() {
+                value = snapshot(value)?;
+            }
+            values.push(value);
+        }
+        if !args.is_empty() {
+            if !values[1].ty.is_integer() {
+                return Err(
+                    Diagnostic::new(format!("{name} の位置には整数を指定してください"))
+                        .at(args[0].site),
+                );
+            }
+            scope.effects.add("STOCK_VECTOR_INDEX");
+        }
+        if (replacing || name == "erase" && args.len() == 2) && !values[2].ty.is_integer() {
+            return Err(
+                Diagnostic::new(format!("{name} の長さには整数を指定してください"))
+                    .at(args[1].site),
+            );
+        }
+        let repeated = values.len() == source + 2
+            && values[source].ty.is_integer()
+            && values[source + 1].ty.name == "char";
+        if name != "erase"
+            && !repeated
+            && (values[source].ty.name != "string"
+                || values[source + 1..].iter().any(|v| !v.ty.is_integer()))
+        {
+            return Err(Diagnostic::new(format!(
+                "{name} の追加内容には文字列と必要ならその範囲、または個数と char を指定してください"
+            )));
+        }
+        ordered_keys(scope, &values, Type::named("void"), true, |scope, ns| {
+            let owner = &ns[0];
+            if ns.len() == 1 {
+                return format!("{owner}.clear()");
+            }
+            let checked = format!(
+                "::kuma_rt::checked_vector_index({}, {owner}.size(), true, \"{name}: position out of range\")",
+                ns[1]
+            );
+            if ns.len() == 2 {
+                return format!("{owner}.erase({checked})");
+            }
+            let mut destination = scope.fresh("position");
+            let mut body = format!("const auto {destination} = {checked}; ");
+            let mut capacity = format!("{owner}.max_size() - {owner}.size()");
+            if name == "erase" || replacing {
+                let (guard, length) = string_count(name, &ns[2], &values[2].ty);
+                if name == "erase" {
+                    return format!(
+                        "([&]() {{ {body}{guard}{owner}.erase({destination}, {length}); }}())"
+                    );
+                }
+                let removed = scope.fresh("removed");
+                body.push_str(&format!("{guard}const auto {removed} = std::min({length}, {owner}.size() - {destination}); "));
+                capacity.push_str(&format!(" + {removed}"));
+                destination.push_str(&format!(", {removed}"));
+            }
+            let payload = if repeated {
+                format!(
+                    "::kuma_rt::checked_vector_index({}, {capacity}, true, \"{name}: count out of range\"), {}",
+                    ns[source],
+                    ns[source + 1]
+                )
+            } else {
+                subview(scope, name, &ns[source..], &values[source..])
+            };
+            format!("([&]() {{ {body}{owner}.{name}({destination}, {payload}); }}())")
+        })
+    }
+
     pub(super) fn string_append_or_assign(
         &mut self,
         scope: &mut Scope,
@@ -122,6 +239,46 @@ impl Checker<'_> {
         let args = &node.args;
         let size = args.len();
         let string = Type::named("string");
+        if matches!(name, "zfill" | "pad_start" | "pad_end") {
+            if !plain || !(2..=if name == "zfill" { 2 } else { 3 }).contains(&size) {
+                return Err(Diagnostic::new(format!(
+                    "{name} の引数の数を確認してください"
+                )));
+            }
+            let receiver = self.expr(scope, &args[0], None, protected)?;
+            if receiver.ty != string {
+                return Err(
+                    Diagnostic::new(format!("{} には {name} を使えません", receiver.ty))
+                        .with_code("KUMA_API"),
+                );
+            }
+            let width = self.expr(scope, &args[1], None, protected)?;
+            if !width.ty.is_integer() {
+                return Err(Diagnostic::new("幅には整数を指定してください").at(args[1].site));
+            }
+            let mut values = vec![receiver, width];
+            if let Some(arg) = args.get(2) {
+                let fill = self.expr(scope, arg, None, protected)?;
+                if fill.ty.name != "char" {
+                    return Err(
+                        Diagnostic::new("埋め文字には char を指定してください").at(arg.site)
+                    );
+                }
+                values.push(fill);
+            }
+            return snapshots(scope, &values, string, |ns| {
+                let (side, default) = match name {
+                    "zfill" => ("ZFill", "'0'"),
+                    "pad_start" => ("Start", "' '"),
+                    _ => ("End", "' '"),
+                };
+                let fill = ns.get(2).map(String::as_str).unwrap_or(default);
+                format!(
+                    "kuma_rt::string_pad({}, {}, {fill}, kuma_rt::StringPadSide::{side})",
+                    ns[0], ns[1]
+                )
+            });
+        }
         let compare = name == "compare";
         if name == "string" {
             if !plain || size > 3 {

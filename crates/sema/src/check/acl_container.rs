@@ -149,15 +149,19 @@ impl Checker<'_> {
         hint: Option<&Type>,
         protected: &BTreeSet<String>,
     ) -> Result<Value> {
-        let E::Call {
-            name,
-            method,
-            types,
-        } = &node.kind
-        else {
-            return Err(unsupported("ACL container"));
+        let (name, method, types) = match &node.kind {
+            E::Call {
+                name,
+                method,
+                types,
+            } => (*name, *method, types.as_slice()),
+            E::DirectInit { .. } => (
+                hint.ok_or_else(|| unsupported("ACL type"))?.name.as_str(),
+                false,
+                &[][..],
+            ),
+            _ => return Err(unsupported("ACL container")),
         };
-        let name = *name;
         if !method {
             let hint = hint.filter(|ty| ty.name == name);
             return match name {
@@ -390,6 +394,16 @@ impl Checker<'_> {
             return Ok(Value::new(format!("{ty}{{}}"), result));
         };
         let size = self.expr(scope, arg, None, protected)?;
+        if matches!(node.kind, E::DirectInit { .. }) && size.ty.name == result.name {
+            if size.ty != result {
+                return Err(Diagnostic::new(
+                    "コピー元の重み付きUnion-Findと宣言の差分型を揃えてください",
+                )
+                .at(arg.site));
+            }
+            size.ty.owned(false).map_err(|e| e.at(arg.site))?;
+            return Ok(size);
+        }
         if !size.ty.is_integer() {
             return Err(
                 Diagnostic::new(format!("{name} の要素数は整数にしてください")).at(arg.site),
@@ -441,26 +455,38 @@ impl Checker<'_> {
         let Some(arg) = node.args.first() else {
             return Ok(Value::new(format!("{}{{}}", cpp(&result)?), result));
         };
-        let value =
-            if matches!(arg.kind, E::Array) && element.as_ref().is_some_and(Type::is_integer) {
-                let mut entries = Vec::with_capacity(arg.args.len());
-                for item in &arg.args {
-                    let v = self.expr(scope, item, Some(&default), protected)?;
-                    entries.push(element_cast(scope, v, &default).map_err(|e| e.at(item.site))?);
-                }
-                let vec = Type::new("vec", vec![default]);
-                let storage = cpp(&vec)?;
-                let values = ordered_keys(scope, &entries, vec, false, |_, ns| {
-                    format!("{storage}{{{}}}", ns.join(", "))
-                })?;
-                self.record(arg, &values);
-                values
-            } else {
-                let hint = (matches!(arg.kind, E::Array)
-                    && (arg.args.is_empty() || default.name == "ld"))
-                    .then(|| Type::new("vec", vec![default]));
-                self.expr(scope, arg, hint.as_ref(), protected)?
-            };
+        let value = if matches!(arg.kind, E::DirectInit { .. }) {
+            self.table_source(
+                scope,
+                arg,
+                element.as_ref(),
+                &default,
+                default.name == "ld",
+                protected,
+            )?
+        } else if matches!(arg.kind, E::Array) && element.as_ref().is_some_and(Type::is_integer) {
+            let mut entries = Vec::with_capacity(arg.args.len());
+            for item in &arg.args {
+                let v = self.expr(scope, item, Some(&default), protected)?;
+                entries.push(element_cast(scope, v, &default).map_err(|e| e.at(item.site))?);
+            }
+            let vec = Type::new("vec", vec![default]);
+            let storage = cpp(&vec)?;
+            let values = ordered_keys(scope, &entries, vec, false, |_, ns| {
+                format!("{storage}{{{}}}", ns.join(", "))
+            })?;
+            self.record(arg, &values);
+            values
+        } else {
+            let hint = (matches!(arg.kind, E::Array)
+                && (arg.args.is_empty() || default.name == "ld"))
+                .then(|| Type::new("vec", vec![default]));
+            self.expr(scope, arg, hint.as_ref(), protected)?
+        };
+        if matches!(node.kind, E::DirectInit { .. }) && value.ty == result {
+            value.ty.owned(false).map_err(|e| e.at(arg.site))?;
+            return Ok(value);
+        }
         if value.ty.is_integer() {
             let ty = cpp(&result)?;
             return ordered(scope, &[value], result, |ns| {

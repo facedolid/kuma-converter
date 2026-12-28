@@ -39,9 +39,6 @@ fn lower(
     }
     if let Some(symbol) = scope.find(name) {
         match symbol.ty.name.as_str() {
-            "iterator" | "const_iterator" | "reverse_iterator" | "const_reverse_iterator" => {
-                return Err(unsupported(&symbol.ty.name));
-            }
             "recur" | "memoize" | "recursive_self" | "memoized_self" => {
                 return Err(Diagnostic::new("再帰関数の再代入は未対応です"));
             }
@@ -73,6 +70,25 @@ pub(crate) fn assign_value(
     let ty = &left.ty;
     let kind = ty.name.as_str();
     let arithmetic = matches!(op, "+=" | "-=" | "*=" | "/=");
+    if arithmetic && matches!(kind, "pair" | "tuple" | "Point" | "array") {
+        let right = rhs(scope, None)?;
+        let (prefix, label) = if kind == "array" {
+            ("fixed_array_target", "固定長配列")
+        } else {
+            ("coordinate_target", "組")
+        };
+        let target = scope.fresh(prefix);
+        let value = Value::binary(scope, &op[..1], Value::new(&target, ty.clone()), right)?;
+        if value.ty != *ty {
+            return Err(Diagnostic::new(format!(
+                "{label}の複合代入では結果型を左辺の型に揃えてください"
+            )));
+        }
+        return Ok(format!(
+            "{{ auto&& {target} = {}; {target} = {}; }}",
+            left.code, value.code
+        ));
+    }
     if arithmetic && kind == "matrix" {
         let right = rhs(scope, Some(ty))?;
         let target = scope.fresh("matrix_target");

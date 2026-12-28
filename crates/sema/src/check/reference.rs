@@ -15,7 +15,7 @@ fn borrow(message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(message).with_code("KUMA_BORROW")
 }
 
-fn resolved(site: Location, value: Value) -> Expr<'static> {
+pub(super) fn resolved(site: Location, value: Value) -> Expr<'static> {
     Expr {
         site,
         kind: E::Resolved(Resolved(Box::new(value))),
@@ -100,6 +100,11 @@ impl Checker<'_> {
             }
         }
 
+        if !reference && matches!(pattern, Pattern::Unpack(..)) {
+            let owner = scope.fresh("unpack_source");
+            let bindings = scope.unpack(pattern, &value.ty, &owner, *readonly)?;
+            return Ok(format!("const auto& {owner} = {}; {bindings}", value.code));
+        }
         let mut qualifier = if temporary {
             value.ty.cpp().ok_or_else(|| unsupported(&value.ty.name))?
         } else {
@@ -172,7 +177,10 @@ impl Checker<'_> {
         let element = value.ty.loop_element()?;
         if let Some(annotation) = annotation {
             let at = match pattern {
-                Pattern::Name(_, at) | Pattern::Tuple(_, at) | Pattern::Rest(at) => *at,
+                Pattern::Name(_, at)
+                | Pattern::Tuple(_, at)
+                | Pattern::Rest(at)
+                | Pattern::Unpack(_, _, at) => *at,
             };
             if mapped {
                 return Err(borrow(
@@ -736,7 +744,9 @@ impl Binding<'_> {
         qualifier: &str,
     ) -> Result<String> {
         match pattern {
-            Pattern::Rest(at) => Err(unsupported("rest reference").at(*at)),
+            Pattern::Rest(at) | Pattern::Unpack(_, _, at) => {
+                Err(unsupported("rest reference").at(*at))
+            }
             Pattern::Name(name, at) => scope.at_site(*at, |scope| {
                 let position = self.owner.and_then(|owner| owner.iterator_owner.clone());
                 let sym = scope

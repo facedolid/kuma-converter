@@ -2,7 +2,10 @@
 use crate::{
     Location,
     binding::Pattern,
-    program::{Clause, Expr, ExprKind as E, Handler, Statement, StatementKind as S, SwitchLabel},
+    program::{
+        Clause, Collection, Expr, ExprKind as E, Handler, Statement, StatementKind as S,
+        SwitchLabel,
+    },
 };
 use kuma_syntax::{Node, Value as Field};
 
@@ -38,7 +41,7 @@ fn strings(value: &Field) -> Option<Vec<&str>> {
 fn expr(n: &Node) -> Expr<'_> {
     let kind = expr_kind(n).unwrap_or(E::Unsupported(&n.kind));
     let mut args: Vec<_> = if matches!(kind, E::Unsupported(_))
-        || (matches!(kind, E::Standard(_))
+        || (matches!(kind, E::Standard(_) | E::StandardTemplate { .. })
             && n.extra
                 .get("kwargs")
                 .is_some_and(|field| !matches!(field, Field::Map(kwargs) if kwargs.is_empty())))
@@ -64,6 +67,8 @@ fn expr(n: &Node) -> Expr<'_> {
                 | "recurrence"
                 | "input"
                 | "SortedList"
+                | "graph"
+                | "graph_from_edges"
                 | "to_graph"
                 | "to_graph_from_matrix"
                 | "to_edge_list"
@@ -72,7 +77,7 @@ fn expr(n: &Node) -> Expr<'_> {
             || crate::check::graph_reader::reader(name)
             || (!method
                 && (crate::check::read_extra::handles(name)
-                    || matches!(name, "setpq" | "bitset"))) =>
+                    || matches!(name, "setpq" | "max_heap" | "bitset"))) =>
         {
             let types = n.extra.get("types").and_then(strings).unwrap_or_default();
             let typed_call = name != "input" && !types.is_empty();
@@ -207,7 +212,24 @@ fn arrow(n: &Node) -> Option<E<'_>> {
 fn expr_kind(n: &Node) -> Option<E<'_>> {
     let plain = only(n, &[]);
     Some(match (n.kind.as_str(), n.children.as_slice()) {
-        ("direct_init" | "adaptor_init", _) if plain => E::DirectInit,
+        ("acl_vector_list", _) if plain => E::AclVectorList,
+        ("direct_init" | "adaptor_init", _) if plain => E::DirectInit {
+            braced: n.value.as_str() == Some("{"),
+        },
+        // Only a ranked vector declaration carries constructor type arguments.
+        ("direct_init", _) if only(n, &["types"]) && n.value.as_str() == Some("(") => {
+            let Field::Tuple(fields) = n.extra.get("types")? else {
+                return None;
+            };
+            let [element, rank] = fields.as_slice() else {
+                return None;
+            };
+            E::Call {
+                name: "vec",
+                method: false,
+                types: vec![element.as_str()?, rank.as_str()?],
+            }
+        }
         ("default_init", []) if plain => E::DefaultInit,
         ("interpolated", _) if only(n, &["texts", "specs"]) => {
             E::Interpolated(crate::literal::Interpolation {
@@ -219,7 +241,19 @@ fn expr_kind(n: &Node) -> Option<E<'_>> {
             ty: n.extra.get("type")?.as_str()?,
             raw: n.value.as_str()?,
         },
+        ("acl_call", _) if only(n, &["types"]) => E::Acl {
+            name: n.value.as_str()?,
+            types: strings(n.extra.get("types")?)?,
+        },
+        ("std_init", _) if only(n, &["braced"]) => E::StandardInit {
+            ty: n.value.as_str()?,
+            braced: flag(n, "braced")?,
+        },
         ("std_call", _) if only(n, &["kwargs"]) => E::Standard(n.value.as_str()?),
+        ("std_call", _) if only(n, &["kwargs", "types"]) => E::StandardTemplate {
+            name: n.value.as_str()?,
+            types: strings(n.extra.get("types")?)?,
+        },
         ("cpp_expr", _) if plain && n.token.text == "cpp" => E::Native(Some(n.value.as_str()?)),
         ("cpp_stmt", _) if plain && n.token.text == "cpp" && n.value == Field::Null => {
             E::Native(None)
@@ -287,15 +321,24 @@ fn expr_kind(n: &Node) -> Option<E<'_>> {
             }
         }
         ("dict_spread_entry", [_, _]) if plain => E::SpreadEntry,
-        ("comprehension", [_]) if only(n, &["clauses"]) => E::Comprehension {
-            clauses: n
-                .extra
-                .get("clauses")?
-                .as_list()?
-                .iter()
-                .map(|c| clause(c.as_node()?))
-                .collect::<Option<_>>()?,
-        },
+        ("comprehension" | "set_comprehension", [_]) | ("dict_comprehension", [_, _])
+            if only(n, &["clauses"]) =>
+        {
+            E::Comprehension {
+                collection: match n.kind.as_str() {
+                    "dict_comprehension" => Collection::Dict,
+                    "set_comprehension" => Collection::Set,
+                    _ => Collection::Vector,
+                },
+                clauses: n
+                    .extra
+                    .get("clauses")?
+                    .as_list()?
+                    .iter()
+                    .map(|c| clause(c.as_node()?))
+                    .collect::<Option<_>>()?,
+            }
+        }
         ("tuple", _) if plain => E::Tuple,
         ("member", [_]) if only(n, &["pointer"]) && !flag(n, "pointer")? => {
             E::Member(n.value.as_str()?)
@@ -307,6 +350,22 @@ fn expr_kind(n: &Node) -> Option<E<'_>> {
             };
             E::Invoke {
                 named: !kwargs.is_empty(),
+            }
+        }
+        ("call", _)
+            if n.value.as_str() == Some("convolution")
+                && only(n, &["kwargs", "modulus"])
+                && n.extra.contains_key("modulus") =>
+        {
+            if let Some(field) = n.extra.get("kwargs")
+                && !matches!(field, Field::Map(kwargs) if kwargs.is_empty())
+            {
+                return None;
+            }
+            E::Call {
+                name: "convolution",
+                method: false,
+                types: vec![n.extra.get("modulus")?.as_str()?],
             }
         }
         ("call", _) | ("method", [_, ..])
@@ -346,9 +405,8 @@ fn expr_kind(n: &Node) -> Option<E<'_>> {
                 };
                 if !kwargs.is_empty() {
                     let name = n.value.as_str()?;
-                    // KeywordCall cannot retain a type argument. Do not silently infer
-                    // a different weight when the user specified one explicitly.
-                    if matches!(name, "graph" | "graph_from_edges" | "sliced")
+                    // Sliced still has no typed keyword form.
+                    if name == "sliced"
                         && n.extra
                             .get("types")
                             .is_some_and(|f| f.as_list().is_some_and(|v| !v.is_empty()))
@@ -794,6 +852,38 @@ fn pattern(n: &Node) -> Option<Pattern<'_>> {
 }
 
 fn binding_pattern(n: &Node) -> Option<Pattern<'_>> {
+    if n.kind == "bind_tuple"
+        && let Some(Field::Int(rest)) = n.extra.get("rest_index")
+    {
+        if !only(
+            n,
+            &[
+                "readonly",
+                "rest_index",
+                "reference",
+                "cpp_reference",
+                "structured",
+            ],
+        ) || *rest >= n.children.len()
+        {
+            return None;
+        }
+        let fields = n
+            .children
+            .iter()
+            .enumerate()
+            .map(|(i, child)| {
+                if child.kind != "bind_name"
+                    || !only(child, &["rest_index"])
+                    || (i == *rest) != child.extra.contains_key("rest_index")
+                {
+                    return None;
+                }
+                Some(Pattern::Name(child.value.as_str()?, site(child)))
+            })
+            .collect::<Option<_>>()?;
+        return Some(Pattern::Unpack(fields, *rest, site(n)));
+    }
     if !only(n, &["readonly", "reference", "cpp_reference", "structured"]) {
         return None;
     }
@@ -928,6 +1018,9 @@ fn statement_kind(n: &Node) -> Option<S<'_>> {
                 init: expr(init),
             }
         }
+        ("control_initializers", children) if plain && !children.is_empty() => {
+            S::ControlInitializers(children.iter().map(statement).collect())
+        }
         ("declare_group", children) if plain && children.len() >= 2 => {
             let declarations = children.iter().map(statement).collect::<Vec<_>>();
             if declarations
@@ -938,22 +1031,46 @@ fn statement_kind(n: &Node) -> Option<S<'_>> {
             }
             S::DeclareGroup(declarations)
         }
-        ("declare", [init]) if only(n, &["type", "readonly", "name_tokens"]) => {
-            let annotation = optional(n, "type")?;
-            let mut value = expr(init);
-            if matches!(value.kind, E::DirectInit)
-                && init.value.as_str() == Some("{")
-                && annotation.is_some_and(|t| matches!(t.split('<').next(), Some("vec" | "vector")))
-            {
-                value.kind = E::VectorList;
+        ("declare", [init])
+            if only(n, &["type", "name_tokens", "rest_index"])
+                && n.extra.contains_key("rest_index") =>
+        {
+            let Field::Int(rest) = n.extra.get("rest_index")? else {
+                return None;
+            };
+            let names = strings(&n.value)?;
+            if *rest >= names.len() || optional(n, "type")?.is_some() {
+                return None;
             }
-            S::Declare {
-                names: strings(&n.value)?,
-                annotation,
-                readonly: flag(n, "readonly")?,
-                init: value,
+            let tokens = n.extra.get("name_tokens").and_then(Field::as_list);
+            let fields = names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let at = match tokens.and_then(|t| t.get(i)) {
+                        Some(Field::Token(token)) => {
+                            Location::token(token.line, token.column, &token.text)
+                        }
+                        _ => site(n),
+                    };
+                    Pattern::Name(name, at)
+                })
+                .collect();
+            S::Reference {
+                structured: true,
+                pattern: Pattern::Unpack(fields, *rest, site(n)),
+                annotation: None,
+                reference: false,
+                readonly: false,
+                init: expr(init),
             }
         }
+        ("declare", [init]) if only(n, &["type", "readonly", "name_tokens"]) => S::Declare {
+            names: strings(&n.value)?,
+            annotation: optional(n, "type")?,
+            readonly: flag(n, "readonly")?,
+            init: expr(init),
+        },
         ("assign", [lhs, rhs])
             if only(n, &["operator_token"])
                 && lhs.kind == "name"
@@ -971,9 +1088,7 @@ fn statement_kind(n: &Node) -> Option<S<'_>> {
                 && (matches!(
                     lhs.kind.as_str(),
                     "index" | "member" | "call" | "invoke" | "slice"
-                ) || (lhs.kind == "unary"
-                    && lhs.value.as_str() == Some("*")
-                    && n.value.as_str() == Some("="))
+                ) || (lhs.kind == "unary" && lhs.value.as_str() == Some("*"))
                     || (lhs.kind == "method"
                         && matches!(
                             lhs.value.as_str(),

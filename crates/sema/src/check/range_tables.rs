@@ -11,7 +11,7 @@ use super::{
 use crate::{
     Diagnostic, Type,
     annotation::parse_type_with_records,
-    functions::{Mode, Signature},
+    functions::{Mode, Parameter, Signature},
     program::{Expr, ExprKind as E, Statement, StatementKind as S},
     scope::Scope,
     value::{Value, ordered, ordered_with_borrow, snapshots, unsupported},
@@ -176,11 +176,11 @@ impl Checker<'_> {
             E::KeywordCall { name, method, .. } | E::TypedOptions { name, method, .. } => {
                 (*name, *method, &[][..], true)
             }
-            E::DirectInit | E::DefaultInit => {
+            E::DirectInit { .. } | E::DefaultInit => {
                 let ty = hint
                     .filter(|t| matches!(t.name.as_str(), DST | SWAG | SPARSE))
                     .ok_or_else(|| unsupported("range initializer"))?;
-                if matches!(node.kind, E::DirectInit) && node.args.is_empty() {
+                if matches!(node.kind, E::DirectInit { .. }) && node.args.is_empty() {
                     return Ok(Value::new(
                         format!("std::type_identity_t<{}>{{}}", cpp(ty)?),
                         ty.clone(),
@@ -219,7 +219,7 @@ impl Checker<'_> {
                     format!("{name}(列, 演算関数, 単位元) と書いてください")
                 }));
             }
-            let declared = if matches!(node.kind, E::DirectInit) {
+            let declared = if matches!(node.kind, E::DirectInit { .. }) {
                 hint.and_then(|t| t.args.first()).cloned()
             } else {
                 types
@@ -227,7 +227,21 @@ impl Checker<'_> {
                     .map(|t| parse_type_with_records(t, self.records.names()))
                     .transpose()?
             };
-            return self.named_table(scope, node, name, declared.as_ref(), protected);
+            let family = if factory(name) { SEG } else { name };
+            let op = &args[args.len()
+                - if name == SPARSE || factory(name) {
+                    1
+                } else {
+                    2
+                }];
+            let target = declared.as_ref().or_else(|| {
+                if self.is_local_arrow(scope, op) {
+                    hint.filter(|t| t.name == family)?.args.first()
+                } else {
+                    None
+                }
+            });
+            return self.named_table(scope, node, name, target, protected);
         }
         if bad
             || (name == STATIC || numeric(name).is_some()) && args.len() != 1
@@ -264,7 +278,10 @@ impl Checker<'_> {
                 && !factory(name)
                 && !(name == SWAG && args.len() == 1 && !matches!(arg.kind, E::Array));
             let value = self.table_source(scope, arg, target, fallback, force, protected)?;
-            if matches!(node.kind, E::DirectInit) && args.len() == 1 && hint == Some(&value.ty) {
+            if matches!(node.kind, E::DirectInit { .. })
+                && args.len() == 1
+                && hint == Some(&value.ty)
+            {
                 value.ty.owned(false).map_err(|e| e.at(arg.site))?;
                 return Ok(value);
             }
@@ -453,7 +470,7 @@ impl Checker<'_> {
 
     // A nested brace list in a typed initializer denotes a vector source.
     // Keep its items in the original tree so editor positions survive.
-    fn table_source(
+    pub(super) fn table_source(
         &mut self,
         scope: &mut Scope,
         arg: &Expr<'_>,
@@ -462,7 +479,7 @@ impl Checker<'_> {
         force: bool,
         protected: &BTreeSet<String>,
     ) -> Result<Value> {
-        if !matches!(arg.kind, E::DirectInit) {
+        if !matches!(arg.kind, E::DirectInit { .. }) {
             return self.tree_source(scope, arg, target, fallback, force, protected);
         }
         let checked = target.is_some_and(Type::is_integer);
@@ -497,22 +514,65 @@ impl Checker<'_> {
         let sparse = name == SPARSE;
         let empty = name == SWAG && args.len() == 2;
         let op = &args[args.len() - if sparse || factory { 1 } else { 2 }];
-        let key = self.table_function(
-            scope,
-            op,
-            format!("{name} の演算には通常関数かアロー関数を指定してください"),
-        )?;
-        let sig = self.functions[key].signature.clone();
-        let [first, _] = sig.params.as_slice() else {
-            return Err(
-                Diagnostic::new(format!("{name} の演算関数は同型の引数2個が必要です")).at(op.site),
-            );
+        let id = &args[if factory { 1 } else { args.len() - 1 }];
+        let arity =
+            || Diagnostic::new(format!("{name} の演算関数は同型の引数2個が必要です")).at(op.site);
+        let mut identity = None;
+        let (arrow, named, hint) = if self.is_local_arrow(scope, op) {
+            let closure = self.local_callback(scope, op, protected)?;
+            if closure.annotations.len() != 2
+                || matches!(closure.node.kind, E::PatternLambda { .. })
+            {
+                return Err(arity());
+            }
+            for symbol in closure.captures.values() {
+                if super::projections::has_dynamic(&symbol.ty) {
+                    return Err(unsupported("range operation dynamic capture").at(op.site));
+                }
+                if !symbol.ty.is_modint()
+                    && !dictionary::supports_key(Some(&self.records), &symbol.ty)
+                {
+                    return Err(Diagnostic::new(format!(
+                        "{name} のアロー演算で捕捉できない型です: {}",
+                        symbol.ty
+                    ))
+                    .at(op.site));
+                }
+            }
+            let mut hint = declared.cloned().or_else(|| {
+                closure
+                    .annotations
+                    .iter()
+                    .flatten()
+                    .next()
+                    .map(|p| p.ty.clone())
+            });
+            if hint.is_none() && !sparse && (empty || empty_array(&args[0])) {
+                let unit = self.expr(scope, id, None, protected)?;
+                hint = Some(unit.ty.clone());
+                identity = Some(unit);
+            }
+            (Some(closure), None, hint)
+        } else {
+            let key = self.table_function(
+                scope,
+                op,
+                format!("{name} の演算には通常関数かアロー関数を指定してください"),
+            )?;
+            let [first, _] = self.functions[key].signature.params.as_slice() else {
+                return Err(arity());
+            };
+            (None, Some(key), Some(first.ty.clone()))
         };
+        let force = arrow.is_some()
+            && hint.is_some()
+            && matches!(args[0].kind, E::Array | E::DirectInit { .. });
+        let fallback = hint.unwrap_or_else(|| Type::named("i64"));
         let source = if empty {
-            empty_vector(&first.ty)?
+            empty_vector(&fallback)?
         } else {
             let value =
-                self.table_source(scope, &args[0], declared, &first.ty, false, protected)?;
+                self.table_source(scope, &args[0], declared, &fallback, force, protected)?;
             check_source(scope, &args[0], value, name, declared)?
         };
         let item = source.ty.args[0].clone();
@@ -537,34 +597,69 @@ impl Checker<'_> {
             ))
             .at(op.site)
         };
-        if sig
-            .params
-            .iter()
-            .any(|p| p.ty != item || p.mode == Mode::Ref)
-        {
-            return Err(mismatch());
-        }
-        self.resolve(scope, key)?;
-        let function = &self.functions[key];
-        if function.signature.result.as_ref() != Some(&returned) {
-            return Err(mismatch());
-        }
-        self.check_table_operation(name, &sig, function.body)
-            .map_err(|e| e.at(op.site))?;
+        let (callback, materialize) = if let Some(closure) = &arrow {
+            let params = closure
+                .node
+                .arrow_names()
+                .into_iter()
+                .zip(&closure.annotations)
+                .map(|(name, annotation)| {
+                    annotation.clone().unwrap_or_else(|| Parameter {
+                        name: name.to_owned(),
+                        ty: item.clone(),
+                        mode: Mode::Value,
+                    })
+                })
+                .collect::<Vec<_>>();
+            if params.iter().any(|p| p.ty != item || p.mode == Mode::Ref) {
+                return Err(mismatch());
+            }
+            let code = self
+                .segment_arrow(scope, closure, params, &returned, protected)
+                .map_err(|e| e.at(op.site))?;
+            (code, !closure.captures.is_empty())
+        } else {
+            let key = named.ok_or_else(arity)?;
+            self.resolve(scope, key)?;
+            let function = &self.functions[key];
+            let sig = &function.signature;
+            if sig
+                .params
+                .iter()
+                .any(|p| p.ty != item || p.mode == Mode::Ref)
+                || sig.result.as_ref() != Some(&returned)
+            {
+                return Err(mismatch());
+            }
+            self.check_table_operation(name, sig, function.body)
+                .map_err(|e| e.at(op.site))?;
+            (format!("&{}", sig.code), true)
+        };
         let ty = Type::new(if factory { SEG } else { name }, vec![item.clone()]);
         scope.effects.annotation(&ty);
         let tree = cpp(&ty)?;
-        let callback = format!("&{}", sig.code);
         // A named operation is a separate ordered operand, even for an
         // unqualified function pointer. Bind the operation in source order.
         if sparse {
+            if !materialize {
+                return ordered_with_borrow(scope, &[source], ty, true, |ns| {
+                    format!("{tree}({}, {callback})", ns[0])
+                });
+            }
             let callback = Value::new(callback, Type::named("function"));
             return ordered_with_borrow(scope, &[source, callback], ty, true, |ns| {
                 format!("{tree}({}, {})", ns[0], ns[1])
             });
         }
-        let id = &args[if factory { 1 } else { args.len() - 1 }];
-        let unit = self.expr(scope, id, None, &guarded(protected, &source))?;
+        let unit = match identity {
+            Some(unit) => unit,
+            None => self.expr(
+                scope,
+                id,
+                arrow.as_ref().map(|_| &item),
+                &guarded(protected, &source),
+            )?,
+        };
         let unit = element_cast(scope, unit, &item)?;
         let combine = if extrema(name) {
             let t = cpp(&item)?;
@@ -573,12 +668,21 @@ impl Checker<'_> {
             } else {
                 "a, b"
             };
-            format!(
-                "[compare = {callback}]({t} a, {t} b) -> {t} {{ return compare({compare}) ? b : a; }}"
-            )
+            if materialize {
+                format!(
+                    "[compare = {callback}]({t} a, {t} b) -> {t} {{ return compare({compare}) ? b : a; }}"
+                )
+            } else {
+                format!("+[]({t} a, {t} b) -> {t} {{ return ({callback})({compare}) ? b : a; }}")
+            }
         } else {
             callback
         };
+        if !materialize {
+            return ordered_with_borrow(scope, &[source, unit], ty, true, |ns| {
+                format!("{tree}({}, {}, {combine})", ns[0], ns[1])
+            });
+        }
         let operation = Value::new(combine, Type::named("function"));
         let (operands, unit, op) = if factory {
             ([source, unit, operation], 1, 2)
@@ -672,10 +776,57 @@ impl Checker<'_> {
             .iter()
             .map(|t| parse_type_with_records(t, self.records.names()))
             .collect::<Result<Vec<_>>>()?;
+        let ty = self.lazy_type(scope, &node.args[1..], explicit)?;
+        self.lazy_initial(scope, &node.args[0], ty, false, protected)
+    }
+
+    /// The last five arguments are function names. Only the two preceding
+    /// types may contain commas, so parse them together with the type parser.
+    pub(super) fn lazy_annotation(
+        &mut self,
+        scope: &mut Scope,
+        text: &str,
+        site: crate::Location,
+    ) -> Result<Type> {
+        let invalid = || {
+            Diagnostic::new("lazy_segment_tree の型には S, F と5つの演算関数名が必要です").at(site)
+        };
+        let inner = text
+            .strip_prefix("lazy_segment_tree<")
+            .and_then(|s| s.strip_suffix('>'))
+            .ok_or_else(invalid)?;
+        let mut tokens = inner.rsplitn(6, ',');
+        let mut callbacks = tokens
+            .by_ref()
+            .take(5)
+            .map(|name| Expr {
+                site,
+                kind: E::Name(name.trim()),
+                args: vec![],
+            })
+            .collect::<Vec<_>>();
+        let types = tokens.next().ok_or_else(invalid)?;
+        callbacks.reverse();
+        let fields = parse_type_with_records(&format!("tuple<{types}>"), self.records.names())?;
+        if fields.args.len() != 2 {
+            return Err(invalid());
+        }
+        self.lazy_type(scope, &callbacks, fields.args)
+    }
+
+    fn lazy_type(
+        &mut self,
+        scope: &mut Scope,
+        callbacks: &[Expr<'_>],
+        explicit: Vec<Type>,
+    ) -> Result<Type> {
+        if callbacks.len() != 5 {
+            return Err(unsupported("lazy callback list"));
+        }
         let mut functions = Vec::new();
         for (role, callback) in ["op", "e", "mapping", "composition", "id"]
             .into_iter()
-            .zip(&node.args[1..])
+            .zip(callbacks)
         {
             let key = self.table_function(
                 scope,
@@ -745,15 +896,59 @@ impl Checker<'_> {
             .effects
             .header_features
             .insert(HeaderFeature::LazySegmentTree);
+        Ok(ty)
+    }
+
+    pub(super) fn direct_lazy(
+        &mut self,
+        scope: &mut Scope,
+        node: &Expr<'_>,
+        ty: &Type,
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        if matches!(node.kind, E::DefaultInit) {
+            return Ok(Value::new(format!("{}(0LL)", cpp(ty)?), ty.clone()));
+        }
+        let [arg] = node.args.as_slice() else {
+            return Err(Diagnostic::new(
+                "遅延セグ木の直接初期化には列・長さ・同じ型の木のいずれかを1つ指定してください",
+            ));
+        };
+        self.lazy_initial(scope, arg, ty.clone(), true, protected)
+    }
+
+    fn lazy_initial(
+        &mut self,
+        scope: &mut Scope,
+        arg: &Expr<'_>,
+        ty: Type,
+        direct: bool,
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
         let tree = cpp(&ty)?;
-        let arg = &node.args[0];
+        let state = &ty.args[0];
         let array = Type::new("vec", vec![state.clone()]);
-        let init = self.expr(scope, arg, empty_array(arg).then_some(&array), protected)?;
+        let init = if direct && matches!(arg.kind, E::DirectInit { .. }) {
+            self.table_source(scope, arg, Some(state), state, true, protected)?
+        } else {
+            let hint =
+                (empty_array(arg) || direct && matches!(arg.kind, E::Array)).then_some(&array);
+            self.expr(scope, arg, hint, protected)?
+        };
+        if direct && init.ty.name == LAZY {
+            if init.ty != ty {
+                return Err(Diagnostic::new(
+                    "遅延セグ木のコピー元は演算関数を含めて同じ型にしてください",
+                )
+                .at(arg.site));
+            }
+            return Ok(init);
+        }
         let source = match init.ty.name.as_str() {
             "i32" | "i64" => format!("static_cast<long long>({})", init.code),
             "u32" | "u64" => format!("::kuma_rt::numeric_cast<long long>({})", init.code),
             "i128" | "u128" => wide_index(&init.code, LAZY, "length"),
-            _ => check_source(scope, arg, init, LAZY, Some(&state))?.code,
+            _ => check_source(scope, arg, init, LAZY, Some(state))?.code,
         };
         Ok(Value::new(format!("{tree}({source})"), ty))
     }
@@ -986,6 +1181,74 @@ impl Checker<'_> {
         Ok(bind_receiver(&recv, &receiver.code, call))
     }
 
+    fn boundary_arrow(
+        &mut self,
+        scope: &mut Scope,
+        predicate: &Expr<'_>,
+        item: &Type,
+        protected: &BTreeSet<String>,
+    ) -> Result<String> {
+        let mut arrow = self.local_callback(scope, predicate, protected)?;
+        let closure = std::sync::Arc::make_mut(&mut arrow);
+        let node = closure.node;
+        let ([body], [annotation]) = (node.args.as_slice(), closure.annotations.as_slice()) else {
+            return Err(
+                Diagnostic::new("境界探索のアロー述語は x => 条件 の形にしてください")
+                    .at(node.site),
+            );
+        };
+        if matches!(node.kind, E::PatternLambda { .. }) {
+            return Err(
+                Diagnostic::new("境界探索のアロー述語は x => 条件 の形にしてください")
+                    .at(node.site),
+            );
+        }
+        if annotation
+            .as_ref()
+            .is_some_and(|p| p.mode == Mode::Ref || &p.ty != item)
+        {
+            return Err(Diagnostic::new(format!(
+                "境界探索の述語は {item} を値か const 参照で受け取ってください"
+            ))
+            .at(node.site));
+        }
+        let param = node.arrow_names()[0];
+        if !boundary_condition(body, param, &closure.captures) {
+            return Err(Diagnostic::new(
+                "境界探索のアロー述語には呼び出しや副作用のない条件式を指定してください",
+            )
+            .at(node.site));
+        }
+        let mut captures = Vec::new();
+        for key in &closure.capture_order {
+            let symbol = closure
+                .captures
+                .get_mut(key)
+                .ok_or_else(|| unsupported("predicate capture"))?;
+            if !symbol.ty.is_numeric() && !matches!(symbol.ty.name.as_str(), "bool" | "char") {
+                return Err(Diagnostic::new(
+                    "境界探索のアロー述語では整数・f64・ld・bool・char の値を捕捉できます",
+                )
+                .at(node.site));
+            }
+            let id = scope.fresh("predicate_capture");
+            captures.push(format!("{id} = {}", symbol.code));
+            symbol.origins = BTreeSet::from([id.clone()]);
+            symbol.code = id;
+            symbol.readonly = true;
+            symbol.definition = None;
+        }
+        closure.capture_list = Some(format!("[{}]", captures.join(", ")));
+        let (code, result) =
+            self.apply_callback(scope, closure, std::slice::from_ref(item), protected, None)?;
+        if result != Type::named("bool") {
+            return Err(
+                Diagnostic::new("境界探索のアロー述語は bool を返してください").at(node.site),
+            );
+        }
+        Ok(code)
+    }
+
     fn table_boundary(
         &mut self,
         scope: &mut Scope,
@@ -1005,52 +1268,55 @@ impl Checker<'_> {
             });
         }
         let item = &receiver.ty.args[0];
-        let key = self.table_function(
-            scope,
-            predicate,
-            format!("{name} の述語には通常関数名かアロー式を渡してください"),
-        )?;
-        self.resolve(scope, key)?;
-        let function = &self.functions[key];
-        let sig = &function.signature;
-        if sig.params.len() != 1
-            || sig.params[0].mode == Mode::Ref
-            || &sig.params[0].ty != item
-            || sig.result.as_ref() != Some(&Type::named("bool"))
-        {
-            let kind = if lazy {
-                format!(" {item} ")
+        let lazy_names = lazy.then(|| (scope.fresh(LAZY), scope.fresh("boundary")));
+        let code = if self.is_local_arrow(scope, predicate) {
+            self.boundary_arrow(scope, predicate, item, protected)?
+        } else {
+            let key = self.table_function(
+                scope,
+                predicate,
+                format!("{name} の述語には通常関数名かアロー式を渡してください"),
+            )?;
+            self.resolve(scope, key)?;
+            let function = &self.functions[key];
+            let sig = &function.signature;
+            if sig.params.len() != 1
+                || sig.params[0].mode == Mode::Ref
+                || &sig.params[0].ty != item
+                || sig.result.as_ref() != Some(&Type::named("bool"))
+            {
+                let kind = if lazy {
+                    format!(" {item} ")
+                } else {
+                    "要素型".to_owned()
+                };
+                return Err(Diagnostic::new(format!(
+                    "{name} の述語は{kind}を値か const 参照で受け取り bool を返してください"
+                ))
+                .at(predicate.site));
+            }
+            if !matches!(function.body,[Statement{kind:S::Return{value:Some(e),..},..}] if predicate_safe(e,&sig.params[0].name,lazy))
+            {
+                let restriction = if lazy { "呼び出し" } else { "捕捉" };
+                return Err(Diagnostic::new(format!(
+                    "{name} の述語は{restriction}や副作用のない単一 return 式にしてください"
+                ))
+                .at(predicate.site));
+            }
+            if lazy {
+                format!("&::{}", sig.code)
             } else {
-                "要素型".to_owned()
-            };
-            return Err(Diagnostic::new(format!(
-                "{name} の述語は{kind}を値か const 参照で受け取り bool を返してください"
-            ))
-            .at(predicate.site));
-        }
-        if !matches!(function.body,[Statement{kind:S::Return{value:Some(e),..},..}] if predicate_safe(e,&sig.params[0].name,lazy))
-        {
-            let restriction = if lazy { "呼び出し" } else { "捕捉" };
-            return Err(Diagnostic::new(format!(
-                "{name} の述語は{restriction}や副作用のない単一 return 式にしてください"
-            ))
-            .at(predicate.site));
-        }
-        let recv = scope.fresh(&receiver.ty.name);
+                format!("&{}", sig.code)
+            }
+        };
         let ty = Type::named("i32");
-        if lazy {
-            let boundary = scope.fresh("boundary");
+        if let Some((recv, boundary)) = lazy_names {
             let offset = if matches!(endpoint.ty.name.as_str(), "i128" | "u128") {
                 wide_index(&boundary, LAZY, "endpoint")
             } else {
                 boundary.clone()
             };
-            let call = lazy_operation(
-                &receiver.ty,
-                &recv,
-                name,
-                &[offset, format!("&::{}", sig.code)],
-            );
+            let call = lazy_operation(&receiver.ty, &recv, name, &[offset, code]);
             let t = cpp(&endpoint.ty)?;
             return Ok(Value::new(
                 format!(
@@ -1060,13 +1326,13 @@ impl Checker<'_> {
                 ty,
             ));
         }
+        let recv = scope.fresh(SEG);
         let pred = scope.fresh("boundary_predicate");
         let data = storage(&recv, item.name == "dynamic_modint");
         let call = ordered(scope, &[endpoint], ty, |ns| {
             let x = &ns[0];
             format!(
-                "([&]() {{ if ({x} < 0 || {x} > {data}.size()) throw std::out_of_range(\"segment_tree: invalid endpoint\"); const auto {pred} = &{}; if (!{pred}({data}.prod(0, 0))) throw std::invalid_argument(\"segment_tree: predicate must accept identity\"); return {data}.{name}(static_cast<int>({x}), {pred}); }}())",
-                sig.code
+                "([&]() {{ if ({x} < 0 || {x} > {data}.size()) throw std::out_of_range(\"segment_tree: invalid endpoint\"); const auto {pred} = {code}; if (!{pred}({data}.prod(0, 0))) throw std::invalid_argument(\"segment_tree: predicate must accept identity\"); return {data}.{name}(static_cast<int>({x}), {pred}); }}())"
             )
         })?;
         Ok(bind_receiver(&recv, &receiver.code, call))
@@ -1215,6 +1481,27 @@ fn safe_result(records: &Records<'_>, values: &Locals, node: &Expr<'_>) -> bool 
         _ => false,
     };
     ok && node.args.iter().all(|e| safe_result(records, values, e))
+}
+
+fn boundary_condition(
+    node: &Expr<'_>,
+    param: &str,
+    captures: &BTreeMap<String, crate::scope::Symbol>,
+) -> bool {
+    let allowed = match &node.kind {
+        E::Name(name) => *name == param || captures.contains_key(*name),
+        E::Literal { .. }
+        | E::Member(_)
+        | E::Unary("!")
+        | E::Binary("==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||")
+        | E::CompareChain(_) => true,
+        _ => false,
+    };
+    allowed
+        && node
+            .args
+            .iter()
+            .all(|arg| boundary_condition(arg, param, captures))
 }
 
 fn predicate_safe(node: &Expr<'_>, param: &str, lazy: bool) -> bool {

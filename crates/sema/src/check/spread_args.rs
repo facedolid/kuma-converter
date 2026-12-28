@@ -46,7 +46,7 @@ fn reserved(name: &str) -> bool {
 struct Arguments {
     lines: Vec<String>,
     types: Vec<Type>,
-    args: Vec<String>,
+    args: Vec<(String, Mode)>,
     mutable: BTreeSet<String>,
 }
 
@@ -68,11 +68,7 @@ impl Arguments {
         };
         self.lines.push(format!("{decl} {arg} = {expr};"));
         self.types.push(ty);
-        self.args.push(if mode == Mode::Value {
-            format!("std::move({arg})")
-        } else {
-            arg
-        });
+        self.args.push((arg, mode));
         Ok(())
     }
 
@@ -243,7 +239,49 @@ fn parameter<'p>(params: &'p [Option<Parameter>], i: usize, ty: &Type) -> Option
     params.get(i)?.as_ref().filter(|p| p.ty == *ty)
 }
 
+// Fixed arities allow a single dynamic vector to fill the remaining
+// positions. Numeric overloads still run their ordinary type and range checks.
+fn builtin_arity(name: &str) -> Option<usize> {
+    Some(match name {
+        "len" | "size" | "sum" | "sum_sq" | "sum_cu" | "is_prime" | "prime_factorize"
+        | "divisors" | "divisor_count" | "divisor_sum" | "euler_phi" | "gcd_range" => 1,
+        "min" | "max" | "gcd" | "lcm" | "ceil_div" | "floor_div" | "ipow" | "nth_root"
+        | "exact_nth_root" | "primes_in_range" | "extended_gcd" | "nCr" | "nHr" | "nPr" => 2,
+        "between" | "arith_sum" | "geom_sum" => 3,
+        _ => return None,
+    })
+}
+
 impl Checker<'_> {
+    fn stage_parameters(
+        &mut self,
+        scope: &mut Scope,
+        node: &Expr<'_>,
+        params: &[Option<Parameter>],
+        protected: &BTreeSet<String>,
+    ) -> Result<(Arguments, BTreeSet<String>)> {
+        let mut staged = Arguments::default();
+        let mut guarded = protected.clone();
+        for (position, part) in node.args.iter().enumerate() {
+            let (expr, expand) = argument(part)?;
+            let source = self.expr(scope, expr, None, &guarded)?;
+            if !expand {
+                staged.ordinary(scope, part, source, params, &mut guarded)?;
+                continue;
+            }
+            staged.expand(
+                scope,
+                part,
+                source,
+                params,
+                &node.args[position + 1..],
+                &self.records,
+            )?;
+        }
+        staged.validate(params)?;
+        Ok((staged, guarded))
+    }
+
     pub(super) fn spread_args(
         &mut self,
         scope: &mut Scope,
@@ -260,18 +298,45 @@ impl Checker<'_> {
         let invalid =
             || error("... で呼び出せるのは名前付き関数、ローカルアロー、対応する組み込み関数です");
         let Some(symbol) = scope.find(name) else {
+            if let Some(arity) = builtin_arity(name).filter(|_| keywords.is_empty()) {
+                let (mut staged, guarded) =
+                    self.stage_parameters(scope, node, &vec![None; arity], protected)?;
+                let args = staged
+                    .args
+                    .into_iter()
+                    .zip(staged.types)
+                    .map(|((symbol, _), ty)| {
+                        super::reference::resolved(*callee, Value::new(symbol, ty))
+                    })
+                    .collect();
+                let call = Expr {
+                    site: *callee,
+                    kind: E::Call {
+                        name,
+                        method: false,
+                        types: vec![],
+                    },
+                    args,
+                };
+                let result = self.expr(scope, &call, None, &guarded)?;
+                let ret = if result.ty.name == "void" {
+                    ""
+                } else {
+                    "return "
+                };
+                staged.lines.push(format!("{ret}{};", result.code));
+                return Ok(Value::new(
+                    format!("([&]() {{ {} }}())", staged.lines.join(" ")),
+                    result.ty,
+                ));
+            }
             return match name {
                 "print" => self.print_spread(scope, node, keywords, protected),
                 "all_equal" | "any_equal" => {
                     let (lines, chunks) = self.stage_variadic(scope, node, name, protected)?;
                     self.equality_spread(scope, name, lines, chunks)
                 }
-                "YN" | "pr" | "println" | "print_fixed" | "arith_sum" | "between" | "ceil_div"
-                | "divisor_count" | "divisor_sum" | "divisors" | "euler_phi" | "exact_nth_root"
-                | "extended_gcd" | "floor_div" | "gcd" | "gcd_range" | "geom_sum" | "inv_mod"
-                | "ipow" | "is_prime" | "lcm" | "len" | "max" | "min" | "mul_mod" | "nCr"
-                | "nHr" | "nPr" | "nth_root" | "pow_mod" | "prime_factorize"
-                | "primes_in_range" | "size" | "sum" | "sum_cu" | "sum_sq" => {
+                "YN" | "pr" | "println" | "print_fixed" | "inv_mod" | "pow_mod" | "mul_mod" => {
                     Err(unsupported("builtin spread"))
                 }
                 _ => Err(invalid()),
@@ -300,25 +365,7 @@ impl Checker<'_> {
                 .map(Some)
                 .collect()
         };
-        let mut staged = Arguments::default();
-        let mut guarded = protected.clone();
-        for (position, part) in node.args.iter().enumerate() {
-            let (expr, expand) = argument(part)?;
-            let source = self.expr(scope, expr, None, &guarded)?;
-            if !expand {
-                staged.ordinary(scope, part, source, &params, &mut guarded)?;
-                continue;
-            }
-            staged.expand(
-                scope,
-                part,
-                source,
-                &params,
-                &node.args[position + 1..],
-                &self.records,
-            )?;
-        }
-        staged.validate(&params)?;
+        let (mut staged, guarded) = self.stage_parameters(scope, node, &params, protected)?;
         let (code, result) = if let Some(c) = closure {
             if params.iter().flatten().any(|p| p.mode == Mode::Ref) {
                 return Err(unsupported("spread arrow ref"));
@@ -336,9 +383,20 @@ impl Checker<'_> {
             )
         };
         let ret = if result.name == "void" { "" } else { "return " };
+        let args = staged
+            .args
+            .into_iter()
+            .map(|(arg, mode)| {
+                if mode == Mode::Value {
+                    format!("std::move({arg})")
+                } else {
+                    arg
+                }
+            })
+            .collect::<Vec<_>>();
         staged
             .lines
-            .push(format!("{ret}{code}({});", staged.args.join(", ")));
+            .push(format!("{ret}{code}({});", args.join(", ")));
         scope.record_use(name, *callee);
         Ok(Value::new(
             format!("([&]() {{ {} }}())", staged.lines.join(" ")),

@@ -157,6 +157,9 @@ impl Checker<'_> {
                 }
                 (*name, &[][..], *method, true)
             }
+            E::DirectInit { .. } if hint.is_some_and(|t| t.name == "comb") => {
+                ("comb", &[][..], false, false)
+            }
             _ => return Err(unsupported("arithmetic")),
         };
         let args = &node.args;
@@ -335,6 +338,10 @@ impl Checker<'_> {
                 .iter()
                 .map(|a| self.expr(scope, a, None, protected))
                 .collect::<Result<Vec<_>>>()?;
+            if matches!(node.kind, E::DirectInit { .. }) && vals.len() == 1 && vals[0].ty == ty {
+                vals[0].ty.owned(false).map_err(|e| e.at(args[0].site))?;
+                return Ok(vals.into_iter().next().unwrap());
+            }
             if vals.iter().any(|v| !v.ty.is_integer()) {
                 return Err(Diagnostic::new("comb の上限と法は整数にしてください"));
             }

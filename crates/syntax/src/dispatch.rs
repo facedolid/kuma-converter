@@ -125,8 +125,45 @@ pub fn native_unit(source: &str, filename: &str) -> bool {
 fn std_qualifier(tokens: &[Token], mut index: usize) -> bool {
     let before = |i: usize| i.checked_sub(1).map_or("", |n| tokens[n].text.as_str());
     let next = tokens[index + 1].text.as_str();
+    let after = tokens.get(index + 2).map(|t| t.text.as_str());
+    if before(index) == "ranges" && before(index - 1) == "::" && before(index - 2) == "std" {
+        return tokens[index + 1].kind == "IDENT";
+    }
+    if before(index) == "atcoder" {
+        return tokens[index + 1].kind == "IDENT";
+    }
+    if matches!(next, "mod" | "set_mod") {
+        // The checked static member may follow an explicit decimal ID.
+        // Template validation and the const/dynamic distinction belong to
+        // the parser, not this pre-parse native syntax check.
+        let mut end = index;
+        if before(end) == ">" && end >= 3 && tokens[end - 2].kind == "NUMBER" {
+            end -= 2;
+            if before(end) == "-" {
+                end -= 1;
+            }
+            if before(end) != "<" {
+                return false;
+            }
+            end -= 1;
+        }
+        if end >= 3
+            && before(end - 1) == "::"
+            && before(end - 2) == "atcoder"
+            && crate::acl::type_header(before(end)) == Some("modint")
+        {
+            return true;
+        }
+    }
+    if matches!(next, "std" | "atcoder") && after == Some("::") {
+        return true;
+    }
     if before(index) == "std" {
-        if crate::parser::std_header(next).is_some() || crate::parser::is_std_type(next) {
+        if crate::parser::std_header(next).is_some()
+            || crate::parser::is_std_type(next)
+            || next == "ranges" && after == Some("::")
+            || tokens[index + 1].kind == "IDENT" && matches!(after, Some("(" | "<"))
+        {
             return true;
         }
         index -= 1;

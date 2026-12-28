@@ -271,7 +271,7 @@ impl Checker<'_> {
                 let named = matches!(projection.kind, E::Name(label)
                     if scope.find(label).is_some_and(|s| s.ty.name == "function"));
                 if args.len() > 4 || !(named || self.is_local_arrow(scope, projection)) {
-                    return Err(unsupported("string.replace(position, length, ...)"));
+                    return self.string_position_edit(scope, name, value, &args[1..], protected);
                 }
             }
             receiver = Some(value);

@@ -316,6 +316,16 @@ impl Scope {
             "INF" => ("::INF", "i64", Some((1 << 60) - 1)),
             "PI" => ("::PI", "ld", None),
             "EPS" => ("::EPS", "ld", None),
+            "rolling_hash_modulus" => (
+                "static_cast<long long>(::ac_detail::algorithm::RollingHashStorage::modulus)",
+                "i64",
+                None,
+            ),
+            "rolling_hash_default_base" => (
+                "static_cast<long long>(::ac_detail::algorithm::RollingHashStorage::default_base)",
+                "i64",
+                None,
+            ),
             "MOD998244353" => ("998244353", "i32", Some(998244353)),
             "MOD1000000007" => ("1000000007", "i32", Some(1000000007)),
             _ => return None,

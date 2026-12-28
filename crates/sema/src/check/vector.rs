@@ -72,6 +72,17 @@ impl Checker<'_> {
         ty: &Type,
         protected: &BTreeSet<String>,
     ) -> Result<Value> {
+        self.vector_list_with_acl(scope, args, ty, protected, false)
+    }
+
+    pub(super) fn vector_list_with_acl(
+        &mut self,
+        scope: &mut Scope,
+        args: &[Expr<'_>],
+        ty: &Type,
+        protected: &BTreeSet<String>,
+        acl: bool,
+    ) -> Result<Value> {
         let elem = ty
             .args
             .first()
@@ -94,7 +105,12 @@ impl Checker<'_> {
         }
         let entries = values
             .into_iter()
-            .map(|v| v.convert(elem, Context::Implicit).map(|v| v.code))
+            .map(|v| {
+                if acl && v.ty.is_integer() && elem.is_modint() {
+                    return Ok(format!("{}({})", cpp(elem)?, v.code));
+                }
+                v.convert(elem, Context::Implicit).map(|v| v.code)
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok(Value::new(
             format!("{}{{{}}}", cpp(ty)?, entries.join(", ")),
@@ -308,7 +324,7 @@ impl Checker<'_> {
     }
 }
 
-fn counted(
+pub(super) fn counted(
     scope: &mut Scope,
     values: Vec<Value>,
     rank: usize,

@@ -102,12 +102,7 @@ pub(crate) fn is_std_type(name: &str) -> bool {
     types::std_type_header(name).is_some()
 }
 pub(crate) fn std_header(name: &str) -> Option<&'static str> {
-    match name {
-        "sort" | "stable_sort" | "reverse" | "min" | "max" | "is_sorted" | "next_permutation"
-        | "prev_permutation" | "find" => Some("algorithm"),
-        "accumulate" => Some("numeric"),
-        _ => None,
-    }
+    crate::standard::function(name).map(|entry| entry.header)
 }
 
 #[derive(Default)]

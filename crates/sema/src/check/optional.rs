@@ -23,10 +23,10 @@ impl Checker<'_> {
         hint: Option<&Type>,
         protected: &BTreeSet<String>,
     ) -> Result<Value> {
-        let direct = matches!(node.kind, E::DirectInit);
+        let direct = matches!(node.kind, E::DirectInit { .. });
         let types = match &node.kind {
             E::Call { types, .. } if types.len() <= 1 && node.args.len() <= 1 => types.as_slice(),
-            E::DirectInit if node.args.len() <= 1 => &[],
+            E::DirectInit { .. } if node.args.len() <= 1 => &[],
             E::DefaultInit if hint.is_some() => return Ok(Value::new("{}", hint.unwrap().clone())),
             _ => {
                 return Err(Diagnostic::new(

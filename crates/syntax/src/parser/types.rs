@@ -2,37 +2,7 @@
 
 use super::*;
 
-pub(super) fn std_type_header(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "vector" => "vector",
-        "string" => "string",
-        "array" => "array",
-        "deque" => "deque",
-        "pair" => "utility",
-        "tuple" => "tuple",
-        "set" | "multiset" => "set",
-        "map" => "map",
-        _ => return None,
-    })
-}
-
-pub(super) fn require_std_header(
-    name: &Token,
-    header: &str,
-    headers: &BTreeSet<String>,
-) -> Result<(), KumaError> {
-    if !headers.contains(header) {
-        return Err(KumaError::new(
-            format!(
-                "std::{} には先頭に #include <{header}> が必要です",
-                name.text
-            ),
-            name.clone(),
-        )
-        .with_code("KUMA_V2_CPP"));
-    }
-    Ok(())
-}
+pub(super) use crate::standard::type_header as std_type_header;
 
 fn decimal(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
@@ -135,10 +105,15 @@ impl Parser {
     }
 
     fn standard_header_at(&self, offset: usize) -> Option<&'static str> {
-        if self.pure_v2 && self.peek(offset).text == "std" && self.peek(offset + 1).text == "::" {
-            std_type_header(&self.peek(offset + 2).text)
-        } else {
-            None
+        let offset = offset + usize::from(self.peek(offset).text == "::");
+        if !self.pure_v2 || self.peek(offset + 1).text != "::" {
+            return None;
+        }
+        let name = self.peek(offset + 2).text.as_str();
+        match self.peek(offset).text.as_str() {
+            "std" => std_type_header(name),
+            "atcoder" => crate::acl::type_header(name),
+            _ => None,
         }
     }
 
@@ -155,7 +130,11 @@ impl Parser {
         }
         self.soft_newlines();
         let token = self
-            .peek(if self.standard_type_head(0) { 2 } else { 0 })
+            .peek(if self.standard_type_head(0) {
+                2 + usize::from(self.text() == "::")
+            } else {
+                0
+            })
             .clone();
         let ty = self.nested(Self::read_type_name)?;
         if token.kind == "IDENT" {
@@ -170,9 +149,23 @@ impl Parser {
 
     fn read_type_name(&mut self) -> Result<String, KumaError> {
         self.soft_newlines();
-        if let Some(header) = self.standard_header_at(0) {
+        let standard = self.standard_type_head(0);
+        if standard {
+            self.accept("::");
+            if self.text() == "atcoder" {
+                self.position += 2;
+                let name = self.identifier()?;
+                let mut path = format!("atcoder::{}", name.text);
+                if name.text == "static_modint" {
+                    self.expect("<")?;
+                    path.push_str(&format!("<{}>", self.modulus_argument(&name.text)?));
+                } else if name.text == "dynamic_modint" {
+                    self.expect("<")?;
+                    path.push_str(&format!("<{}>", self.modint_id_argument()?));
+                }
+                return Ok(path);
+            }
             self.position += 2;
-            require_std_header(self.current(), header, &self.standard_headers)?;
         }
         if self.accept("(") {
             self.group_depth += 1;
@@ -203,7 +196,7 @@ impl Parser {
             return self.lazy_segment_tree_type();
         }
         if (matches!(ty, "min_heap" | "max_heap" | "deque")
-            && !self.user_types.contains(ty)
+            && (standard || !self.user_types.contains(ty))
             && self.current().text == "<")
             || self.queue_stack_type_head(&name, self.current())
             || (!self.cpp
@@ -215,7 +208,7 @@ impl Parser {
         {
             return self.container_type(name);
         }
-        if ty == "bitset" && !self.user_types.contains(ty) && self.accept("<") {
+        if ty == "bitset" && (standard || !self.user_types.contains(ty)) && self.accept("<") {
             return Ok(format!("bitset<{}>", self.bitset_width_literal(&name)?));
         }
         if !self.cpp {
@@ -231,10 +224,10 @@ impl Parser {
                     return Ok(format!("array<{element},{length}>"));
                 }
                 "modint" if self.accept("<") => {
-                    return Ok(format!("modint<{}>", self.modulus_argument(ty)?))
+                    return Ok(format!("modint<{}>", self.modulus_argument(ty)?));
                 }
                 "dynamic_modint" if self.accept("<") => {
-                    return Ok(format!("dynamic_modint<{}>", self.modint_id_argument()?))
+                    return Ok(format!("dynamic_modint<{}>", self.modint_id_argument()?));
                 }
                 "random_engine" => return Ok(name.text),
                 _ => {}
@@ -252,7 +245,7 @@ impl Parser {
                     | "union_find"
                     | "dfs_result"
             )
-            || self.user_types.contains(ty)
+            || !standard && self.user_types.contains(ty)
         {
             return Ok(name.text);
         }

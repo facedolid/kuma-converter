@@ -35,6 +35,9 @@ pub(super) fn handles(_scope: &Scope, node: &Expr<'_>) -> bool {
                     && matches!(
                         name,
                         "convolution_mod"
+                            | "convolution"
+                            | "ipow"
+                            | "wide_mul"
                             | "count_multiples_union"
                             | "inclusion_exclusion_sum"
                             | "bit_ctz"
@@ -107,6 +110,32 @@ impl Checker<'_> {
         let args = node.args.as_slice();
         let plain = !keywords && types.is_empty();
         match name {
+            "ipow" | "wide_mul" => {
+                if !plain || args.len() != 2 {
+                    return Err(Diagnostic::new(if name == "ipow" {
+                        "ipow(base, exp) と書いてください"
+                    } else {
+                        "wide_mul(a, b) と書いてください"
+                    }));
+                }
+                let a = self.expr(scope, &args[0], None, protected)?;
+                let b = self.expr(scope, &args[1], None, protected)?;
+                if name == "wide_mul" {
+                    return crate::wide::wide_mul(scope, a, b);
+                }
+                if !a.ty.is_integer() || !b.ty.is_integer() {
+                    return Err(Diagnostic::new("ipow の底と指数は整数にしてください"));
+                }
+                crate::wide::integer_power(scope, a, b)
+            }
+            "convolution" => {
+                if keywords || types.len() > 1 || args.len() != 2 {
+                    return Err(Diagnostic::new(
+                        "convolution<M>(a, b) または convolution(a, b) と書いてください",
+                    ));
+                }
+                self.convolution_mod(scope, node, hint, protected)
+            }
             "convolution_mod" => {
                 if !plain || !matches!(args.len(), 2 | 3) {
                     return Err(Diagnostic::new(
@@ -364,9 +393,13 @@ impl Checker<'_> {
         protected: &BTreeSet<String>,
     ) -> Result<Value> {
         let args = &node.args;
-        let typed = args.len() == 2;
+        let E::Call { name, types, .. } = &node.kind else {
+            return Err(unsupported("convolution"));
+        };
+        let same = *name == "convolution";
+        let infer_element = args.len() == 2;
         let default = hint
-            .filter(|t| typed && t.name == "vec")
+            .filter(|t| infer_element && t.name == "vec")
             .cloned()
             .unwrap_or_else(|| vector(Type::named("i64")));
         let empty = [empty_array(&args[0]), empty_array(&args[1])];
@@ -376,9 +409,9 @@ impl Checker<'_> {
         for (arg, is_empty) in args[..2].iter().zip(empty) {
             let value = self.expr(scope, arg, is_empty.then_some(&default), &guarded)?;
             if !sized_sequence(&value.ty) {
-                return Err(Diagnostic::new(
-                    "convolution_mod には対応する係数の列を渡してください",
-                )
+                return Err(Diagnostic::new(format!(
+                    "{name} には対応する係数の列を渡してください"
+                ))
                 .at(arg.site));
             }
             elements.push(value.ty.loop_element()?);
@@ -388,14 +421,25 @@ impl Checker<'_> {
 
         // The two-argument overload infers literal [] from the other operand.
         // Only when both inputs are empty does the surrounding vector type decide.
-        let (result, static_modulus, routine) = if typed {
-            let element = elements[usize::from(empty[0])].clone();
+        let element = elements[usize::from(empty[0])].clone();
+        if infer_element {
             for (i, is_empty) in empty.iter().enumerate() {
                 if *is_empty {
                     elements[i] = element.clone();
                     let ty = vector(element.clone());
                     operands[i] = Value::new(format!("{}{{}}", cpp(&ty)?), ty);
                 }
+            }
+        }
+        if same && elements[0] != elements[1] {
+            return Err(Diagnostic::new("convolution の係数は同じ型にしてください"));
+        }
+        let typed = infer_element && (!same || element.is_modint());
+        let (result, static_modulus, routine) = if typed {
+            if same && (element.modulus().is_none() || !types.is_empty()) {
+                return Err(Diagnostic::new(
+                    "convolution のmodint係数には同じ固定法型を使い、法の指定を省いてください",
+                ));
             }
             if !element.is_modint() || elements[0] != elements[1] {
                 return Err(Diagnostic::new(
@@ -407,6 +451,24 @@ impl Checker<'_> {
                 vector(element),
                 modulus,
                 "checked_convolution_mod_mint".to_owned(),
+            )
+        } else if same {
+            if !element.is_integer() {
+                return Err(Diagnostic::new(
+                    "convolution の係数は整数または固定法modintにしてください",
+                ));
+            }
+            let modulus = if let Some(m) = types.first() {
+                let ty = parse_type(&format!("modint<{m}>"))?;
+                scope.effects.annotation(&ty);
+                ty.modulus().ok_or_else(|| unsupported("modulus"))?
+            } else {
+                998244353
+            };
+            (
+                vector(element),
+                Some(modulus),
+                format!("checked_convolution_mod<{modulus}>"),
             )
         } else {
             if elements.iter().any(|t| !t.is_integer()) {
@@ -450,11 +512,17 @@ impl Checker<'_> {
             "::kuma_rt::convolution_mod_sequence_limit<{}>",
             static_modulus.unwrap_or(0)
         );
-        let error = "convolution_mod: output length exceeds the limit for this modulus";
+        let error = format!("{name}: output length exceeds the limit for this modulus");
         let wide = !typed && elements.iter().any(|t| !ordinary(t));
         let both_vec = operands[..2].iter().all(|v| v.ty.name == "vec");
         let dynamic = result.args[0].name == "dynamic_modint";
-        let output = cpp(&result.args[0])?;
+        let output = if typed {
+            cpp(&result.args[0])?
+        } else {
+            "long long".to_owned()
+        };
+        let convert = same && !typed && result.args[0].name != "i64";
+        let storage = cpp(&result)?;
         let inputs = [cpp(&elements[0])?, cpp(&elements[1])?];
         ordered_keys(scope, &operands, result, true, |scope, ns| {
             let extra = ns.get(2).map(|m| format!(", {m}")).unwrap_or_default();
@@ -498,6 +566,12 @@ impl Checker<'_> {
                     ns[0], ns[1]
                 )
             };
+            if convert {
+                let residues = scope.fresh("residues");
+                return format!(
+                    "([&]() {{ auto {residues} = {call}; return {storage}({residues}.begin(), {residues}.end()); }}())"
+                );
+            }
             if dynamic {
                 format!(
                     "([&]() {{ ::kuma_rt::validate_current_modints({}); ::kuma_rt::validate_current_modints({}); return {call}; }}())",

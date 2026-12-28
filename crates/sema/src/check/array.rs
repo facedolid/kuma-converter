@@ -40,14 +40,7 @@ impl Checker<'_> {
         scope.effects.annotation(&result);
         result.owned(false)?;
         if let Some(arg) = node.args.first() {
-            let value = self.expr(scope, arg, Some(&result), protected)?;
-            if value.ty.name == "Point" {
-                return self.copy_coordinates(scope, value, result, arg.site);
-            }
-            value.ty.owned(false).map_err(|e| e.at(arg.site))?;
-            return value
-                .convert(&result, Context::Implicit)
-                .map_err(|e| e.at(arg.site));
+            return self.fixed_array_argument(scope, arg, result, protected);
         }
         let cpp = result
             .cpp()
@@ -68,6 +61,73 @@ impl Checker<'_> {
             format!("{cpp}{{}}")
         };
         Ok(Value::new(code, result))
+    }
+
+    fn fixed_array_argument(
+        &mut self,
+        scope: &mut Scope,
+        arg: &Expr<'_>,
+        result: Type,
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        let value = self.expr(scope, arg, Some(&result), protected)?;
+        if value.ty.name == "Point" {
+            return self.copy_coordinates(scope, value, result, arg.site);
+        }
+        value.ty.owned(false).map_err(|e| e.at(arg.site))?;
+        value
+            .convert(&result, Context::Implicit)
+            .map_err(|e| e.at(arg.site))
+    }
+
+    pub(super) fn direct_array(
+        &mut self,
+        scope: &mut Scope,
+        n: &Expr<'_>,
+        ty: &Type,
+        braced: bool,
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        if !braced {
+            let [arg] = n.args.as_slice() else {
+                return Err(Diagnostic::new(
+                    "固定長配列の丸括弧には配列・配列リテラル・Pointを1つ指定してください",
+                ));
+            };
+            return self.fixed_array_argument(scope, arg, ty.clone(), protected);
+        }
+        let element = &ty.args[0];
+        let count = ty.args[1]
+            .name
+            .parse::<usize>()
+            .map_err(|_| unsupported("array extent"))?;
+        let copy = (n.args.len() == 1).then_some(ty);
+        let overflow = || Diagnostic::new("初期値の数が固定長配列の長さを超えています");
+        if n.args.len() > count && copy.is_none() {
+            return Err(overflow());
+        }
+        let mut values = Vec::new();
+        for arg in &n.args {
+            let value = self.expr_with_copy(scope, arg, Some(element), copy, protected)?;
+            value.ty.owned(false).map_err(|e| e.at(arg.site))?;
+            if copy == Some(&value.ty) {
+                return Ok(value);
+            }
+            if values.len() == count {
+                return Err(overflow());
+            }
+            values.push(
+                value
+                    .convert(element, Context::Implicit)
+                    .map_err(|e| e.at(arg.site))?
+                    .code,
+            )
+        }
+        let cpp = ty.cpp().ok_or_else(|| unsupported("array type"))?;
+        Ok(Value::new(
+            format!("{cpp}{{{{{}}}}}", values.join(", ")),
+            ty.clone(),
+        ))
     }
 
     // Record names are leaves in Type. Follow their declared fields once each

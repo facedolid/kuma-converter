@@ -2,6 +2,7 @@ use super::*;
 impl Parser {
     fn direct_parens(&self, family: &str) -> bool {
         direct_scalar(family)
+            || family.starts_with("atcoder::")
             || names::DIRECT_BRACES.contains(&family)
             || self.record_types.contains(family)
     }
@@ -202,7 +203,9 @@ impl Parser {
         let family = ty.split('<').next().unwrap_or_default();
         let paren = self.text() == "(" && self.direct_parens(family);
         let listed = self.text() == "{"
-            && (names::DIRECT_BRACES.contains(&family) || self.record_types.contains(family))
+            && (family.starts_with("atcoder::")
+                || names::DIRECT_BRACES.contains(&family)
+                || self.record_types.contains(family))
             || copy_list && direct_scalar(family);
         if self.pure_mode && (paren || listed) {
             let trial = self.mark();
@@ -256,7 +259,18 @@ impl Parser {
                         }
                         return Ok(Node::new("default_init", opening).with_value(ty));
                     }
-                    let mut node = Node::spelled("direct_init", opening).with_children(args);
+                    let form = if listed
+                        && matches!(family, "vec" | "vector")
+                        && ty.split_once('<').is_some_and(|(_, elem)| {
+                            elem.starts_with("atcoder::modint")
+                                || elem.starts_with("atcoder::static_modint")
+                                || elem.starts_with("atcoder::dynamic_modint")
+                        }) {
+                        "acl_vector_list"
+                    } else {
+                        "direct_init"
+                    };
+                    let mut node = Node::spelled(form, opening).with_children(args);
                     if let Some((element, n)) = rank {
                         node = node.with("types", Value::Tuple(vec![element.into(), n.into()]))
                     }

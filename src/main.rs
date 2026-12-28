@@ -1,4 +1,4 @@
-//! Standalone pure Kuma v2 source converter. No network, build or submission.
+//! Standalone Kuma v2 source converter. No network, build or submission.
 #![forbid(unsafe_code)]
 
 mod blocks;
@@ -10,7 +10,7 @@ use kuma_codegen::{
     pair,
     providers::Providers,
 };
-use kuma_syntax::{parse_v2, source_mode, uses_cpp, uses_cpp_line_numbers, Mode, SourceUnit};
+use kuma_syntax::{parse_v2, source_mode, uses_cpp_line_numbers, Mode, SourceUnit};
 use std::{env, fs, io::Write, path::Path, process::ExitCode};
 
 type Result<T> = std::result::Result<T, (u8, String)>;
@@ -36,6 +36,21 @@ fn reference(repository: &str, revision: &str) -> Result<String> {
 
 fn run() -> Result<()> {
     let mut args: Vec<_> = env::args_os().skip(1).collect();
+    // Validation only. This command cannot emit, compile or authorize a frame.
+    if args.as_slice() == ["--check-mobile-source"] {
+        use std::io::Read;
+        let mut source = String::new();
+        std::io::stdin()
+            .lock()
+            .take(kuma_syntax::mobile::MAX_SOURCE as u64 + 1)
+            .read_to_string(&mut source)
+            .map_err(|e| error(e.to_string()))?;
+        kuma_syntax::mobile::check_source(&source).map_err(|e| error(e.to_string()))?;
+        return std::io::stdout()
+            .lock()
+            .write_all(b"kuma-mobile-source-v1\n")
+            .map_err(|e| error(e.to_string()));
+    }
     let local = args.last().is_some_and(|s| s == "--local");
     if local {
         args.pop();
@@ -78,33 +93,6 @@ fn error(message: impl Into<String>) -> (u8, String) {
     (1, message.into())
 }
 
-fn pure(name: &str, text: &str) -> Result<Vec<kuma_syntax::Node>> {
-    let reject = || error("純Kuma v2だけを実行できます");
-    if !name.ends_with(".kuma")
-        || name.contains(['/', '\\'])
-        || text.trim().is_empty()
-        || source_mode(text, Mode::Auto) != Mode::Auto
-        || uses_cpp(text, true, true).map_err(|_| reject())?
-        || uses_cpp_line_numbers(text)
-    {
-        return Err(reject());
-    }
-    match parse_v2(text, name).map_err(|e| error(e.message))? {
-        SourceUnit::Kuma { view, nodes }
-            if view.kuma == text
-                && view.spans.is_empty()
-                && view.includes.is_empty()
-                && view.globals.is_empty()
-                && view.regions.is_empty()
-                && view.user_macros.is_empty()
-                && view.bindings.is_empty() =>
-        {
-            Ok(nodes)
-        }
-        _ => Err(reject()),
-    }
-}
-
 fn render(
     name: &str,
     text: &str,
@@ -113,7 +101,7 @@ fn render(
     providers: &Providers,
 ) -> Result<String> {
     use Profile::*;
-    let nodes = pure(name, text)?;
+    let (view, nodes) = fixed_input(name, text, providers)?;
     let archive = original_source_comment(text, name);
     let mut cpp = format!(
         "// Library: {}\n// Converter: {}\n// AtCoder Library: {}\n{archive}",
@@ -126,8 +114,15 @@ fn render(
         Original,
         CompactLayout,
     ] {
-        let unit = checked::lower(&nodes, "entry.kuma", text, profile)
-            .map_err(|e| error(e.message))?;
+        let unit = checked::lower_fixed(
+            &view,
+            &nodes,
+            "entry.kuma",
+            text,
+            profile,
+            providers,
+        )
+        .map_err(source_error)?;
         let raw = unit.link(providers, profile).map_err(error)?.candidate.text;
         if raw.is_empty() {
             return Err(error("固定版の生成結果が空です"));
@@ -142,6 +137,63 @@ fn render(
         }
     }
     Err(error("原文と出典を含むC++が524288バイトを超えています"))
+}
+
+fn source_error(e: kuma_sema::Diagnostic) -> (u8, String) {
+    let site = e
+        .location
+        .map(|p| format!("{}:{}: ", p.line, p.column))
+        .unwrap_or_default();
+    let hint = e.hint.map(|s| format!("\n  {s}")).unwrap_or_default();
+    error(format!("{site}[{}] {}{hint}", e.code, e.message))
+}
+
+// The desktop converter accepts checked projections with a closed set of
+// headers. No native translation unit, filesystem lookup or global macros.
+// A mobile job additionally runs mobile_input() on the original bytes before emit.
+fn fixed_input(
+    name: &str,
+    text: &str,
+    providers: &Providers,
+) -> Result<(kuma_syntax::Projection, Vec<kuma_syntax::Node>)> {
+    let reject = || error("固定版ではKuma v2の式、文と明示したC++断片を使ってください");
+    if !name.ends_with(".kuma")
+        || name.contains(['/', '\\'])
+        || name.chars().any(char::is_control)
+        || text.trim().is_empty()
+        || text.contains('\0')
+        || source_mode(text, Mode::Auto) == Mode::Cpp
+        || uses_cpp_line_numbers(text)
+    {
+        return Err(reject());
+    }
+    let SourceUnit::Kuma { view, nodes } =
+        parse_v2(text, name).map_err(|e| source_error(e.into()))?
+    else {
+        return Err(reject());
+    };
+    if !view.globals.is_empty() || !view.user_macros.is_empty() || !view.bindings.is_empty() {
+        return Err(reject());
+    }
+    for (literal, site) in &view.includes {
+        let angle = literal.strip_prefix('<').and_then(|s| s.strip_suffix('>'));
+        let quoted = literal.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+        let permitted = angle.is_some_and(kuma_syntax::standard::is_header)
+            || angle
+                .and_then(|s| s.strip_prefix("atcoder/"))
+                .is_some_and(|s| providers.acl().contains_key(s))
+            || quoted.or(angle).is_some_and(|s| {
+                (s == "ac.hpp" || s.starts_with("ac_") && s.ends_with(".hpp"))
+                    && providers.headers().contains_key(s)
+            });
+        if !permitted {
+            return Err(error(format!(
+                "{}:{}: [KUMA_V2_CPP] 固定版の標準・ACL・同梱ヘッダに限ります",
+                site.line, site.column
+            )));
+        }
+    }
+    Ok((view, nodes))
 }
 
 // Never edit comments, strings or continuations.

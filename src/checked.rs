@@ -93,6 +93,41 @@ pub fn lower_projected(
     lower_with_providers(view, nodes, filename, source, profile, None)
 }
 
+/// Fixed converter, including legacy header projections. The caller validates
+/// the include allowlist. No directory provider can be selected in this lane.
+pub fn lower_fixed(
+    view: &Projection,
+    nodes: &[Node],
+    filename: &str,
+    source: &str,
+    profile: Profile,
+    providers: &Providers,
+) -> Result<Lowered, Diagnostic> {
+    if view.spans.is_empty() {
+        return lower(nodes, filename, source, profile);
+    }
+    let spans = view
+        .native_spans(source)
+        .ok_or_else(|| unsupported("C++断片と原文範囲が一致しません"))?;
+    let prepared = prepare(
+        source,
+        view,
+        &spans,
+        providers,
+        LocalHeaders::Frozen(&Default::default()),
+    )
+    .map_err(|e| unsupported(e.message))?;
+    let unit = crate::semantic::check_projected(view, nodes, filename, source, profile)?;
+    render(
+        &unit,
+        view,
+        filename,
+        source,
+        profile,
+        Some((&spans, &prepared)),
+    )
+}
+
 pub(crate) fn lower_with_providers(
     view: &Projection,
     nodes: &[Node],
@@ -301,9 +336,28 @@ pub(crate) fn render(
         projection: native
             .map(|(_, snapshot)| ProjectionInput::Prepared(snapshot.clone(), &fragments)),
     };
-    let output = program
+    let mut output = program
         .emit_with_headers(filename, profile, source, options, &headers)
         .map_err(|error| unsupported(error.message))?;
+    // A std call inside an interpolated string is visible to sema. Types and
+    // native regions may only be visible in the original source. Never infer
+    // this dependency from the runtime's own std:: calls.
+    let (standard, acl) = kuma_syntax::standard::qualified_headers(source);
+    output.gnu_standard = standard
+        || unit.expressions().iter().any(|expr| {
+            expr.callee
+                .as_deref()
+                .is_some_and(|name| name.starts_with("std::"))
+        });
+    output
+        .qualified_acl
+        .extend(acl.into_iter().map(str::to_owned));
+    output
+        .qualified_acl
+        .extend(unit.expressions().iter().filter_map(|expr| {
+            let name = expr.callee.as_deref()?.strip_prefix("atcoder::")?;
+            kuma_syntax::acl::header(name).map(str::to_owned)
+        }));
     // A retry may change the checked program. Record actual use on this attempt only.
     Ok(output.with_checked_effects(CheckedEffects {
         full_io: effects.full_io,

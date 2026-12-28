@@ -22,7 +22,11 @@ pub(super) fn receiver_kind<'a>(scope: &'a Scope, node: &'a Expr<'_>) -> Option<
         E::Name(name) => Some(scope.find(name)?.ty.name.as_str()),
         E::Resolved(value) => Some(value.0.ty.name.as_str()),
         E::Call { name, .. } | E::KeywordCall { name, .. } if scope.find(name).is_none() => {
-            Some(name)
+            Some(if filtered(name).is_some() {
+                name.strip_suffix("_if").unwrap_or("graph")
+            } else {
+                name
+            })
         }
         E::Index => {
             let E::Name(key) = node.args.first()?.kind else {
@@ -39,6 +43,21 @@ pub(super) fn receiver_kind<'a>(scope: &'a Scope, node: &'a Expr<'_>) -> Option<
     }
 }
 
+// Number of endpoint arguments before the predicate, and whether the
+// underlying algorithm accepts an optional distance limit afterwards.
+fn filtered(name: &str) -> Option<(usize, bool)> {
+    Some(match name {
+        "filtered_edges" | "dfs_forest_if" => (0, false),
+        "floyd_warshall_if" => (0, true),
+        "bfs_if" | "dfs_if" | "bfs_dist_if" | "dijkstra_dist_if" | "zero_one_bfs_dist_if" => {
+            (1, false)
+        }
+        "dijkstra_if" | "zero_one_bfs_if" | "bellman_ford_if" => (1, true),
+        "bfs_path_if" | "dijkstra_path_if" => (2, false),
+        _ => return None,
+    })
+}
+
 pub(super) fn handles(scope: &Scope, node: &Expr<'_>) -> bool {
     let (E::Call { name, method, .. }
     | E::KeywordCall { name, method, .. }
@@ -47,6 +66,8 @@ pub(super) fn handles(scope: &Scope, node: &Expr<'_>) -> bool {
         return false;
     };
     match name {
+        _ if filtered(name).is_some() => method || scope.find(name).is_none(),
+        "to_adjacency_matrix" => method,
         _ if method
             && negative::handles(
                 name,
@@ -245,7 +266,38 @@ impl Checker<'_> {
         };
         let args = node.args.as_slice();
         let plain = types.is_empty() && kwargs.is_empty();
+        if let Some((count, optional)) = filtered(name) {
+            let required = count + 2;
+            if !plain || !(required..=required + usize::from(optional)).contains(&args.len()) {
+                return Err(Diagnostic::new(format!(
+                    "{name} のグラフ、始点、通行条件を確認してください"
+                )));
+            }
+            return self.filtered_graph(scope, node, expected, protected, (name, count));
+        }
         match name {
+            "to_adjacency_matrix" => {
+                if args.len() != 1 || !plain {
+                    return Err(Diagnostic::new("G.to_adjacency_matrix() と書いてください"));
+                }
+                let g = self.expr(scope, &args[0], None, protected)?;
+                if g.ty.name != "graph" {
+                    return Err(
+                        Diagnostic::new("to_adjacency_matrix は graph に使ってください")
+                            .at(args[0].site),
+                    );
+                }
+                let row = vector(Type::named("i64"));
+                let rows = vector(row.clone());
+                scope.effects.uses_graph_path = true;
+                let code = format!(
+                    "([](const auto& g) {{ {} matrix(g.n, {}(g.n)); for (const auto& edge : g.edges) {{ matrix[edge.from][edge.to] = 1; if (!g.directed) matrix[edge.to][edge.from] = 1; }} return matrix; }}(({}).native()))",
+                    cpp(&rows)?,
+                    cpp(&row)?,
+                    g.code
+                );
+                Ok(Value::new(code, rows))
+            }
             _ if super::graph_walk::handles(
                 name,
                 matches!(
@@ -415,6 +467,118 @@ impl Checker<'_> {
         let default = (matches!(arg.kind, E::Array) && arg.args.is_empty())
             .then(|| vector(Type::named("i64")));
         self.expr(scope, arg, default.as_ref(), protected)
+    }
+
+    fn filtered_graph(
+        &mut self,
+        scope: &mut Scope,
+        node: &Expr<'_>,
+        expected: Option<&Type>,
+        protected: &BTreeSet<String>,
+        (name, count): (&str, usize),
+    ) -> Result<Value> {
+        let args = &node.args;
+        let mut graph = self.graph_input(scope, &args[0], name, protected)?;
+        if let Some(item) = graph::adjacency_item(&graph.ty) {
+            let weight = edge_cost(&item)
+                .cloned()
+                .unwrap_or_else(|| Type::named("i64"));
+            graph.code = format!(
+                "::ac_graph_detail::checked_to_graph<{}>({}, true)",
+                cpp(&weight)?,
+                graph.code
+            );
+            graph.ty = if weight.name == "i64" {
+                Type::named("graph")
+            } else {
+                Type::new("graph", vec![weight])
+            };
+        }
+        let mut guard = guarded(protected, &graph);
+        let mut values = Vec::new();
+        let empty = vector(Type::named("i64"));
+        for arg in &args[1..=count] {
+            values.push(self.expr(
+                scope,
+                arg,
+                super::utility::empty_array(arg).then_some(&empty),
+                &guard,
+            )?);
+        }
+        guard.extend(values.iter().flat_map(|v| v.origins.iter().cloned()));
+        let pred = &args[1 + count];
+        let vertex = Type::named("i32");
+        let types = [
+            vertex.clone(),
+            vertex.clone(),
+            graph::weight(&graph.ty),
+            vertex,
+        ];
+        let (predicate, ret) = if self.is_local_arrow(scope, pred) {
+            self.arrow_callback(scope, pred, &types, &guard, false)?
+        } else {
+            let callback = self.expr(scope, pred, None, &guard)?;
+            if callback.ty.name != "function" {
+                return Err(Diagnostic::new(
+                    "通行条件には (u, v, weight, id) => bool を渡してください",
+                )
+                .at(pred.site));
+            }
+            self.named_callback(scope, pred, &types)?
+        };
+        if ret.name != "bool" {
+            return Err(Diagnostic::new("通行条件は bool を返してください").at(pred.site));
+        }
+        scope.effects.uses_graph_path = true;
+        let Some(operation) = name.strip_suffix("_if") else {
+            let ty = graph.ty.clone();
+            return ordered_with_borrow(
+                scope,
+                &[graph, Value::new(predicate, Type::named("function"))],
+                ty,
+                true,
+                |ns| format!("{}.filtered_edges({})", ns[0], ns[1]),
+            );
+        };
+        if let Some(limit) = args.get(count + 2) {
+            values.push(self.expr(scope, limit, None, &guard)?);
+        }
+        // Snapshot endpoints and limits before the first invocation of the
+        // predicate. Use the ordinary algorithm for all result and range checks.
+        let g = scope.fresh("graph_if");
+        let kept = scope.fresh("graph_if");
+        let test = scope.fresh("graph_if");
+        let mut lines = vec![format!("auto&& {g} = {};", graph.code)];
+        let mut bound = vec![super::reference::resolved(
+            args[0].site,
+            Value::new(&kept, graph.ty),
+        )];
+        for (i, v) in values.into_iter().enumerate() {
+            let local = scope.fresh("graph_if");
+            lines.push(format!("auto {local} = {};", v.code));
+            let site = args[1 + i + usize::from(i >= count)].site;
+            bound.push(super::reference::resolved(site, Value::new(local, v.ty)));
+        }
+        lines.insert(1 + count, format!("auto {test} = {predicate};"));
+        lines.push(format!("auto {kept} = {g}.filtered_edges({test});"));
+        let call = Expr {
+            site: node.site,
+            kind: E::Call {
+                name: operation,
+                method: true,
+                types: vec![],
+            },
+            args: bound,
+        };
+        let result = self.expr(scope, &call, expected, protected)?;
+        Ok(Value::new(
+            format!(
+                "([&]() {{ {} return {}; }}())",
+                lines.join(" "),
+                result.code
+            ),
+            result.ty,
+        ))
     }
 
     pub(super) fn graph_input(

@@ -514,6 +514,29 @@ impl<'a> Emitter<'a> {
         if let Some(scoped) = self.scope_native_body(&body) {
             body = scoped;
         }
+        let mut graphical = String::new();
+        let mut graph_drawing = "";
+        if self.features.remove("GRAPHICAL_PRINT") {
+            // A drawing can be the first use of ac.hpp. If another library
+            // also needs it, emit the shared base unconditionally so its
+            // inlined ACL dependencies survive a build without LOCAL.
+            if requirements.contains("#include \"ac_") {
+                graphical.push_str("#include \"ac.hpp\"\n");
+            }
+            graphical
+                .push_str("#ifdef LOCAL // kuma graphical headers\n#include \"ac_visual.hpp\"\n");
+            if self.features.remove("GRAPHICAL_POINT") {
+                graphical.push_str("#include \"ac_geometry.hpp\"\n");
+            }
+            let graph = self.features.remove("GRAPHICAL_GRAPH");
+            if graph && !requirements.contains("#include \"ac_graph_path.hpp\"") {
+                graphical.push_str("#include \"ac_graph_path.hpp\"\n");
+            }
+            graphical.push_str("#endif\n");
+            if graph && !requirements.contains("#include \"ac_graph_algorithms.hpp\"") {
+                graph_drawing = "#ifdef LOCAL // kuma graphical headers\n#include \"ac_graph_algorithms.hpp\"\n#endif\n";
+            }
+        }
         let trace = if self.trace {
             "#ifdef LOCAL\n#include \"trace.hpp\"\n#endif\n"
         } else {
@@ -545,7 +568,7 @@ impl<'a> Emitter<'a> {
 {structs}{unsigned}{long_double}#define kuma_gen_without_mixed_dict_spread
 #include "{ENTRY}"
 #undef kuma_gen_without_mixed_dict_spread
-{requirements}{power}{rectangles}
+{graphical}{requirements}{graph_drawing}{power}{rectangles}
 {trace}{after_headers}{definitions}
 int main() {{
 try {{

@@ -52,6 +52,36 @@ impl Checker<'_> {
             return Err(Diagnostic::new("この操作には位置引数を指定してください"));
         };
         let receiver = self.receiver(scope, node, source, protected)?;
+        if matches!(name, "add_assign" | "sub_assign") {
+            let [arg] = args else {
+                return Err(Diagnostic::new(format!(
+                    "{name}(配列) の引数を1個指定してください"
+                )));
+            };
+            receiver.writable_in(scope, protected)?;
+            let mut guarded = protected.clone();
+            if matches!(source.kind, E::Index | E::Member(_)) {
+                guarded.extend(receiver.origins.iter().cloned());
+            }
+            let other = self.expr(scope, arg, None, &guarded)?;
+            other.ty.owned(false)?;
+            if receiver.ty.name != "vec"
+                || !receiver.ty.args.first().is_some_and(Type::is_number)
+                || receiver.ty != other.ty
+            {
+                return Err(Diagnostic::new(format!(
+                    "{name} は要素型が同じ数値配列同士に使ってください"
+                )));
+            }
+            let helper = if name == "add_assign" { "iadd" } else { "isub" };
+            return ordered_with_borrow(
+                scope,
+                &[receiver, other],
+                Type::named("void"),
+                true,
+                |ns| format!("kuma_rt::kuma_vector_{helper}({}, {})", ns[0], ns[1]),
+            );
+        }
         // Indexed and computed owners can reveal a hash table only here.
         // Reuse the evaluated lvalue, as dictionary_method does for lookups.
         if name == "reserve" && super::map_entries::extra(&receiver.ty.name) {
@@ -229,6 +259,7 @@ impl Checker<'_> {
         let element = match (receiver.ty.name.as_str(), receiver.ty.args.as_slice()) {
             ("vec", [element]) => element,
             ("list" | "deque", [element]) if name == "contains" => element,
+            ("array", [element, ..]) if matches!(name, "empty" | "contains") => element,
             ("string", [])
                 if matches!(
                     name,

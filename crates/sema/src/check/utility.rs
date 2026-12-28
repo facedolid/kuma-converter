@@ -5,14 +5,23 @@ use crate::{
     Diagnostic, Type,
     program::{Expr, ExprKind as E},
     scope::Scope,
-    value::{Value, ordered_with_borrow, unsupported},
+    value::{Value, bind_ordered, ordered_with_borrow, snapshots, unsupported},
 };
 use std::collections::BTreeSet;
 
 pub(super) fn handles(name: &str) -> bool {
     matches!(
         name,
-        "mobius_sieve" | "totient_sieve" | "grid_bfs_dist" | "base_convert" | "repeat"
+        "mobius_sieve"
+            | "totient_sieve"
+            | "grid_bfs_dist"
+            | "base_convert"
+            | "repeat"
+            | "direction_map4_grid"
+            | "direction_map4_xy"
+            | "directions4"
+            | "directions4_grid"
+            | "wrap_grid"
     )
 }
 
@@ -80,6 +89,120 @@ pub(super) fn grid_constant(name: &str) -> Option<Value> {
 }
 
 impl Checker<'_> {
+    fn directions(
+        &mut self,
+        scope: &mut Scope,
+        name: &str,
+        args: &[Expr<'_>],
+        typed: bool,
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        let grid = name.ends_with("_grid");
+        let pair = Type::new("pair", vec![Type::named("i32"); 2]);
+        if matches!(name, "direction_map4_grid" | "direction_map4_xy") {
+            if typed || !args.is_empty() {
+                return Err(Diagnostic::new(format!(
+                    "{name}() は引数なしで呼び出してください"
+                )));
+            }
+            let ty = Type::new("unordered_map", vec![Type::named("char"), pair]);
+            let entries = if grid {
+                "{{'U', {-1, 0}}, {'D', {1, 0}}, {'L', {0, -1}}, {'R', {0, 1}}}"
+            } else {
+                "{{'R', {1, 0}}, {'L', {-1, 0}}, {'U', {0, 1}}, {'D', {0, -1}}}"
+            };
+            return Ok(Value::new(format!("{}{entries}", cpp(&ty)?), ty));
+        }
+        if typed || args.len() > 1 {
+            return Err(Diagnostic::new(format!(
+                "{name}() または {name}(\"RDLU\") と書いてください"
+            )));
+        }
+        let (letters, offsets) = if grid {
+            ("\"UDLR\"", "{{{-1,0},{1,0},{0,-1},{0,1}}}")
+        } else {
+            ("\"RLUD\"", "{{{1,0},{-1,0},{0,1},{0,-1}}}")
+        };
+        let string = Type::named("string");
+        let order = if let Some(arg) = args.first() {
+            self.expr(scope, arg, Some(&string), protected)?
+        } else {
+            Value::new(letters, string.clone())
+        };
+        if order.ty != string {
+            return Err(Diagnostic::new(format!(
+                "{name} の順序は文字列で指定してください"
+            )));
+        }
+        let item = if grid {
+            pair
+        } else {
+            scope.effects.uses_point = true;
+            Type::new("Point", vec![Type::named("i32"), Type::named("2")])
+        };
+        let ty = Type::new("array", vec![item, Type::named("4")]);
+        let result = cpp(&ty)?;
+        bind_ordered(scope, &[order], ty, false, |scope, ns| {
+            let [order, out, seen, i, slot, table] =
+                std::array::from_fn(|_| scope.fresh("direction"));
+            let error = format!(
+                "throw std::invalid_argument(\"{name}: order must be a permutation of RLUD\");"
+            );
+            format!(
+                "([&]() {{ const auto& {order} = {}; if ({order}.size() != 4) {error} \
+                const {result} {table}{offsets}; {result} {out}{{}}; unsigned {seen} = 0; \
+                for (std::size_t {i} = 0; {i} < 4; ++{i}) {{ \
+                auto {slot} = std::string_view{{{letters}}}.find({order}[{i}]); \
+                if ({slot} == std::string_view::npos || ({seen} & (1u << {slot}))) {error} \
+                {seen} |= 1u << {slot}; {out}[{i}] = {table}[{slot}]; \
+                }} return {out}; }}())",
+                ns[0]
+            )
+        })
+    }
+
+    fn wrap_grid(
+        &mut self,
+        scope: &mut Scope,
+        args: &[Expr<'_>],
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        let [pos, height, width] = args else {
+            return Err(Diagnostic::new(
+                "wrap_grid(position, h, w) と書いてください",
+            ));
+        };
+        let pos = self.expr(scope, pos, None, protected)?;
+        let h = self.expr(scope, height, None, protected)?;
+        let w = self.expr(scope, width, None, protected)?;
+        let ty = pos.ty.clone();
+        if !point(&ty) || !h.ty.is_integer() || !w.ty.is_integer() {
+            return Err(Diagnostic::new(
+                "wrap_grid の位置は整数の2次元座標、高さと幅は整数にしてください",
+            ));
+        }
+        let result = cpp(&ty)?;
+        let row = cpp(&ty.args[0])?;
+        let col = if ty.name == "Point" {
+            row.clone()
+        } else {
+            cpp(&ty.args[1])?
+        };
+        snapshots(scope, &[pos, h, w], ty.clone(), |ns| {
+            let coords = grid_indices(&ns[0], &ty);
+            let items=[row,col].into_iter().zip(coords).zip(&ns[1..]).map(|((scalar,x),limit)|{
+                format!("([](unsigned __int128 v) {{ if (v > static_cast<unsigned __int128>(std::numeric_limits<{scalar}>::max())) \
+                    throw std::overflow_error(\"wrap_grid: coordinate does not fit\"); return static_cast<{scalar}>(v); \
+                    }}(::ac_detail::kuma_wrap<false, unsigned __int128>({x}, {limit})))")
+            }).collect::<Vec<_>>().join(", ");
+            format!(
+                "([&]() {{ if ({} <= 0 || {} <= 0) throw std::invalid_argument(\"wrap_grid: height and width must be positive\"); \
+                return {result}{{{items}}}; }}())",
+                ns[1], ns[2]
+            )
+        })
+    }
+
     pub(super) fn utility(
         &mut self,
         scope: &mut Scope,
@@ -96,6 +219,12 @@ impl Checker<'_> {
         };
         let args = &node.args;
         match *name {
+            "direction_map4_grid" | "direction_map4_xy" | "directions4" | "directions4_grid"
+                if !method =>
+            {
+                self.directions(scope, name, args, !types.is_empty(), protected)
+            }
+            "wrap_grid" if !method && types.is_empty() => self.wrap_grid(scope, args, protected),
             "mobius_sieve" | "totient_sieve" if !method => {
                 if !types.is_empty() || args.len() != 1 {
                     return Err(Diagnostic::new(format!(
@@ -358,6 +487,14 @@ pub(super) fn point(ty: &Type) -> bool {
     }
 }
 
+pub(super) fn grid_indices(p: &str, ty: &Type) -> [String; 2] {
+    if ty.name == "Point" {
+        [format!("{p}[0]"), format!("{p}[1]")]
+    } else {
+        [format!("std::get<0>({p})"), format!("std::get<1>({p})")]
+    }
+}
+
 pub(super) fn item(ty: &Type) -> Option<Type> {
     match ty.name.as_str() {
         "vec" | "array" | "list" | "matrix" | "deque" | "SortedList" | "set" | "dict"
@@ -391,36 +528,39 @@ pub(super) fn grid_call(
     } else {
         None
     };
-    let output = vec_of(vec_of(Type::named("i64")));
+    let output = if operation == "grid_bfs_if" {
+        Type::named("grid_bfs_result")
+    } else {
+        vec_of(vec_of(Type::named("i64")))
+    };
     ordered_with_borrow(scope, values, output, true, |ns| {
         let mut args = ns.to_vec();
         let start = &values[1].ty;
         if point(start) {
-            let p = &ns[1];
-            let pair = if start.name == "Point" {
-                [format!("{p}[0]"), format!("{p}[1]")]
-            } else {
-                [format!("std::get<0>({p})"), format!("std::get<1>({p})")]
-            };
-            args.splice(1..2, pair);
+            args.splice(1..2, grid_indices(&ns[1], start));
         } else if start.name == "SortedList" {
             args[1].push_str(".values_view()");
         }
-        if !custom {
+        if !custom && operation != "grid_bfs_if" {
             args.push(if operation == "grid_bfs_dist_if" {
                 "std::array{std::pair{-1, 0}, std::pair{1, 0}, std::pair{0, -1}, std::pair{0, 1}}"
                     .to_owned()
             } else {
                 "::kGrid4".to_owned()
             });
-        } else if let Some(name) = args.last_mut() {
+        } else if custom && let Some(name) = args.last_mut() {
             if last.name == "SortedList" {
                 name.push_str(".snapshot()");
             } else if let Some(ty) = forwarded {
                 *name = format!("::kuma_rt::forward_values<{ty}>({name})");
             }
         }
-        if operation == "grid_bfs_dist_if" {
+        if operation == "grid_bfs_if" {
+            format!(
+                "::ac_graph_detail::checked_grid_bfs_if({})",
+                args.join(", ")
+            )
+        } else if operation == "grid_bfs_dist_if" {
             format!("::kuma_rt::checked_grid_bfs_dist_if({})", args.join(", "))
         } else {
             format!(

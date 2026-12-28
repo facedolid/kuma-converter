@@ -51,7 +51,10 @@ pub(super) fn prepare(
             "floor_sum" => floor_sum = true,
             "inv_mod" => inverse = true,
             "pow_mod" => power = true,
-            "static_modint" | "modint998244353" | "modint1000000007" => modint = true,
+            "static_modint" | "dynamic_modint" | "modint998244353" | "modint1000000007"
+            | "modint" => modint = true,
+            // Qualified calls request these exact pinned providers at link time.
+            "dsu" | "convolution" | "convolution_ll" => {}
             _ => return None,
         }
     }

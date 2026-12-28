@@ -15,7 +15,8 @@ use std::collections::BTreeSet;
 pub(crate) fn reader(name: &str) -> bool {
     matches!(
         name,
-        "read_weighted_graph"
+        "read_edges"
+            | "read_weighted_graph"
             | "read_weighted_tree"
             | "read_unweighted_graph"
             | "read_unweighted_tree"
@@ -48,7 +49,10 @@ pub(super) fn produces_graph(scope: &Scope, node: &Expr<'_>) -> bool {
         ),
         _ => return false,
     };
-    reader(name) && scope.find(name).is_none() && (name != "read_weighted_graph" || explicit)
+    name != "read_edges"
+        && reader(name)
+        && scope.find(name).is_none()
+        && (name != "read_weighted_graph" || explicit)
 }
 
 fn endpoint_reader(reader: &str) -> String {
@@ -103,6 +107,64 @@ impl Checker<'_> {
             }
             _ => unreachable!(),
         };
+        if name == "read_edges" {
+            if scope.observing {
+                return Err(Diagnostic::new("照会中に辺の入力はできません"));
+            }
+            let invalid = || Diagnostic::new("read_edges(m[, index_base]) と書いてください");
+            if !types.is_empty() {
+                return Err(invalid());
+            }
+            let (count, base) = match (args, keywords.as_slice()) {
+                ([n], []) => (n, None),
+                ([n, b], []) => (n, Some(b)),
+                ([n], [("index_base", b)]) => (n, Some(*b)),
+                _ => return Err(invalid()),
+            };
+            let mut values = vec![self.expr(scope, count, None, protected)?];
+            if let Some(base) = base {
+                values.push(self.expr(scope, base, None, protected)?);
+            }
+            if !values.iter().all(|v| v.ty.is_integer()) {
+                return Err(Diagnostic::new(
+                    "read_edges の辺数と基数は整数にしてください",
+                ));
+            }
+            let result = Type::new("vec", vec![Type::new("pair", vec![Type::named("i32"); 2])]);
+            let edges = cpp(&result)?;
+            let mut value = snapshots(scope, &values, result, |ns| {
+                let count = &ns[0];
+                let base = ns.get(1).map_or("1LL", String::as_str);
+                format!(
+                    concat!(
+                        "([&]() {{ const auto count = {count}; const auto input_base = {base}; ",
+                        "if (count < 0 || (input_base != 0 && input_base != 1)) ",
+                        "throw std::invalid_argument(\"read_edges: invalid count or index base\"); ",
+                        "const int base = static_cast<int>(input_base); {edges} edges; ",
+                        "if (static_cast<::u128>(count) > edges.max_size()) throw std::length_error(\"read_edges: edge count too large\"); ",
+                        "const auto size = static_cast<std::size_t>(count); edges.reserve(size); ",
+                        "const auto normalize = [base](long long endpoint) {{ ",
+                        "if (endpoint < base || endpoint - base > std::numeric_limits<int>::max()) ",
+                        "throw std::out_of_range(\"read_edges: endpoint outside i32 range after normalization\"); ",
+                        "return static_cast<int>(endpoint - base); }}; ",
+                        "const auto read_integer = [] {{ const long long value = kuma_rt::read<long long>(); ",
+                        "using Traits = std::char_traits<char>; const auto next = std::cin.rdbuf()->sgetc(); ",
+                        "if (!Traits::eq_int_type(next, Traits::eof()) && ",
+                        "!std::use_facet<std::ctype<char>>(std::cin.getloc()).is(",
+                        "std::ctype_base::space, Traits::to_char_type(next))) ",
+                        "throw std::invalid_argument(\"read_edges: invalid integer token\"); return value; }}; ",
+                        "for (std::size_t i = 0; i < size; ++i) {{ ",
+                        "const long long from = read_integer(); const long long to = read_integer(); ",
+                        "edges.emplace_back(normalize(from), normalize(to)); }} return edges; }}())"
+                    ),
+                    count = count,
+                    base = base,
+                    edges = edges
+                )
+            })?;
+            value.code = input::guard(self.options.filename, node.site, &value.code);
+            return Ok(value);
+        }
         let expected = hint.filter(|t| t.name == "graph");
         if name == "read_weighted_graph"
             && types.is_empty()

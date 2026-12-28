@@ -193,9 +193,14 @@ pub(super) fn nested_check_with(
                 format!("if (({key}).has_value()) {{ {body} }} ")
             }
         }
-        "vec" | "array" | "deque" | "list" | "set" | "multiset" | "dict" | "multimap" => {
+        kind @ ("vec" | "array" | "deque" | "list" | "set" | "multiset" | "dict" | "multimap"
+        | "queue" | "stack" | "unordered_set" | "unordered_multiset" | "unordered_map"
+        | "unordered_multimap") => {
             let entry = scope.fresh("key_element");
-            let item = if matches!(ty.name.as_str(), "dict" | "multimap") {
+            let item = if matches!(
+                kind,
+                "dict" | "multimap" | "unordered_map" | "unordered_multimap"
+            ) {
                 Type::new("pair", ty.args.clone())
             } else {
                 ty.args[0].clone()
@@ -204,7 +209,12 @@ pub(super) fn nested_check_with(
             if body.is_empty() {
                 body
             } else {
-                format!("for (const auto& {entry} : {key}) {{ {body} }} ")
+                let source = if matches!(kind, "queue" | "stack") {
+                    format!("::kuma_rt::adaptor_contents({key})")
+                } else {
+                    key.to_owned()
+                };
+                format!("for (const auto& {entry} : {source}) {{ {body} }} ")
             }
         }
         _ => String::new(),
@@ -612,6 +622,9 @@ impl Checker<'_> {
         receiver: Value,
         protected: &BTreeSet<String>,
     ) -> Result<Value> {
+        if receiver.ty.name == "string" && matches!(name, "insert" | "erase") {
+            return self.string_position_edit(scope, name, receiver, &node.args[1..], protected);
+        }
         let is_set = receiver.ty.name == "set";
         let (key, element) = match (receiver.ty.name.as_str(), receiver.ty.args.as_slice()) {
             ("dict", [key, element]) => (key, element),

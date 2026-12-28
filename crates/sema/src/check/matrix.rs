@@ -213,6 +213,49 @@ impl Checker<'_> {
         })
     }
 
+    pub(super) fn direct_matrix(
+        &mut self,
+        scope: &mut Scope,
+        node: &Expr<'_>,
+        ty: &Type,
+        braced: bool,
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        scope.effects.uses_matrix_value = true;
+        let item = Some(ty.args[0].clone());
+        if !braced {
+            if node.args.len() > 3 {
+                return Err(Diagnostic::new(
+                    "matrix<T>([配列 または 行数, 列数[, 初期値]]) と書いてください",
+                ));
+            }
+            return self.matrix_init(scope, &node.args, item, protected);
+        }
+        let row = Type::new("vec", ty.args.clone());
+        let copy = (node.args.len() == 1).then_some(ty);
+        let mut values = Vec::new();
+        for arg in &node.args {
+            let value = self.expr_with_copy(scope, arg, Some(&row), copy, protected)?;
+            if copy == Some(&value.ty) {
+                return self.matrix_init(
+                    scope,
+                    &[super::reference::resolved(arg.site, value)],
+                    item,
+                    protected,
+                );
+            }
+            values.push(value);
+        }
+        let rows = Value::array(scope, values, Some(&Type::new("vec", vec![row])))?;
+        self.matrix_rows(
+            scope,
+            Some(&super::reference::resolved(node.site, rows)),
+            item,
+            false,
+            protected,
+        )
+    }
+
     pub(super) fn matrix_init(
         &mut self,
         scope: &mut Scope,
@@ -221,9 +264,21 @@ impl Checker<'_> {
         protected: &BTreeSet<String>,
     ) -> Result<Value> {
         if let [arg] = args {
-            let value = self.expr(scope, arg, None, protected)?;
+            let copy = element
+                .as_ref()
+                .map(|t| Type::new("matrix", vec![t.clone()]));
+            let rows = element
+                .as_ref()
+                .map(|t| Type::new("vec", vec![Type::new("vec", vec![t.clone()])]));
+            let value = self.expr_with_copy(scope, arg, rows.as_ref(), copy.as_ref(), protected)?;
             if value.ty.name != "matrix" {
-                return Err(unsupported("matrix rows"));
+                return self.matrix_rows(
+                    scope,
+                    Some(&super::reference::resolved(arg.site, value)),
+                    element,
+                    false,
+                    protected,
+                );
             }
             let item = &value.ty.args[0];
             if element.as_ref().is_some_and(|e| e != item) {

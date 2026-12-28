@@ -35,6 +35,12 @@ fn tokens(text: &str) -> Vec<&str> {
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
+            if &text[start..i] == "atcoder" && bytes[i..].starts_with(b"::") {
+                i += 2;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+            }
         } else if first.is_ascii_digit()
             || (first == b'-' && bytes.get(i).is_some_and(u8::is_ascii_digit))
         {
@@ -57,6 +63,9 @@ fn alias(name: &str) -> &str {
         "str" => "string",
         "vector" => "vec",
         "map" => "dict",
+        "atcoder::modint998244353" => "mint998244353",
+        "atcoder::modint1000000007" => "mint1000000007",
+        "atcoder::static_modint" => "modint",
         other => other,
     }
 }
@@ -68,7 +77,7 @@ fn decimal(text: &str) -> Option<u64> {
 fn literal_argument(name: &str, input: &mut &[&str]) -> Result<Type, Diagnostic> {
     let [raw, ">", rest @ ..] = *input else {
         let parameter = match name {
-            "dynamic_modint" => "ID",
+            "dynamic_modint" | "atcoder::dynamic_modint" => "ID",
             "modint" => "M",
             _ => "N",
         };
@@ -76,7 +85,7 @@ fn literal_argument(name: &str, input: &mut &[&str]) -> Result<Type, Diagnostic>
     };
     *input = rest;
     let value = match name {
-        "dynamic_modint" => raw
+        "dynamic_modint" | "atcoder::dynamic_modint" => raw
             .parse::<i32>()
             .map_err(|_| syntax("dynamic_modint のIDにはi32整数リテラルを使ってください"))?
             .to_string(),
@@ -91,6 +100,11 @@ fn literal_argument(name: &str, input: &mut &[&str]) -> Result<Type, Diagnostic>
             .ok_or_else(|| syntax("bitset の幅は 0 以上の i64 整数リテラルにしてください"))?
             .to_string(),
     };
+    // ACL defines modint as dynamic_modint<-1>. The Kuma runtime owns a
+    // different modulus even when its integer ID happens to match.
+    if name == "atcoder::dynamic_modint" && value == "-1" {
+        return Ok(Type::named("atcoder::modint"));
+    }
     Ok(Type::new(name, vec![Type::named(value)]))
 }
 
@@ -193,6 +207,8 @@ fn resolve(text: &str, name: &str, mut args: Vec<Type>) -> Result<Type, Diagnost
             | "scc_graph"
             | "heavy_light"
             | "union_find"
+            | "atcoder::dsu"
+            | "atcoder::modint"
             | "random_engine"
             | "trie"
             | "aho_corasick"
@@ -420,7 +436,10 @@ fn parse(text: &str, records: &[&str], allow_owned_heaps: bool) -> Result<Type, 
             continue;
         } else if let ["<", rest @ ..] = input {
             input = rest;
-            if matches!(name, "modint" | "dynamic_modint" | "bitset") {
+            if matches!(
+                name,
+                "modint" | "dynamic_modint" | "atcoder::dynamic_modint" | "bitset"
+            ) {
                 literal_argument(name, &mut input)?
             } else {
                 stack.push(Frame {
@@ -433,6 +452,8 @@ fn parse(text: &str, records: &[&str], allow_owned_heaps: bool) -> Result<Type, 
             }
         } else if records.contains(&name) {
             Type::named(format!("record:{name}"))
+        } else if crate::check::geometry::shape(name).is_some() {
+            Type::named(format!("geo:{name}"))
         } else {
             resolve(text, name, vec![])?
         };

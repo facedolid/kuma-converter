@@ -134,7 +134,9 @@ impl Chunk {
             S::Function { .. } => "function",
             S::Record { .. } => "record",
             S::Main(_) => "main_entry",
-            S::DeclareGroup(_) => unreachable!("declarators are marked individually"),
+            S::DeclareGroup(_) | S::ControlInitializers(_) => {
+                unreachable!("declarators are marked individually")
+            }
             S::Declare { .. } => "declare",
             S::Reference {
                 structured: true, ..

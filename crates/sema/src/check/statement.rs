@@ -62,7 +62,7 @@ impl Checker<'_> {
         code.expand_inlines(&self.inline)?;
         // A group is a barrier for sequence facts. Only its individual
         // declarators carry line directives, source anchors and effects.
-        if !matches!(n.kind, S::DeclareGroup(_)) {
+        if !matches!(n.kind, S::DeclareGroup(_) | S::ControlInitializers(_)) {
             code.mark(n.site, &n.kind, effects);
         }
         Ok((code, flow))
@@ -98,6 +98,7 @@ impl Checker<'_> {
                 return self.child(scope, body, &mut main);
             }
             S::Reference { .. } => self.reference(scope, n, &ctx.protected)?,
+            S::ControlInitializers(items) => return self.block(scope, items, ctx, false),
             S::DeclareGroup(items) => {
                 let mut declarations = Vec::with_capacity(items.len());
                 let mut inferred = None;
@@ -139,7 +140,13 @@ impl Checker<'_> {
                 init,
             } => {
                 let expected = annotation
-                    .map(|s| crate::annotation::parse_type_with_records(s, self.records.names()))
+                    .map(|s| {
+                        if s.starts_with("lazy_segment_tree<") {
+                            self.lazy_annotation(scope, s, n.site)
+                        } else {
+                            crate::annotation::parse_type_with_records(s, self.records.names())
+                        }
+                    })
                     .transpose()?;
                 if let Some(ty) = &expected {
                     scope.effects.annotation(ty);
@@ -193,6 +200,17 @@ impl Checker<'_> {
                     } else {
                         self.expr(scope, init, expected.as_ref(), &ctx.protected)?
                     };
+                    let value = if annotation.is_some_and(|s| s.starts_with("atcoder::"))
+                        && let Some(mint) = expected.as_ref().filter(|t| t.is_modint())
+                        && value.ty.is_integer()
+                    {
+                        let cpp = mint
+                            .cpp()
+                            .ok_or_else(|| Diagnostic::new("ACLの型を確認してください"))?;
+                        crate::value::Value::new(format!("{cpp}({})", value.code), mint.clone())
+                    } else {
+                        value
+                    };
                     if value.ty.name == "function" {
                         if names.len() != 1 || expected.is_some() {
                             return Err(Diagnostic::new(
@@ -212,7 +230,7 @@ impl Checker<'_> {
                             (E::DefaultInit, []) => Some(0.into()),
                             _ => {
                                 let expr = match (&init.kind, init.args.as_slice()) {
-                                    (E::DirectInit, [arg]) => arg,
+                                    (E::DirectInit { .. }, [arg]) => arg,
                                     _ => init,
                                 };
                                 switch::declaration_constant(scope, expr)
@@ -240,6 +258,11 @@ impl Checker<'_> {
                 operator,
                 rhs,
             } => self.assign_target(scope, lhs, op, *operator, rhs, &ctx.protected)?,
+            S::Assign { name, op, rhs } if scope.find(name).is_some_and(|s| s.ty.is_iterator()) => {
+                scope.record_use(name, n.site);
+                self.assign_iterator(scope, name, op, rhs, &ctx.protected)
+                    .map_err(|e| e.at(n.site))?
+            }
             S::Assign { name, op, rhs } => {
                 scope.record_use(name, n.site);
                 assignment::assign_name(scope, name, op, n.site, &ctx.protected, |scope, hint| {
@@ -637,7 +660,9 @@ impl Checker<'_> {
                         .as_ref()
                         .map(|p| p.1.clone())
                         .unwrap_or_else(|| scope.fresh("item"));
-                    let mut initial = if *structured {
+                    let mut initial = if matches!(pattern, crate::binding::Pattern::Unpack(..)) {
+                        scope.unpack(pattern, &ty, &item, *readonly)?
+                    } else if *structured {
                         self.copied_loop_bindings(scope, pattern, &ty, &item, *readonly)?
                     } else {
                         if !super::windows::bind_row(scope, source, pattern, &ty, &item)? {

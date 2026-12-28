@@ -33,8 +33,15 @@ impl Type {
         }
     }
 
+    pub(crate) fn is_acl_dynamic(&self) -> bool {
+        matches!(
+            self.name.as_str(),
+            "atcoder::dynamic_modint" | "atcoder::modint"
+        )
+    }
+
     pub fn is_modint(&self) -> bool {
-        self.name == "dynamic_modint" || self.modulus().is_some()
+        self.name == "dynamic_modint" || self.is_acl_dynamic() || self.modulus().is_some()
     }
 
     pub fn is_integer(&self) -> bool {

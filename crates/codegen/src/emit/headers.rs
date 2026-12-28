@@ -208,6 +208,11 @@ impl ProgramRequirements {
         }
         libs.after_math(&mut out, options, extra);
         for name in &self.acl_modints {
+            if matches!(name.as_str(), "atcoder::modint" | "atcoder::dynamic_modint") {
+                // A direct ACL dynamic value is not Kuma's checked DynamicModint.
+                // The explicit provider is selected before final expansion.
+                continue;
+            }
             if !matches!(
                 name.as_str(),
                 "dynamic_modint" | "mint1000000007" | "mint998244353" | "modint"

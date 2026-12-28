@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 
 pub(super) fn handles(name: &str, method: bool) -> bool {
     match name {
-        "abs" | "grid_bfs_dist_if" => true,
+        "abs" | "grid_bfs_dist_if" | "grid_bfs_if" => true,
         "transpose" | "rotate90" | "rotate90_left" | "rotate180" | "diagonal" | "anti_diagonal" => {
             true
         }
@@ -42,8 +42,9 @@ impl Checker<'_> {
             E::KeywordCall { name, keywords, .. } => (*name, false, keywords.as_slice()),
             _ => return Err(unsupported("local template")),
         };
-        // These two calls are reached after the common keyword check.
-        if !kwargs.is_empty() && matches!(name, "grid_bfs_dist_if" | "find_subgrid") {
+        // These calls are reached after the common keyword check.
+        if !kwargs.is_empty() && matches!(name, "grid_bfs_dist_if" | "grid_bfs_if" | "find_subgrid")
+        {
             return Err(Diagnostic::new(
                 "この組み込み関数は名前付き引数に対応していません",
             ));
@@ -97,13 +98,13 @@ impl Checker<'_> {
                 }
                 self.expand_at(scope, args, protected)
             }
-            "grid_bfs_dist_if" => {
+            "grid_bfs_dist_if" | "grid_bfs_if" => {
                 if !plain || !(3..=5).contains(&args.len()) {
-                    return Err(Diagnostic::new(
-                        "grid_bfs_dist_if(盤面, 行, 列, 移動条件[, 方向]) または (盤面, 座標か始点の列, 移動条件[, 方向]) と書いてください",
-                    ));
+                    return Err(Diagnostic::new(format!(
+                        "{name}(盤面, 行, 列, 移動条件[, 方向]) または (盤面, 座標か始点の列, 移動条件[, 方向]) と書いてください"
+                    )));
                 }
-                self.conditional_distance(scope, args, protected)
+                self.conditional_grid_bfs(scope, name, args, protected)
             }
             "swap_key_value" => {
                 if typed || args.len() != 1 || kwargs.iter().any(|(name, _)| *name != "fields") {
@@ -323,13 +324,13 @@ impl Checker<'_> {
         })
     }
 
-    fn conditional_distance(
+    fn conditional_grid_bfs(
         &mut self,
         scope: &mut Scope,
+        name: &str,
         args: &[Expr<'_>],
         protected: &BTreeSet<String>,
     ) -> Result<Value> {
-        let name = "grid_bfs_dist_if";
         let raw = self.expr(scope, &args[0], None, protected)?;
         let board = utility::grid_board(scope, raw, name).map_err(|e| e.at(args[0].site))?;
         let mut guarded = protected.clone();
@@ -347,7 +348,7 @@ impl Checker<'_> {
             let col = self.expr(scope, &args[2], None, &guarded)?;
             if !col.ty.is_integer() {
                 return Err(
-                    Diagnostic::new("grid_bfs_dist_if の始点の座標は整数にしてください")
+                    Diagnostic::new(format!("{name} の始点の座標は整数にしてください"))
                         .at(args[2].site),
                 );
             }
@@ -358,18 +359,18 @@ impl Checker<'_> {
             if !utility::item(&start.ty)
                 .is_some_and(|item| item.is_integer() || utility::point(&item))
             {
-                return Err(Diagnostic::new(
-                    "grid_bfs_dist_if の始点は行と列、座標の列、または頂点番号の列にしてください",
-                )
+                return Err(Diagnostic::new(format!(
+                    "{name} の始点は行と列、座標の列、または頂点番号の列にしてください"
+                ))
                 .at(args[1].site));
             }
             values.push(start);
         }
         let tail = &args[values.len()..];
         if !(1..=2).contains(&tail.len()) {
-            return Err(Diagnostic::new(
-                "grid_bfs_dist_if の移動条件と方向を確認してください",
-            ));
+            return Err(Diagnostic::new(format!(
+                "{name} の移動条件と方向を確認してください"
+            )));
         }
         guarded.extend(origins);
         let pred = self.local_predicate(scope, &tail[0], Predicate::Grid, &guarded)?;
@@ -388,7 +389,11 @@ impl Checker<'_> {
             }
             values.push(directions);
         }
-        scope.effects.add("GRID_DISTANCE");
+        if name == "grid_bfs_dist_if" {
+            scope.effects.add("GRID_DISTANCE");
+        } else {
+            scope.effects.uses_graph_grid = true;
+        }
         utility::grid_call(scope, &values, tail.len() == 2, name)
     }
 

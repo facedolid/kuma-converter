@@ -99,7 +99,7 @@ impl<'a> Walker<'a, '_> {
     fn bind(&mut self, pattern: &Pattern<'a>) {
         match pattern {
             Pattern::Name(name, _) => self.locals.push(name),
-            Pattern::Tuple(fields, _) => {
+            Pattern::Tuple(fields, _) | Pattern::Unpack(fields, _, _) => {
                 for child in fields {
                     self.bind(child)
                 }
@@ -139,7 +139,7 @@ impl<'a> Walker<'a, '_> {
                     self.block(body);
                 }
             }
-            E::Comprehension { clauses } => {
+            E::Comprehension { clauses, .. } => {
                 for clause in clauses {
                     match clause {
                         Clause::For {
@@ -231,7 +231,7 @@ impl<'a> Walker<'a, '_> {
     fn statement(&mut self, node: &'a Statement<'a>) {
         let mark = self.locals.len();
         match &node.kind {
-            S::DeclareGroup(items) => {
+            S::DeclareGroup(items) | S::ControlInitializers(items) => {
                 // The next initializer can refer to any earlier declarator.
                 for item in items {
                     self.statement(item);

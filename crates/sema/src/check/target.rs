@@ -50,6 +50,14 @@ impl Checker<'_> {
         } else {
             self.iterator_operand(scope, owner, protected)?
         };
+        if a.ty.name == "coordinate_compressor" {
+            let value = self.compressor_access(scope, a, "value", Some(subscript), protected)?;
+            return Ok(IndexRead {
+                value,
+                stock_index: false,
+                vector_slot: false,
+            });
+        }
         if a.ty.is_iterator() {
             let value = self.position_subscript(scope, site, a, subscript, protected, access)?;
             return Ok(IndexRead {
@@ -99,6 +107,28 @@ impl Checker<'_> {
         site: Location,
     ) -> Result<Value> {
         let value = self.projection_owner(scope, owner, protected)?;
+        if value.ty.name == "dp_options" {
+            let field = format!("({}).{name}", value.code);
+            return match name {
+                "method" => Ok(Value::new(
+                    format!("::ac_detail::dp::kuma_method_name({field})"),
+                    Type::named("string"),
+                )),
+                "memory_limit_bytes" | "work_limit" => {
+                    let ty = value
+                        .ty
+                        .args
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| Type::named("i64"));
+                    let cpp = super::graph::cpp(&ty)?;
+                    Ok(Value::new(format!("static_cast<{cpp}>({field})"), ty))
+                }
+                _ => Err(Diagnostic::new(format!(
+                    "dp_options のフィールドがありません: {name}"
+                ))),
+            };
+        }
         if value.ty.name == "matrix" {
             if !matches!(name, "rows" | "cols") {
                 return Err(Diagnostic::new(format!(
@@ -110,6 +140,9 @@ impl Checker<'_> {
                 format!("static_cast<int>(({}).{name})", value.code),
                 Type::named("i32"),
             ));
+        }
+        if value.ty.name.starts_with("geo:") {
+            return super::geometry::field(value, name);
         }
         if value.ty.name == "Point" {
             return super::coordinates::coordinate(value, name);
@@ -284,7 +317,8 @@ impl Checker<'_> {
         let mut matrix_cell = false;
         let (left, slot) = match (&lhs.kind, lhs.args.as_slice()) {
             (E::Slice(_), _) => return self.assign_slice(scope, lhs, op, rhs, protected),
-            (E::Unary("*"), [_]) if op == "=" => {
+            (E::Unary("*"), [_]) => (self.update_operand(scope, lhs, protected)?, false),
+            (E::Member(_), [base]) if matches!(base.kind, E::Unary("*")) => {
                 (self.update_operand(scope, lhs, protected)?, false)
             }
             (

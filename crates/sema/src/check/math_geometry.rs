@@ -1,5 +1,4 @@
-//! Pure-v2 triangle rules and scalar comparisons. The C++ fragments below
-//! preserve the section text and order of v2_geometry.hpp at cbcc10deff.
+//! Scalar comparisons, trigonometry and dispatch to typed geometry operations.
 use super::{Checker, Result, projections::check_key_work, records::Records, search::comparable};
 use crate::{
     Diagnostic, Type,
@@ -10,28 +9,30 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
-fn rule(name: &str) -> Option<(&'static str, &'static str)> {
-    let base = name.strip_suffix("_deg");
-    let (cosine, signature) = match base.unwrap_or(name) {
-        "law_of_cosines_side" => (true, "(a, b, C)"),
-        "law_of_cosines_angle" => (true, "(a, b, c)"),
-        "law_of_sines_side" => (false, "(a, A, B)"),
-        "law_of_sines_angle" => (false, "(a, b, A)"),
-        _ => return None,
-    };
-    let section = match (cosine, base.is_some()) {
-        (true, false) => "cosine_rule",
-        (true, true) => "cosine_rule_deg",
-        (false, false) => "sine_rule",
-        (false, true) => "sine_rule_deg",
-    };
-    Some((section, signature))
+fn forward_angle(name: &str) -> bool {
+    matches!(
+        name,
+        "to_deg" | "to_rad" | "sin" | "cos" | "tan" | "sin_deg" | "cos_deg" | "tan_deg"
+    )
+}
+
+fn inverse_angle(name: &str) -> bool {
+    matches!(
+        name.strip_suffix("_deg").unwrap_or(name),
+        "asin" | "acos" | "atan" | "atan2"
+    )
 }
 
 pub(super) fn handles(_scope: &Scope, node: &Expr<'_>) -> bool {
     match node.kind {
         E::Call { name, method, .. } | E::KeywordCall { name, method, .. } => {
-            matches!(name, "eq" | "to_rad" | "to_deg") || !method && rule(name).is_some()
+            name == "eq"
+                || matches!(name, "to_rad" | "to_deg")
+                || !method
+                    && (forward_angle(name)
+                        || super::point_math::handles(name)
+                        || inverse_angle(name)
+                        || super::geometry::signature(name).is_some())
         }
         _ => false,
     }
@@ -142,37 +143,65 @@ impl Checker<'_> {
             _ => return Err(unsupported("geometry call")),
         };
         let args = &node.args;
-        if let Some((section, signature)) = rule(name) {
+        if super::point_math::handles(name) {
+            return self.point_math(scope, node, name, protected);
+        }
+        if let Some((usage, _)) = super::geometry::signature(name) {
             if keywords {
                 return Err(Diagnostic::new(format!(
-                    "{name}{signature} の順に位置引数で指定してください"
+                    "{usage} の順に位置引数で指定してください"
                 )));
             }
             let values = args
                 .iter()
                 .map(|arg| self.geometry_argument(scope, arg, protected))
                 .collect::<Result<Vec<_>>>()?;
-            if values.len() != 3 || values.iter().any(|v| !v.ty.is_numeric()) {
-                let types = values
-                    .iter()
-                    .map(|v| v.ty.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+            return super::geometry::lower(scope, name, &values);
+        }
+        if inverse_angle(name) {
+            let base = name.strip_suffix("_deg").unwrap_or(name);
+            let two = base == "atan2";
+            if method || typed || keywords || args.len() != 1 + usize::from(two) {
+                let signature = if two { "(y, x)" } else { "(x)" };
                 return Err(Diagnostic::new(format!(
-                    "{name}{signature} の引数を確認してください。受け取った型は ({types}) です"
+                    "{name}{signature} の形式で指定してください"
                 )));
             }
-            scope.effects.geometry_sections.insert(section);
-            return snapshots(scope, &values, Type::named("ld"), |names| {
-                let params = names
+            let values = args
+                .iter()
+                .map(|a| self.geometry_argument(scope, a, protected))
+                .collect::<Result<Vec<_>>>()?;
+            if values.iter().any(|v| !v.ty.is_numeric()) {
+                return Err(Diagnostic::new(format!(
+                    "{name} の引数には整数か実数を指定してください"
+                )));
+            }
+            return snapshots(scope, &values, Type::named("ld"), |ns| {
+                let angles = ns
                     .iter()
-                    .map(|n| format!("kuma_gen_geometry::number({n})"))
+                    .map(|n| format!("static_cast<long double>({n})"))
+                    .collect::<Vec<_>>();
+                let mut check = angles
+                    .iter()
+                    .map(|a| format!("!std::isfinite({a})"))
                     .collect::<Vec<_>>()
-                    .join(", ");
-                format!("kuma_gen_geometry::{name}({params})")
+                    .join(" || ");
+                if matches!(base, "asin" | "acos") {
+                    let a = &angles[0];
+                    check.push_str(&format!(" || {a} < -1.0L || {a} > 1.0L"));
+                }
+                let scale = if base == name {
+                    ""
+                } else {
+                    " * (180.0L / ::PI)"
+                };
+                format!(
+                    "([&]() {{ if ({check}) throw std::domain_error(\"{name}: argument outside finite domain\"); return std::{base}({}){scale}; }}())",
+                    angles.join(", ")
+                )
             });
         }
-        if matches!(name, "to_deg" | "to_rad") {
+        if forward_angle(name) {
             if keywords {
                 return Err(super::math_call::keyword(scope, node));
             }
@@ -187,16 +216,20 @@ impl Checker<'_> {
                     "{name} の角度には整数か実数を指定してください"
                 )));
             }
-            let scale = if name == "to_deg" {
-                "180.0L / ::PI"
-            } else {
-                "::PI / 180.0L"
+            let formula = match name {
+                "to_deg" => "angle * (180.0L / ::PI)".into(),
+                "to_rad" => "angle * (::PI / 180.0L)".into(),
+                "sin" | "cos" | "tan" => format!("std::{name}(angle)"),
+                _ => format!(
+                    "std::{}(angle * (::PI / 180.0L))",
+                    name.trim_end_matches("_deg")
+                ),
             };
             return snapshots(scope, &[value], Type::named("ld"), |names| {
                 format!(
                     "([&]() {{ const auto angle = static_cast<long double>({}); \
                  if (!std::isfinite(angle)) throw std::domain_error(\"{name}: angle must be finite\"); \
-                 const auto result = angle * ({scale}); \
+                 const auto result = {formula}; \
                  if (!std::isfinite(result)) throw std::overflow_error(\"{name}: result out of range\"); return result; }}())",
                     names[0]
                 )
@@ -239,96 +272,3 @@ impl Checker<'_> {
         }
     }
 }
-
-/// The degree wrappers call the radian functions. Keep the source order even
-/// when the degree form is encountered before the other rule's radian form.
-pub(crate) fn render(selected: &BTreeSet<&'static str>) -> String {
-    if selected.is_empty() {
-        return String::new();
-    }
-    let cosine_deg = selected.contains("cosine_rule_deg");
-    let sine_deg = selected.contains("sine_rule_deg");
-    let mut fragments = vec!["namespace kuma_gen_geometry {", SCALAR];
-    if cosine_deg || selected.contains("cosine_rule") {
-        fragments.push(COSINE_RULE);
-    }
-    if sine_deg || selected.contains("sine_rule") {
-        fragments.push(SINE_RULE);
-    }
-    if cosine_deg {
-        fragments.push(COSINE_RULE_DEG);
-    }
-    if sine_deg {
-        fragments.push(SINE_RULE_DEG);
-    }
-    fragments.push("}");
-    fragments.join("\n")
-}
-
-const SCALAR: &str = r#"using R = long double;
-inline R number(R value) {
-    if (!std::isfinite(value)) throw std::domain_error("geometry: values must be finite");
-    return value;
-}
-inline R checked(R value) {
-    if (!std::isfinite(value)) throw std::overflow_error("geometry: result out of range");
-    return value;
-}
-inline R tolerance(R scale) {
-    return ::EPS * std::min(1.0L, scale) + (8 * std::numeric_limits<R>::epsilon()) * scale;
-}
-inline R radius_value(R value) {
-    if (value < 0) throw std::domain_error("geometry: radius must be nonnegative");
-    return number(value);
-}"#;
-
-const COSINE_RULE: &str = r#"inline R law_of_cosines_side(R a, R b, R angle) {
-    if (a < 0 || b < 0 || angle < 0 || angle > ::PI)
-        throw std::domain_error("law_of_cosines_side: invalid side or angle");
-    const R m = std::max(a,b);
-    if (m == 0) return 0;
-    // The half-angle form retains small differences at narrow openings.
-    const R h = 2*std::sqrt(a/m)*std::sqrt(b/m)*std::sin(angle/2);
-    return checked(m*std::hypot((a-b)/m,h));
-}
-inline R law_of_cosines_angle(R a, R b, R c) {
-    const R m = std::max({a,b,c});
-    if (a <= 0 || b <= 0 || c < 0)
-        throw std::domain_error("law_of_cosines_angle: invalid side");
-    const R u = std::max(a,b)/m, v = std::min(a,b)/m, w = c/m;
-    const R gap = w-u, eps = 8*std::numeric_limits<R>::epsilon();
-    if (std::abs(gap)-v > eps)
-        throw std::domain_error("law_of_cosines_angle: triangle inequality");
-    const R y = std::sqrt(std::max(0.0L,v+gap))*std::sqrt(w+(u-v));
-    const R x = std::sqrt(std::max(0.0L,v-gap))*std::sqrt(w+u+v);
-    return 2*std::atan2(y,x);
-}"#;
-
-const SINE_RULE: &str = r#"inline R law_of_sines_side(R a, R A, R B) {
-    if (a <= 0 || A <= 0 || A >= ::PI || B < 0 || B > ::PI-A+::EPS)
-        throw std::domain_error("law_of_sines_side: invalid side or angle");
-    return checked(a*std::sin(B)/std::sin(A));
-}
-inline R law_of_sines_angle(R a, R b, R A) {
-    if (a <= 0 || b < 0 || A <= 0 || A >= ::PI)
-        throw std::domain_error("law_of_sines_angle: invalid side or angle");
-    const R t = b*std::sin(A)/a;
-    if (t > 1+::EPS) throw std::domain_error("law_of_sines_angle: no such triangle");
-    const R B = std::asin(std::min(1.0L,t));
-    if (A+B > ::PI+::EPS) throw std::domain_error("law_of_sines_angle: no such triangle");
-    return B;
-}"#;
-
-const COSINE_RULE_DEG: &str = r#"inline R law_of_cosines_side_deg(R a, R b, R C) {
-    return law_of_cosines_side(a,b,C*(::PI/180));
-}
-inline R law_of_cosines_angle_deg(R a, R b, R c) {
-    return law_of_cosines_angle(a,b,c)*(180/::PI);
-}"#;
-
-const SINE_RULE_DEG: &str = r#"inline R law_of_sines_side_deg(R a, R A, R B) {
-    return law_of_sines_side(a,A*(::PI/180),B*(::PI/180));
-}
-inline R law_of_sines_angle_deg(R a, R b, R A) {
-    return law_of_sines_angle(a,b,A*(::PI/180))*(180/::PI);
-}"#;

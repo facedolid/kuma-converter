@@ -4,7 +4,7 @@ use crate::{
     Diagnostic, Type,
     infer::{self, Context},
     scope::Scope,
-    value::{Value, ordered, unsupported},
+    value::{Value, ordered, snapshots, unsupported},
 };
 
 pub(crate) fn wide_scalar(ty: &Type) -> bool {
@@ -56,6 +56,77 @@ fn signed_expression(op: &str, a: &str, b: &str) -> String {
         }
         _ => format!("({a} {op} {b})"),
     }
+}
+
+pub(crate) fn integer_power(
+    scope: &mut Scope,
+    base: Value,
+    exponent: Value,
+) -> Result<Value, Diagnostic> {
+    let result = if matches!(base.ty.name.as_str(), "i32" | "i64") {
+        Type::named("i64")
+    } else {
+        base.ty.clone()
+    };
+    let cpp = result.cpp().ok_or_else(|| unsupported(&result.name))?;
+    snapshots(scope, &[base, exponent], result, |n| {
+        format!(
+            "::ac_detail::checked_integer_power<{cpp}>({}, {})",
+            n[0], n[1]
+        )
+    })
+}
+
+/// Widen both operands before multiplication. At the widest integer size
+/// there is no wider intermediate, so use the checked runtime operation.
+pub(crate) fn wide_mul(scope: &mut Scope, a: Value, b: Value) -> Result<Value, Diagnostic> {
+    if !a.ty.is_numeric() || !b.ty.is_numeric() {
+        return Err(Diagnostic::new(
+            "wide_mul の引数は整数・f64・ld のいずれかにしてください",
+        ));
+    }
+    let kinds = [a.ty.name.as_str(), b.ty.name.as_str()];
+    let result = if kinds.contains(&"ld") {
+        "ld"
+    } else if kinds.contains(&"f64") {
+        "f64"
+    } else if unsigned(&a.ty) != unsigned(&b.ty) {
+        return Err(Diagnostic::new(
+            "wide_mul の整数引数は符号の有無を揃えてください",
+        ));
+    } else if kinds.contains(&"u128") {
+        return snapshots(scope, &[a, b], Type::named("u128"), |n| {
+            format!(
+                "::kuma_rt::checked_u128_arithmetic<'*'>({}, {})",
+                n[0], n[1]
+            )
+        });
+    } else if kinds.contains(&"i128") {
+        return snapshots(scope, &[a, b], Type::named("i128"), |n| {
+            format!(
+                r#"::ac_detail::checked_mul_i128({}, {}, "wide_mul")"#,
+                n[0], n[1]
+            )
+        });
+    } else if unsigned(&a.ty) {
+        if kinds.contains(&"u64") {
+            "u128"
+        } else {
+            "u64"
+        }
+    } else if kinds.contains(&"i64") {
+        "i128"
+    } else {
+        "i64"
+    };
+    let ty = Type::named(result);
+    let cpp = ty.cpp().ok_or_else(|| unsupported(result))?;
+    snapshots(scope, &[a, b], ty, |n| {
+        format!(
+            "static_cast<{cpp}>({}) * static_cast<{cpp}>({})",
+            n[0], n[1]
+        )
+    })
 }
 
 /// At least one operand has type i128/u32/u64/u128/ld, except that both
@@ -127,18 +198,7 @@ pub fn binary(scope: &mut Scope, op: &str, left: Value, right: Value) -> Result<
     }
     let integers = a.is_integer() && b.is_integer();
     if op == "**" && integers {
-        let result = if matches!(a.name.as_str(), "i32" | "i64") {
-            Type::named("i64")
-        } else {
-            a.clone()
-        };
-        let cpp = result.cpp().ok_or_else(pending)?;
-        return ordered(scope, &[left, right], result, |n| {
-            format!(
-                "::ac_detail::checked_integer_power<{cpp}>({}, {})",
-                n[0], n[1]
-            )
-        });
+        return integer_power(scope, left, right);
     }
     if kinds.contains(&"ld") {
         if !comparison && !basic {

@@ -13,6 +13,7 @@ pub(crate) mod editor;
 pub use editor::{Inspection, Occurrence, inspect};
 mod effects;
 pub use effects::{Effects, HeaderFeature};
+pub(crate) mod geometry;
 mod grid_rect;
 mod ir;
 mod iterator;
@@ -26,6 +27,7 @@ mod optional;
 mod order_indices;
 mod order_queries;
 mod ordered_set;
+mod point_math;
 mod range_tables;
 mod recursion;
 mod sequence_dp;
@@ -47,7 +49,7 @@ mod capture;
 mod closures;
 mod collect_values;
 mod comprehension;
-mod coordinates;
+pub(crate) mod coordinates;
 mod delta_ops;
 mod dictionary;
 mod dispatch_graph;
@@ -87,6 +89,7 @@ mod list_transfer;
 mod pair_counts;
 mod printing;
 mod projections;
+mod qualified_acl;
 mod random_ops;
 pub use facts::SequenceMode;
 mod map;
@@ -294,6 +297,8 @@ struct Checker<'a> {
     probing: bool,
     facts: facts::Facts,
     graph_fold: Option<graph_fold::Site<'a>>,
+    projection_sites: Vec<String>,
+    share_projection: bool,
     resolving: BTreeSet<String>,
     definitions: Vec<String>,
     definition_info: Vec<CheckedDefinition>,
@@ -431,32 +436,40 @@ pub(crate) fn analyze_with_includes<'a>(
 ) -> Result<CheckedUnit> {
     // The release layout profiles use ordinary checked names. The legacy
     // compact-name probe bypasses v2's observed optimizations.
-    if options.optimize
+    let observe = options.optimize
         && !options.compact_names
-        && let Some(mut site) = graph_fold::Site::find(nodes)
-    {
-        let (first, eligible) = lower_unit(
-            nodes,
-            options,
-            mode,
-            includes.clone(),
-            regions.clone(),
-            Some(site.clone()),
-        )?;
-        if eligible {
-            site.emit = true;
-            // Removing the builder renumbers subsequent temporaries and line
-            // anchors. Recheck the original AST with an independent scope.
-            if let Ok((second, true)) =
-                lower_unit(nodes, options, mode, includes, regions, Some(site))
-                && second.effects == first.effects
-            {
-                return Ok(second);
-            }
-        }
-        return Ok(first);
+        && !nodes
+            .iter()
+            .any(|stmt| matches!(stmt.kind, S::Function { .. } | S::Record { .. }));
+    if !observe {
+        return lower_unit(nodes, options, mode, includes, regions, None, false).map(|(u, _, _)| u);
     }
-    lower_unit(nodes, options, mode, includes, regions, None).map(|(unit, _)| unit)
+    let mut site = graph_fold::Site::find(nodes);
+    let (first, fold, share) = lower_unit(
+        nodes,
+        options,
+        mode,
+        includes.clone(),
+        regions.clone(),
+        site.clone(),
+        false,
+    )?;
+    if fold || share {
+        if let Some(s) = &mut site {
+            s.emit = fold;
+        }
+        // Renumber temporaries and locations by rechecking the source AST.
+        // Optimizations must leave all runtime feature selections intact.
+        if let Ok((second, verified, shared)) =
+            lower_unit(nodes, options, mode, includes, regions, site, share)
+            && (!fold || verified)
+            && (!share || shared)
+            && second.effects == first.effects
+        {
+            return Ok(second);
+        }
+    }
+    Ok(first)
 }
 
 fn lower_unit<'a>(
@@ -466,9 +479,11 @@ fn lower_unit<'a>(
     includes: Vec<String>,
     regions: native::Regions,
     site: Option<graph_fold::Site<'a>>,
-) -> Result<(CheckedUnit, bool)> {
+    share_projection: bool,
+) -> Result<(CheckedUnit, bool, bool)> {
     let mut checker = Checker::new(options);
     checker.graph_fold = site;
+    checker.share_projection = share_projection;
     checker.native = regions;
     checker.standard_headers = includes
         .iter()
@@ -496,7 +511,7 @@ fn lower_unit<'a>(
         prototypes.insert(0, grid_rect::DESCRIPTOR.into());
     }
     if !options.compact_names && !effects.geometry_sections.is_empty() {
-        prototypes.insert(0, math_geometry::render(&effects.geometry_sections));
+        prototypes.insert(0, geometry::render(&effects.geometry_sections));
     }
     if !options.compact_names {
         prototypes.splice(0..0, effects::bitset_readers(&effects.bitset_inputs));
@@ -505,6 +520,14 @@ fn lower_unit<'a>(
         .graph_fold
         .as_ref()
         .is_some_and(graph_fold::Site::confirmed);
+    // Only share distinct typed projections that actually survive in main.
+    // An unused closure or discarded receiver can otherwise leave orphan sites.
+    let sites = &checker.projection_sites;
+    let repeated = sites.len() > 1
+        && sites.iter().collect::<BTreeSet<_>>().len() == sites.len()
+        && sites
+            .iter()
+            .all(|call| body.code.matches(call).count() == 1);
     let unit = CheckedUnit {
         records: checker.records.info,
         used_sequence_refinements: checker.facts.used_refinements,
@@ -523,7 +546,7 @@ fn lower_unit<'a>(
         uses_exceptions: checker.uses_exceptions,
         uses_finally: checker.uses_finally,
     };
-    Ok((unit, confirmed))
+    Ok((unit, confirmed, repeated))
 }
 
 impl<'a> Checker<'a> {
@@ -539,6 +562,8 @@ impl<'a> Checker<'a> {
             probing: false,
             facts: facts::Facts::new(options.optimize && !options.compact_names),
             graph_fold: None,
+            projection_sites: Vec::new(),
+            share_projection: false,
             resolving: BTreeSet::new(),
             definitions: Vec::new(),
             definition_info: Vec::new(),

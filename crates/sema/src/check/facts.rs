@@ -764,6 +764,19 @@ impl Checker<'_> {
             return name.clone();
         }
         let name = scope.fresh(suffix);
+        self.define_helper(site, key, name, emit)
+    }
+
+    pub(super) fn define_helper(
+        &mut self,
+        site: Location,
+        key: String,
+        name: String,
+        emit: impl FnOnce(&str) -> String,
+    ) -> String {
+        if let Some(name) = self.facts.helpers.get(&key) {
+            return name.clone();
+        }
         self.definitions.push(emit(&name));
         self.definition_info.push(CheckedDefinition {
             name: name.clone(),

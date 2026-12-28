@@ -393,6 +393,7 @@ impl Checker<'_> {
         );
         let reverse = name == "find_last_idx" && !(view || hashed);
         let convert = view
+            || hashed && name == "find_last_idx"
             || matches!(
                 kind,
                 "dict" | "multimap" | "unordered_map" | "unordered_multimap"
@@ -458,7 +459,7 @@ impl Checker<'_> {
             };
             let call = ordered.unwrap_or_else(|| {
                 let extra = projection.map(|p| format!(", {p}")).unwrap_or_default();
-                if convert || reverse || hashed && name == "find_last_idx" {
+                if convert || reverse {
                     let candidate = if convert {
                         format!("static_cast<{value_type}>(value)")
                     } else {

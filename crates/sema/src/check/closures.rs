@@ -23,6 +23,7 @@ pub(super) struct Closure<'a> {
     pub(super) capture_order: Vec<String>,
     pub(super) annotations: Vec<Option<Parameter>>,
     expected_result: Option<Type>,
+    pub(super) capture_list: Option<String>,
 }
 
 impl<'a> Closure<'a> {
@@ -133,6 +134,7 @@ impl<'a> Checker<'a> {
             capture_order,
             annotations,
             expected_result: None,
+            capture_list: None,
         }))
     }
 
@@ -261,15 +263,24 @@ impl<'a> Checker<'a> {
         protected: &BTreeSet<String>,
         observe: bool,
     ) -> Result<(String, Type)> {
-        let closure = if callback.is_arrow() {
+        let closure = self.local_callback(scope, callback, protected)?;
+        self.apply_callback(scope, &closure, elements, protected, observe.then_some(0))
+    }
+
+    pub(super) fn local_callback(
+        &mut self,
+        scope: &mut Scope,
+        callback: &Expr<'_>,
+        protected: &BTreeSet<String>,
+    ) -> Result<Arc<Closure<'a>>> {
+        if callback.is_arrow() {
             let c = self.validate_arrow(scope, callback)?;
             self.record(callback, &Value::new("", Type::named("function")));
-            c
+            Ok(c)
         } else {
             let value = self.expr(scope, callback, None, protected)?;
-            self.local_value(scope, callback, &value)?
-        };
-        self.apply_callback(scope, &closure, elements, protected, observe.then_some(0))
+            self.local_value(scope, callback, &value)
+        }
     }
 
     /// Some adapters borrow every item. Window folds keep the accumulator
@@ -598,7 +609,7 @@ impl<'a> Checker<'a> {
                 let body=bindings.join("\n");
                 // Recursive factories copy their environment. Ordinary local
                 // arrows retain the reference semantics of the enclosing scope.
-                let capture = if actuals.first().is_some_and(|a|
+                let capture = if let Some(captures) = closure.capture_list.as_deref() { captures } else if actuals.first().is_some_and(|a|
                     matches!(a.param.ty.name.as_str(), "recursive_self" | "memoized_self"))
                 { "[=]" } else { "[&]" };
                 let code = format!(

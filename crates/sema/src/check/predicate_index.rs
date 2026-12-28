@@ -396,9 +396,6 @@ impl Checker<'_> {
                 Diagnostic::new(format!("{name} には対応する列を渡してください")).at(args[0].site),
             );
         }
-        if sequence.ty.name == "SortedList" && !ordered {
-            return Err(unsupported("SortedList predicate index"));
-        }
         let element = match (sequence.ty.name.as_str(), sequence.ty.args.as_slice()) {
             ("SortedList" | "deque", [t, ..]) => t.clone(),
             _ => sequence.ty.loop_element().map_err(|e| e.at(args[0].site))?,
@@ -522,14 +519,21 @@ impl Checker<'_> {
             let start = start.map_or("0", |i| ns[i].as_str());
             let end = end.map(|i| ns[i].as_str());
             let mut prepare = String::new();
+            // checked_search_interval returns iterators into the transform
+            // view. Keep that view alive until the search has finished.
             let mut actual = source.clone();
+            let mut binding = String::new();
+            if bounded && kind == "SortedList" {
+                actual = scope.fresh("search_values");
+                binding = format!("const auto {actual} = {source}.values_view(); ");
+            }
             if let Some(cpp) = adapted {
                 actual = format!("::kuma_rt::forward_values<{cpp}>({actual})");
             }
             let input = if bounded {
                 let interval = scope.fresh("search_interval");
                 prepare = format!(
-                    "([&]() {{ const auto {interval} = ::kuma_rt::checked_search_interval({actual}, {start}, {}); ",
+                    "([&]() {{ {binding}const auto {interval} = ::kuma_rt::checked_search_interval({actual}, {start}, {}); ",
                     end.unwrap_or("std::nullopt")
                 );
                 interval
@@ -553,15 +557,19 @@ impl Checker<'_> {
                 format!("{helper}<{}, {reverse}>({input}, {test})", prefix != negate)
             } else {
                 let mut target = routine;
-                let range = if !bounded {
+                let range = if !bounded && kind == "SortedList" {
+                    format!("{source}.snapshot()")
+                } else if !bounded {
                     format!("std::as_const({source})")
                 } else if partition && kind != "range" {
                     target = format!("::{name}");
                     format!("::kuma_rt::sequence_algorithm_range({input})")
                 } else if reverse && !forward {
-                    let length = end
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("std::ranges::size({actual})"));
+                    let length = match end {
+                        Some(end) => end.to_owned(),
+                        None if kind == "SortedList" => format!("{source}.size()"),
+                        None => format!("std::ranges::size({actual})"),
+                    };
                     format!(
                         "std::ranges::subrange({input}.begin(), {input}.end(), static_cast<std::size_t>({length}) - static_cast<std::size_t>({start}))"
                     )

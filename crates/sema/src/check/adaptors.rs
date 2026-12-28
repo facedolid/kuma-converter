@@ -17,6 +17,14 @@ fn heap(kind: &str) -> bool {
     matches!(kind, "min_heap" | "max_heap")
 }
 
+fn adaptor_shape(kind: &str) -> Diagnostic {
+    Diagnostic::new(if heap(kind) {
+        format!("{kind}<T>([列]) と書いてください")
+    } else {
+        format!("{kind}([列]) または {kind}<T>([列]) と書いてください")
+    })
+}
+
 fn cpp(ty: &Type) -> Result<String> {
     ty.cpp().ok_or_else(|| unsupported(&ty.to_string()))
 }
@@ -118,6 +126,29 @@ pub(super) fn priority_array(
     Ok(array)
 }
 
+fn heap_initial(
+    records: &Records<'_>,
+    scope: &mut Scope,
+    result: &Type,
+    array: &str,
+) -> Result<String> {
+    let element = &result.args[0];
+    let ty = cpp(element)?;
+    let target = cpp(result)?;
+    let item = scope.fresh("heap_element");
+    let check = finite(records, scope, element, &item);
+    let construct = format!("{target}({target}::value_compare{{}}, ");
+    let init = if check.is_empty() {
+        format!("{construct}std::vector<{ty}>({array}))")
+    } else {
+        let values = scope.fresh("heap_values");
+        format!(
+            "([&]() {{ std::vector<{ty}> {values} = {array}; for (const auto& {item} : {values}) {{ {check} }} return {construct}std::move({values})); }}())"
+        )
+    };
+    Ok(init)
+}
+
 fn initial(
     records: &Records<'_>,
     scope: &mut Scope,
@@ -132,17 +163,7 @@ fn initial(
     let code = if heap(kind) {
         let owner = scope.fresh("tmp");
         let array = priority_array(scope, &source.ty, incoming, &result, &owner)?;
-        let item = scope.fresh("heap_element");
-        let check = finite(records, scope, element, &item);
-        let construct = format!("{target}({target}::value_compare{{}}, ");
-        let init = if check.is_empty() {
-            format!("{construct}std::vector<{ty}>({array}))")
-        } else {
-            let values = scope.fresh("heap_values");
-            format!(
-                "([&]() {{ std::vector<{ty}> {values} = {array}; for (const auto& {item} : {values}) {{ {check} }} return {construct}std::move({values})); }}())"
-            )
-        };
+        let init = heap_initial(records, scope, &result, &array)?;
         format!(
             "([&]() {{ auto&& {owner} = {}; return {init}; }}())",
             source.code
@@ -184,6 +205,64 @@ impl Checker<'_> {
         Ok(value)
     }
 
+    pub(super) fn listed_sequence(
+        &mut self,
+        scope: &mut Scope,
+        node: &Expr<'_>,
+        ty: &Type,
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        let element = &ty.args[0];
+        let kind = ty.name.as_str();
+        let copy = (node.args.len() == 1).then_some(ty);
+        let mut values = Vec::new();
+        for arg in &node.args {
+            let value = if matches!(arg.kind, E::DirectInit { .. })
+                && (matches!(element.name.as_str(), "Point" | "pair" | "tuple")
+                    || element.name.starts_with("record:"))
+            {
+                self.emplace_value(scope, arg, ty, protected)?
+            } else {
+                let v = self.expr_with_copy(scope, arg, Some(element), copy, protected)?;
+                if copy == Some(&v.ty) {
+                    v.ty.owned(false).map_err(|e| e.at(arg.site))?;
+                    return Ok(v);
+                }
+                element_cast(scope, v, element).map_err(|e| e.at(arg.site))?
+            };
+            value.ty.owned(false).map_err(|e| e.at(arg.site))?;
+            values.push(value.code);
+        }
+        // A braced list snapshots each value before evaluating the next one.
+        let storage = match kind {
+            "queue" | "stack" => Type::new("deque", ty.args.clone()),
+            "max_heap" | "min_heap" | "setpq" => Type::new("vec", ty.args.clone()),
+            _ => ty.clone(),
+        };
+        let list = format!("{}{{{}}}", cpp(&storage)?, values.join(", "));
+        let code = match kind {
+            "queue" | "stack" => format!("{}({list})", cpp(ty)?),
+            "max_heap" | "min_heap" => heap_initial(&self.records, scope, ty, &list)?,
+            "setpq" => {
+                let call = Expr {
+                    site: node.site,
+                    kind: E::Call {
+                        name: "setpq",
+                        types: vec![],
+                        method: false,
+                    },
+                    args: vec![super::reference::resolved(
+                        node.site,
+                        Value::new(list, storage),
+                    )],
+                };
+                return self.storage(scope, &call, Some(ty), None, protected);
+            }
+            _ => list,
+        };
+        Ok(Value::new(code, ty.clone()))
+    }
+
     pub(super) fn adaptor(
         &mut self,
         scope: &mut Scope,
@@ -191,34 +270,41 @@ impl Checker<'_> {
         hint: Option<&Type>,
         protected: &BTreeSet<String>,
     ) -> Result<Value> {
-        let direct = matches!(node.kind, E::DefaultInit | E::DirectInit);
-        let (kind, types, keywords) = match &node.kind {
-            E::Call { name, types, .. } => (*name, types.as_slice(), false),
-            E::KeywordCall { name, keywords, .. } => {
-                if *name == "max_heap"
-                    && keywords.len() == 1
-                    && keywords[0].0 == "compare"
-                    && node.args.len() <= 1
-                {
-                    return Err(unsupported("max_heap comparator"));
-                }
-                (*name, &[][..], true)
+        let direct = matches!(node.kind, E::DefaultInit | E::DirectInit { .. });
+        let args = node.args.as_slice();
+        let (kind, types, args, comparison) = match &node.kind {
+            E::Call { name, types, .. } => (*name, types.as_slice(), args, None),
+            E::KeywordCall {
+                name: "max_heap",
+                keywords,
+                ..
+            } if keywords.len() == 1 && keywords[0].0 == "compare" => {
+                ("max_heap", &[][..], args, Some(&keywords[0].1))
             }
-            E::DefaultInit | E::DirectInit => (
+            E::TypedOptions {
+                name: "max_heap",
+                types,
+                keywords,
+                ..
+            } if keywords == &["compare"] && !args.is_empty() => {
+                let (comparison, positional) = args.split_last().unwrap();
+                ("max_heap", types.as_slice(), positional, Some(comparison))
+            }
+            E::KeywordCall { name, .. } | E::TypedOptions { name, .. } => {
+                return Err(adaptor_shape(name));
+            }
+            E::DefaultInit | E::DirectInit { .. } => (
                 hint.ok_or_else(|| unsupported("adaptor type"))?
                     .name
                     .as_str(),
                 &[][..],
-                false,
+                args,
+                None,
             ),
             _ => return Err(unsupported("adaptor constructor")),
         };
-        if keywords || types.len() > 1 || node.args.len() > 1 {
-            return Err(Diagnostic::new(if heap(kind) {
-                format!("{kind}<T>([列]) と書いてください")
-            } else {
-                format!("{kind}([列]) または {kind}<T>([列]) と書いてください")
-            }));
+        if types.len() > 1 || args.len() > 1 {
+            return Err(adaptor_shape(kind));
         }
         let mut element = if let Some(raw) = types.first() {
             let ty = if heap(kind) {
@@ -242,7 +328,7 @@ impl Checker<'_> {
                 .cloned()
         };
         let mut input = None;
-        if let Some(arg) = node.args.first() {
+        if let Some(arg) = args.first() {
             let source = if matches!(arg.kind, E::Array)
                 && let Some(ty) = element.as_ref().filter(|ty| ty.is_integer())
             {
@@ -322,6 +408,39 @@ impl Checker<'_> {
             scope.effects.add("HEAP_ORDER");
         }
         let result = Type::new(kind, vec![ty]);
+        if let Some(compare) = comparison {
+            let element = &result.args[0];
+            let (source, incoming) = if let Some(pair) = input {
+                pair
+            } else {
+                let ty = Type::new("vec", vec![element.clone()]);
+                (
+                    Value::new(format!("{}{{}}", cpp(&ty)?), ty),
+                    element.clone(),
+                )
+            };
+            let mut guarded = protected.clone();
+            guarded.extend(source.origins.iter().cloned());
+            let order = self.input_order(scope, compare, element, kind, &guarded)?;
+            // Bind the source before capturing the comparator. The heap owns
+            // the comparison and all the values after this expression exits.
+            let rows = scope.fresh("tmp");
+            let cmp = scope.fresh("tmp");
+            let array = priority_array(scope, &source.ty, incoming, &result, &rows)?;
+            let check = finite(&self.records, scope, element, "value");
+            let validate = if check.is_empty() {
+                String::new()
+            } else {
+                format!("for (const auto& value : values) {{ {check} }} ")
+            };
+            let code = format!(
+                "([&]() {{ auto&& {rows} = {}; auto&& {cmp} = {}; return ([&]() {{ auto values = {array}; {validate}return {}({cmp}, std::move(values)); }}()); }}())",
+                source.code,
+                order.code,
+                cpp(&result)?
+            );
+            return Ok(Value::new(code, result));
+        }
         if let Some((source, incoming)) = input {
             initial(&self.records, scope, &source, incoming, result)
         } else if matches!(node.kind, E::DefaultInit) {
@@ -341,7 +460,7 @@ impl Checker<'_> {
     ) -> Result<Value> {
         let kind = &container.name;
         let element = &container.args[0];
-        let (name, args) = if matches!(node.kind, E::DirectInit) {
+        let (name, args) = if matches!(node.kind, E::DirectInit { .. }) {
             if !matches!(element.name.as_str(), "pair" | "tuple" | "Point")
                 && !element.name.starts_with("record:")
             {
@@ -551,7 +670,8 @@ impl Checker<'_> {
         if matches!(name, "push" | "emplace" | "pop" | "popv") {
             receiver.writable_in(scope, protected)?;
         }
-        let builds = name == "emplace" || name == "push" && matches!(args[0].kind, E::DirectInit);
+        let builds =
+            name == "emplace" || name == "push" && matches!(args[0].kind, E::DirectInit { .. });
         let mut values = Vec::new();
         if matches!(name, "push" | "emplace") {
             let mut guarded = protected.clone();

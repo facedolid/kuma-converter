@@ -17,6 +17,10 @@ fn atomic(name: &str) -> Option<String> {
             "random_engine" => "std::mt19937_64",
             "range" => "kuma_rt::Range",
             "union_find" => "::UnionFind",
+            // The second field keeps the original size for bounds checks
+            // even when ACL's assert() is compiled out with -DNDEBUG.
+            "atcoder::dsu" => "::std::pair<::atcoder::dsu, int>",
+            "atcoder::modint" => "::atcoder::modint",
             "weighted_union_find" => "::CheckedWeightedUnionFind",
             "k_smallest_sum" => "::ac_detail::algorithm::CheckedKSmallestSum",
             "interval_set" => "::CheckedIntervalSet",
@@ -148,6 +152,10 @@ impl Type {
         }
         let name = self.name.as_str();
         let args = self.args.as_slice();
+        if let Some(shape) = name.strip_prefix("geo:") {
+            return (args.is_empty() && crate::check::geometry::shape(shape).is_some())
+                .then(|| format!("kuma_gen_geometry::{shape}"));
+        }
         if let Some(record) = name.strip_prefix("record:") {
             return (args.is_empty()
                 && record
@@ -193,6 +201,9 @@ impl Type {
             (_, []) => return atomic(name),
             ("modint", [n]) if (1..=i32::MAX as i64).contains(&integer_arg(n)?) => {
                 return Some(format!("::atcoder::static_modint<{}>", n.name));
+            }
+            ("atcoder::dynamic_modint", [n]) if i32::try_from(integer_arg(n)?).is_ok() => {
+                return Some(format!("::atcoder::dynamic_modint<{}>", n.name));
             }
             ("dynamic_modint", [n]) if i32::try_from(integer_arg(n)?).is_ok() => {
                 return Some(format!("::kuma_rt::DynamicModint<{}>", n.name));

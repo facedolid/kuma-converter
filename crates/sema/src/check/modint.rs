@@ -23,6 +23,9 @@ fn mint_type(scope: &mut Scope, raw: &str) -> Result<Type> {
 // the dynamic runtime checks its own modulus and operand lifetimes.
 pub(super) fn unit_check(ty: &Type, variable: &str, action: &str) -> String {
     match ty.modulus() {
+        None if ty.is_acl_dynamic() => format!(
+            r#"if (std::gcd({variable}.val(), {variable}.mod()) != 1) throw std::domain_error("{ty}: value has no multiplicative inverse"); "#
+        ),
         None => String::new(),
         Some(m) if ty.name == "modint" => format!(
             r#"if (std::gcd({variable}.val(), {m}) != 1) throw std::domain_error("{ty}: value has no multiplicative inverse"); "#

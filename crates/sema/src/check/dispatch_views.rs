@@ -30,7 +30,8 @@ pub(super) fn handles(scope: &Scope, node: &Expr<'_>) -> bool {
         | "submasks"
         | "kth_largest"
         | "kth_smallest" => method,
-        "axis_sum" | "axis_min" | "axis_max" => !method,
+        "axis_sum" | "axis_min" | "axis_max" | "bit_length" | "set_bit" | "clear_bit"
+        | "toggle_bit" => !method,
         "has_bit"
         | "bit_count"
         | "mex"
@@ -116,14 +117,19 @@ impl Checker<'_> {
             "pairwise_view" => Err(Diagnostic::new(
                 "pairwise_view は for または lazy(...) の入力に直接使ってください",
             )),
-            "has_bit" | "bit_count" if !method => {
-                let bit = name == "has_bit";
-                if extra || args.len() != if bit { 2 } else { 1 } {
-                    return Err(Diagnostic::new(if bit {
-                        "has_bit(mask, i) と書いてください"
-                    } else {
-                        "bit_count(x) と書いてください"
-                    }));
+            "has_bit" | "bit_count" | "bit_length" | "set_bit" | "clear_bit" | "toggle_bit"
+                if !method =>
+            {
+                let query = match name {
+                    "bit_count" => Some("popcount"),
+                    "bit_length" => Some("bit_width"),
+                    _ => None,
+                };
+                if extra || args.len() != if query.is_some() { 1 } else { 2 } {
+                    let signature = if query.is_some() { "x" } else { "mask, i" };
+                    return Err(Diagnostic::new(format!(
+                        "{name}({signature}) と書いてください"
+                    )));
                 }
                 let values = args
                     .iter()
@@ -138,23 +144,43 @@ impl Checker<'_> {
                     }
                 }
                 let ty = cpp(&values[0].ty)?;
-                if !bit {
+                if let Some(routine) = query {
                     return ordered(scope, &values, Type::named("i32"), |n| {
                         format!(
-                            "static_cast<int>(std::popcount(static_cast<std::make_unsigned_t<{ty}>>({})))",
+                            "static_cast<int>(std::{routine}(static_cast<std::make_unsigned_t<{ty}>>({})))",
                             n[0]
                         )
                     });
                 }
-                let (target, width) = if matches!(values[0].ty.name.as_str(), "i128" | "u128") {
-                    ("::u128", 128)
+                let (result, width) = if matches!(values[0].ty.name.as_str(), "i128" | "u128") {
+                    (Type::named("u128"), 128)
                 } else {
-                    ("unsigned long long", 64)
+                    (Type::named("u64"), 64)
                 };
-                ordered(scope, &values, Type::named("bool"), |n| {
+                let target = cpp(&result)?;
+                let op = match name {
+                    "set_bit" => "|",
+                    "clear_bit" => "& ~",
+                    "toggle_bit" => "^",
+                    _ => "&",
+                };
+                let result = if name == "has_bit" {
+                    Type::named("bool")
+                } else {
+                    result
+                };
+                ordered(scope, &values, result, |n| {
                     let (mask, index) = (&n[0], &n[1]);
+                    let expression = format!(
+                        "static_cast<{target}>({mask}) {op} (static_cast<{target}>(1) << static_cast<int>({index}))"
+                    );
+                    let code = if name == "has_bit" {
+                        format!("({expression}) != 0")
+                    } else {
+                        expression
+                    };
                     format!(
-                        "([&]() {{ if (static_cast<unsigned __int128>({index}) >= {width}) throw std::out_of_range(\"has_bit: bit position must be 0..{}\"); return (static_cast<{target}>({mask}) & (static_cast<{target}>(1) << static_cast<int>({index}))) != 0; }}())",
+                        "([&]() {{ if (static_cast<unsigned __int128>({index}) >= {width}) throw std::out_of_range(\"{name}: bit position must be 0..{}\"); return {code}; }}())",
                         width - 1
                     )
                 })
