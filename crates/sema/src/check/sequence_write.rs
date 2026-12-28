@@ -81,6 +81,87 @@ fn mutable_item(value: &Value) -> Result<Type> {
 }
 
 impl Checker<'_> {
+    /// Keep both references live. Evaluate each subscript exactly once, left to right.
+    pub(super) fn swap_values(
+        &mut self,
+        scope: &mut Scope,
+        node: &Expr<'_>,
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        if matches!(&node.kind, E::KeywordCall { .. } | E::TypedOptions { .. }) {
+            return Err(Diagnostic::new(
+                "この組み込み関数は名前付き引数に対応していません",
+            ));
+        }
+        let [first, second] = node.args.as_slice() else {
+            return Err(Diagnostic::new("swap(a, b) と書いてください"));
+        };
+        if !matches!(&node.kind, E::Call{types,..} if types.is_empty()) {
+            return Err(Diagnostic::new("swap(a, b) と書いてください"));
+        }
+        let left = self.expr(scope, first, None, protected)?;
+        let container = matches!(
+            left.ty.name.as_str(),
+            "vec"
+                | "array"
+                | "deque"
+                | "list"
+                | "string"
+                | "queue"
+                | "stack"
+                | "set"
+                | "dict"
+                | "multiset"
+                | "multimap"
+                | "min_heap"
+                | "max_heap"
+                | "unordered_set"
+                | "unordered_multiset"
+                | "unordered_map"
+                | "unordered_multimap"
+        );
+        if !container
+            && left.ty.name != "matrix"
+            && !super::spread::equality(&self.records, &left.ty, false)
+        {
+            return Err(Diagnostic::new("swap には対応する所有値を渡してください").at(first.site));
+        }
+        left.writable_in(scope, protected)
+            .map_err(|e| e.at(first.site))?;
+        let mut guarded = protected.clone();
+        guarded.extend(left.origins.iter().cloned());
+        let right = self.expr(scope, second, None, &guarded)?;
+        if left.ty != right.ty {
+            return Err(Diagnostic::new("swap には同じ型の値を渡してください").at(second.site));
+        }
+        right
+            .writable_in(scope, protected)
+            .map_err(|e| e.at(second.site))?;
+        let boolean = left.ty.name == "bool";
+        crate::value::bind_ordered(
+            scope,
+            &[left, right],
+            Type::named("void"),
+            true,
+            |scope, names| {
+                let (a, b) = (&names[0], &names[1]);
+                if container {
+                    return format!("{a}.swap({b})");
+                }
+                if boolean {
+                    // vector<bool> elements may be proxies, so materialize the original bit.
+                    let saved = scope.fresh("swap_bool");
+                    return format!(
+                        "([&]() {{ const bool {saved} = {a}; {a} = static_cast<bool>({b}); {b} = {saved}; }}())"
+                    );
+                }
+                format!(
+                    "([&]() {{ if (std::addressof({a}) != std::addressof({b})) std::swap({a}, {b}); }}())"
+                )
+            },
+        )
+    }
+
     pub(super) fn write_sequence(
         &mut self,
         scope: &mut Scope,

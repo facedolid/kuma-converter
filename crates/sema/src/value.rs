@@ -255,7 +255,9 @@ pub(crate) fn ordered_with_borrow(
     borrow: bool,
     expression: impl FnOnce(&[String]) -> String,
 ) -> Result<Value, Diagnostic> {
-    bind_ordered(scope, values, ty, borrow || scope.observing, expression)
+    bind_ordered(scope, values, ty, borrow || scope.observing, |_, args| {
+        expression(args)
+    })
 }
 
 /// Own each argument in evaluation order, even inside an observing callback.
@@ -266,15 +268,15 @@ pub(crate) fn snapshots(
     ty: Type,
     expression: impl FnOnce(&[String]) -> String,
 ) -> Result<Value, Diagnostic> {
-    bind_ordered(scope, values, ty, false, expression)
+    bind_ordered(scope, values, ty, false, |_, args| expression(args))
 }
 
-fn bind_ordered(
+pub(crate) fn bind_ordered(
     scope: &mut Scope,
     values: &[Value],
     ty: Type,
     borrow: bool,
-    expression: impl FnOnce(&[String]) -> String,
+    expression: impl FnOnce(&mut Scope, &[String]) -> String,
 ) -> Result<Value, Diagnostic> {
     let mut code = String::from("([&]() { ");
     let mut names = Vec::with_capacity(values.len());
@@ -291,7 +293,7 @@ fn bind_ordered(
     if ty.name != "void" {
         code.push_str("return ");
     }
-    code.push_str(&expression(&names));
+    code.push_str(&expression(scope, &names));
     code.push_str("; }())");
     Ok(Value::new(code, ty))
 }

@@ -214,6 +214,26 @@ impl Checker<'_> {
         {
             return self.compressor(scope, n, hint, protected);
         }
+        if matches!(
+            &n.kind,
+            E::Call {
+                name: "swap",
+                method: false,
+                ..
+            } | E::KeywordCall {
+                name: "swap",
+                method: false,
+                ..
+            } | E::TypedOptions {
+                name: "swap",
+                method: false,
+                ..
+            }
+        ) && scope.find("swap").is_none()
+            && !self.records.contains("swap")
+        {
+            return self.swap_values(scope, n, protected);
+        }
         if let E::Call { name, method, .. } | E::KeywordCall { name, method, .. } = &n.kind
             && super::sequence_write::handles(name, *method)
             && (*method || scope.find(name).is_none())
