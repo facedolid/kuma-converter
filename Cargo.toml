@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/syntax", "crates/sema", "crates/codegen"]
+
+[package]
+name = "kuma-converter"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+kuma-core = { path = "crates/core" }
+kuma-syntax = { path = "crates/syntax" }
+kuma-sema = { path = "crates/sema" }
+kuma-codegen = { path = "crates/codegen" }
