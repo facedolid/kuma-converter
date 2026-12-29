@@ -134,15 +134,6 @@ impl Checker<'_> {
     }
 }
 
-pub(super) fn hashable(ty: &Type) -> bool {
-    ty.is_numeric()
-        || matches!(ty.name.as_str(), "char" | "bool" | "string")
-        || ty.name == "Point"
-            && ty
-                .args
-                .first()
-                .is_some_and(|t| matches!(t.name.as_str(), "i32" | "i64" | "u32" | "u64"))
-}
 fn floating(ty: &Type) -> bool {
     matches!(ty.name.as_str(), "f64" | "ld") || ty.args.iter().any(floating)
 }
@@ -199,11 +190,7 @@ impl Checker<'_> {
         };
         let key = key
             .ok_or_else(|| Diagnostic::new(format!("空の {name} には型引数を指定してください")))?;
-        if !hashable(&key) {
-            return Err(Diagnostic::new(format!(
-                "{name} のキー型には数値・文字列・char・bool、または32/64ビット整数のPointを使ってください"
-            )));
-        }
+        key.check_hash_key(name)?;
         let ty = Type::new(*name, vec![key]);
         let container = cpp(&ty)?;
         let Some(source) = source else {

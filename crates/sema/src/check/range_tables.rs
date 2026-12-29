@@ -1599,10 +1599,22 @@ fn direct_io(stmt: &Statement<'_>) -> bool {
                 || io_expr(test)
                 || body.iter().any(direct_io)
         }
-        S::Rep { count, body, .. }
-        | S::CountedFor {
-            test: count, body, ..
+        S::CountedFor {
+            initializers,
+            condition_declaration,
+            test,
+            updates,
+            body,
+        } => {
+            initializers
+                .iter()
+                .chain(updates)
+                .chain(body)
+                .any(direct_io)
+                || condition_declaration.as_deref().is_some_and(direct_io)
+                || test.as_ref().is_some_and(io_expr)
         }
+        S::Rep { count, body, .. }
         | S::For {
             source: count,
             body,

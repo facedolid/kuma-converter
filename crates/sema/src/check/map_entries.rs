@@ -4,7 +4,6 @@ use super::{
     dictionary::{self, hash_growth, try_ordered_keys},
     ordered_set::from_sequence,
     projections::{KeyOrder, accepts_key, check_key_work, projection_guard},
-    sets::hashable,
 };
 use crate::{
     Diagnostic, Type,
@@ -160,11 +159,7 @@ impl Checker<'_> {
             };
         }
         if kind.starts_with("unordered_") {
-            if !hashable(key) {
-                return Err(Diagnostic::new(format!(
-                    "{kind} のキー型には数値・文字列・char・bool、または32/64ビット整数のPointを使ってください"
-                )));
-            }
+            key.check_hash_key(kind)?;
         } else {
             check_key_work(&self.records, key)?;
             if !(accepts_key(&self.records, key, KeyOrder::Optional)
@@ -364,10 +359,8 @@ impl Checker<'_> {
                     validate = format!(", [](const auto& key) {{ {check} }}");
                 }
             }
-        } else if !hashable(key) {
-            return Err(Diagnostic::new(format!(
-                "{name} のキー型には数値・文字列・char・bool、または32/64ビット整数のPointを使ってください"
-            )));
+        } else {
+            key.check_hash_key(name)?;
         }
         let result = Type::new(name, fields);
         match source {

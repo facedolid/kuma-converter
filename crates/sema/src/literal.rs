@@ -1,6 +1,7 @@
 //! Decode ordinary literal tokens and emit checked interpolation segments.
 use crate::{
     Diagnostic, Type,
+    check::Effects,
     value::{Value, quote, unsupported},
 };
 use kuma_syntax::Value as Segment;
@@ -197,7 +198,11 @@ fn check_output(value: &Value) -> Result<(), Diagnostic> {
 }
 
 impl Interpolation<'_> {
-    pub(crate) fn emit(&self, values: &[Value]) -> Result<Value, Diagnostic> {
+    pub(crate) fn emit(
+        &self,
+        values: &[Value],
+        effects: &mut Effects,
+    ) -> Result<Value, Diagnostic> {
         if self.texts.len() != values.len() + 1 || self.specs.len() != values.len() {
             return Err(unsupported("interpolation arity"));
         }
@@ -227,7 +232,13 @@ impl Interpolation<'_> {
             }
             if let Some(value) = values.get(i) {
                 match self.specs[i] {
-                    Segment::Null => write!(out, "kuma_gen_out << ({}); ", value.code).unwrap(),
+                    Segment::Null => stream_item(&mut out, "kuma_gen_out", value, effects),
+                    Segment::Int(_)
+                        if !value.ty.is_numeric()
+                            && !matches!(value.ty.name.as_str(), "char" | "bool") =>
+                    {
+                        return Err(Diagnostic::new("固定小数点の書式には数値を指定してください"));
+                    }
                     Segment::Int(precision) => write!(
                         out,
                         "kuma_gen_out << std::fixed << std::setprecision({precision}) \
@@ -244,37 +255,37 @@ impl Interpolation<'_> {
     }
 }
 
-pub(crate) fn write_stream(
-    values: &[Value],
-    kinds: &mut std::collections::BTreeSet<String>,
-) -> Result<(String, bool), Diagnostic> {
+// String interpolation and write both insert one value at a time. In
+// particular, wide integers and containers have no native ostream overload.
+fn stream_item(out: &mut String, target: &str, value: &Value, effects: &mut Effects) {
+    if !matches!(
+        value.ty.name.as_str(),
+        "i32" | "i64" | "u32" | "u64" | "f64" | "ld" | "bool" | "char" | "string"
+    ) {
+        let mut stream = std::collections::BTreeSet::from(["stream:write".into()]);
+        if crate::output::stream_type(&value.ty, &mut stream) {
+            effects.print_kinds.extend(stream);
+            write!(
+                out,
+                "kuma_gen_stream::ac_detail::output::write_item({target}, ({})); ",
+                value.code
+            )
+            .unwrap();
+            return;
+        }
+        effects.full_io = true;
+    }
+    write!(out, "{target} << ({}); ", value.code).unwrap();
+}
+
+pub(crate) fn write_stream(values: &[Value], effects: &mut Effects) -> Result<String, Diagnostic> {
     for value in values {
         check_output(value)?;
     }
     let mut out = String::from("{ ");
-    let mut full_io = false;
-    // Stream insertions are sequenced. Select the provider per operand so
-    // a later expression can observe mutations without an eager snapshot.
     for value in values {
-        if !matches!(
-            value.ty.name.as_str(),
-            "i32" | "i64" | "u32" | "u64" | "f64" | "ld" | "bool" | "char" | "string"
-        ) {
-            let mut stream = std::collections::BTreeSet::from(["stream:write".into()]);
-            if crate::output::stream_type(&value.ty, &mut stream) {
-                kinds.extend(stream);
-                write!(
-                    out,
-                    "kuma_gen_stream::ac_detail::output::write_item(std::cout, ({})); ",
-                    value.code
-                )
-                .unwrap();
-                continue;
-            }
-            full_io = true;
-        }
-        write!(out, "std::cout << ({}); ", value.code).unwrap();
+        stream_item(&mut out, "std::cout", value, effects);
     }
     out.push('}');
-    Ok((out, full_io))
+    Ok(out)
 }

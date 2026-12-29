@@ -96,6 +96,7 @@ impl<'a> Records<'a> {
                 if ty.name == "void" {
                     return Err(Diagnostic::new("構造体のフィールドにvoidは使えません").at(*site));
                 }
+                ty.check_hash_containers().map_err(|e| e.at(*site))?;
                 scope.effects.annotation(&ty);
                 let cpp_type = ty.cpp().ok_or_else(|| unsupported(spelling).at(*site))?;
                 let mut tokens = scope.trace.as_ref().map(|t| starting_at(t, *site));
@@ -464,9 +465,15 @@ impl Records<'_> {
                     continue;
                 }
                 S::CountedFor {
-                    initializers, body, ..
+                    initializers,
+                    condition_declaration,
+                    body,
+                    ..
                 } => {
                     self.trace_annotations(trace, initializers);
+                    if let Some(declaration) = condition_declaration {
+                        self.trace_annotations(trace, std::slice::from_ref(declaration));
+                    }
                     self.trace_annotations(trace, body);
                 }
                 S::While {

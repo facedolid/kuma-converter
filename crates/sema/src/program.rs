@@ -356,7 +356,8 @@ pub enum StatementKind<'a> {
     },
     CountedFor {
         initializers: Vec<Statement<'a>>,
-        test: Expr<'a>,
+        condition_declaration: Option<Box<Statement<'a>>>,
+        test: Option<Expr<'a>>,
         updates: Vec<Statement<'a>>,
         body: Vec<Statement<'a>>,
     },

@@ -129,6 +129,76 @@ impl<'a, 's> Call<'a, 's> {
     }
 }
 
+pub(super) fn assign_option(
+    scope: &mut Scope,
+    owner: Value,
+    name: &str,
+    op: &str,
+    ty: &Type,
+    right: Value,
+) -> Result<String> {
+    if (name == "method" && op != "=")
+        || !matches!(
+            op,
+            "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
+        )
+    {
+        return Err(Diagnostic::new(
+            "dp_options のこの複合代入には対応していません",
+        ));
+    }
+    let wide = ty.name == "u64";
+    let right = if wide {
+        if !right.ty.is_integer() {
+            return Err(Diagnostic::new("dp_options の上限は整数にしてください"));
+        }
+        Value::new(
+            format!(
+                "::ac_detail::dp::checked_kuma_limit<unsigned long long>({})",
+                right.code
+            ),
+            ty.clone(),
+        )
+    } else {
+        right.convert(ty, Context::Implicit)?
+    };
+    scope.effects.header_features.insert(HeaderFeature::Dp);
+    let update = ordered_with_borrow(scope, &[owner, right], Type::named("void"), true, |ns| {
+        let target = format!("{}.{name}", ns[0]);
+        let rhs = &ns[1];
+        if name == "method" {
+            return format!("{target} = ::ac_detail::dp::checked_kuma_method({rhs})");
+        }
+        let check = match op {
+            "/=" | "%=" => format!(
+                "if ({rhs} == 0) throw std::invalid_argument(\"dp_options: division by zero\"); "
+            ),
+            "<<=" | ">>=" => format!(
+                "if (static_cast<::u128>({rhs}) >= 64) throw std::out_of_range(\"dp_options: shift count out of range\"); "
+            ),
+            "-=" if wide => format!(
+                "if ({target} < {rhs}) throw std::out_of_range(\"dp_options: limits must be non-negative and representable\"); "
+            ),
+            _ => String::new(),
+        };
+        // Compute in double width and validate before writing either budget.
+        let binary = op.trim_end_matches('=');
+        let value = if op == "=" {
+            rhs.clone()
+        } else if wide {
+            format!("static_cast<::u128>({target}) {binary} {rhs}")
+        } else {
+            format!(
+                "::ac_detail::checked_ll(static_cast<::i128>({target}) {binary} {rhs}, \"dp_options\")"
+            )
+        };
+        format!(
+            "{check}{target} = ::ac_detail::dp::checked_kuma_limit<decltype({target})>({value})"
+        )
+    })?;
+    Ok(format!("{};", update.code))
+}
+
 impl Checker<'_> {
     pub(super) fn sequence_dp(
         &mut self,

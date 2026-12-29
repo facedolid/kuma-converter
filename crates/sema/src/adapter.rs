@@ -908,8 +908,8 @@ fn block<'a>(n: &'a Node, key: &str) -> Option<Vec<Statement<'a>>> {
         .collect()
 }
 
-fn initializer(n: &Node) -> Option<Option<Box<Statement<'_>>>> {
-    match n.extra.get("initializer") {
+fn initializer<'a>(n: &'a Node, key: &str) -> Option<Option<Box<Statement<'a>>>> {
+    match n.extra.get(key) {
         None | Some(Field::Null) => Some(None),
         Some(field) => Some(Some(Box::new(statement(field.as_node()?)))),
     }
@@ -1120,28 +1120,34 @@ fn statement_kind(n: &Node) -> Option<S<'_>> {
             direct_input: flag(n, "direct_input")?,
         },
         ("if", [test]) if only(n, &["initializer", "body", "else"]) => S::If {
-            initializer: initializer(n)?,
+            initializer: initializer(n, "initializer")?,
             test: expr(test),
             body: block(n, "body")?,
             otherwise: block(n, "else")?,
         },
         ("while", [test]) if only(n, &["initializer", "body"]) => S::While {
-            initializer: initializer(n)?,
+            initializer: initializer(n, "initializer")?,
             test: expr(test),
             body: block(n, "body")?,
         },
-        ("counted_for", [test])
+        ("counted_for", [] | [_])
             if only(
                 n,
                 &["initializers", "condition_declaration", "updates", "body"],
-            ) && matches!(
-                n.extra.get("condition_declaration"),
-                None | Some(Field::Null)
             ) =>
         {
+            let condition_declaration = initializer(n, "condition_declaration")?;
+            if let Some(declaration) = &condition_declaration
+                && !matches!((&declaration.kind, n.children.as_slice()),
+                    (S::Declare { names, .. }, [test]) if names.len() == 1
+                        && test.kind == "name" && test.value.as_str() == Some(names[0]))
+            {
+                return None;
+            }
             S::CountedFor {
                 initializers: block(n, "initializers")?,
-                test: expr(test),
+                condition_declaration,
+                test: n.children.first().map(expr),
                 updates: block(n, "updates")?,
                 body: block(n, "body")?,
             }
@@ -1195,7 +1201,7 @@ fn statement_kind(n: &Node) -> Option<S<'_>> {
         },
         ("case_block", []) if only(n, &["body"]) => S::CaseBlock(block(n, "body")?),
         ("switch", [subject]) if only(n, &["cases", "initializer"]) => S::Switch {
-            initializer: initializer(n)?,
+            initializer: initializer(n, "initializer")?,
             subject: expr(subject),
             labels: n
                 .extra

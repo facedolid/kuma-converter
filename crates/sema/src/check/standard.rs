@@ -82,7 +82,31 @@ fn edge_code(expr: &Expr<'_>, seq: &str, method: &str) -> String {
     }
 }
 
-fn comparator(arg: &Expr<'_>, fold: bool) -> Result<String> {
+// A typed functor accepts const T&. Standard arithmetic conversions are
+// valid. A converting comparison constructor must also be able to build
+// each contained value, even when the outer pair/tuple names differ.
+fn functor_operand(param: &Type, element: &Type, comparison: bool) -> bool {
+    let arithmetic = |ty: &Type| ty.is_numeric() || matches!(ty.name.as_str(), "bool" | "char");
+    if param == element || arithmetic(param) && arithmetic(element) {
+        return true;
+    }
+    if !comparison {
+        return false;
+    }
+    match (param.name.as_str(), param.args.as_slice()) {
+        ("optional", [inner]) => functor_operand(inner, element, true),
+        ("tuple" | "pair", fields) if matches!(element.name.as_str(), "tuple" | "pair") => {
+            fields.len() == element.args.len()
+                && fields
+                    .iter()
+                    .zip(&element.args)
+                    .all(|(p, e)| functor_operand(p, e, true))
+        }
+        _ => false,
+    }
+}
+
+fn comparator(arg: &Expr<'_>, element: &Type, fold: bool) -> Result<String> {
     let error = || {
         invalid(if fold {
             "集約には std::plus<>() または std::multiplies<>() を指定してください"
@@ -91,11 +115,11 @@ fn comparator(arg: &Expr<'_>, fold: bool) -> Result<String> {
         })
         .at(arg.site)
     };
-    let (name, suffix) = match &arg.kind {
+    let (name, (suffix, types)) = match &arg.kind {
         E::StandardTemplate { name, types } if types.len() <= 1 => {
-            (*name, values::template(types)?.0)
+            (*name, values::template(types)?)
         }
-        E::Standard(name) => (*name, String::new()),
+        E::Standard(name) => (*name, (String::new(), Vec::new())),
         _ => return Err(error()),
     };
     if !arg.args.is_empty()
@@ -106,6 +130,17 @@ fn comparator(arg: &Expr<'_>, fold: bool) -> Result<String> {
         })
     {
         return Err(error());
+    }
+    if let [param] = types.as_slice()
+        && !functor_operand(param, element, !fold)
+    {
+        return Err(invalid(format!(
+            "std::{name}<{param}> の引数と列の要素型 {element} が合いません"
+        ))
+        .at(arg.site));
+    }
+    if name == "multiplies" && element.name == "string" {
+        return Err(invalid("文字列の連結には std::plus<>() を使ってください").at(arg.site));
     }
     Ok(format!("::std::{name}{suffix}()"))
 }
@@ -286,12 +321,24 @@ impl Checker<'_> {
                 ))
                 .at(arg.site));
             }
+            // iota increments the seed, whereas accumulate adds or multiplies.
+            // Having the same transferable type is not sufficient for either.
+            if matches!(op, "iota" | "accumulate")
+                && !(key.ty.is_numeric()
+                    || key.ty.is_modint()
+                    || key.ty.name == "char"
+                    || op == "accumulate" && matches!(key.ty.name.as_str(), "bool" | "string"))
+            {
+                return Err(
+                    invalid(format!("std::{name} の初期値に {} は使えません", key.ty)).at(arg.site),
+                );
+            }
             args.push(key);
         }
         let callback = node
             .args
             .get(required)
-            .map(|a| comparator(a, op == "accumulate"))
+            .map(|a| comparator(a, &element, op == "accumulate"))
             .transpose()?;
         let mut guard = String::new();
         if ordered {
@@ -327,7 +374,11 @@ impl Checker<'_> {
                 let right = edge_code(&node.args[1], seq, end);
                 format!("{left}, {right}")
             };
-            if has_key {
+            if op == "accumulate" && args[1].ty.name == "bool" {
+                // A vec<bool> subscript can be a proxy. Deducing the accumulator
+                // from that proxy would write each partial result into the input.
+                params.push_str(&format!(", static_cast<bool>({})", ns[1]));
+            } else if has_key {
                 params.push_str(&format!(", {}", ns[1]));
             }
             if let Some(operation) = callback {

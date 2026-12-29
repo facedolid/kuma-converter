@@ -4,7 +4,7 @@ use super::{
     Checker, Result,
     dispatch_graph::{guarded, weighted_empty},
     graph::{adjacency_item, cpp, vector, weight},
-    utility::{declared_type, empty_array, grid_board, item, point, snapshot},
+    utility::{declared_type, empty_array, grid_board, grid_indices, item, point, snapshot},
     vector::element_cast,
 };
 use crate::{
@@ -75,17 +75,6 @@ static auto {name}(const auto& input, bool directed) {{
     )
 }
 
-fn expand(source: &str, ty: &Type) -> [String; 2] {
-    if ty.name == "Point" {
-        [format!("{source}[0]"), format!("{source}[1]")]
-    } else {
-        [
-            format!("std::get<0>({source})"),
-            format!("std::get<1>({source})"),
-        ]
-    }
-}
-
 fn coordinates() -> Type {
     Type::new("pair", vec![Type::named("i32"); 2])
 }
@@ -131,10 +120,10 @@ fn invoke(
     ordered_with_borrow(scope, &values, ty, true, |ns| {
         let mut args = ns.to_vec();
         if name == "grid_id" && args.len() == 2 {
-            args.splice(0..1, expand(&ns[0], &values[0].ty));
+            args.splice(0..1, grid_indices(&ns[0], &values[0].ty));
         } else if name == "grid_bfs" {
             if point(&values[1].ty) {
-                args.splice(1..2, expand(&ns[1], &values[1].ty));
+                args.splice(1..2, grid_indices(&ns[1], &values[1].ty));
             } else if values[1].ty.name == "SortedList" {
                 args[1].push_str(".values_view()");
             }
@@ -681,7 +670,7 @@ impl Checker<'_> {
         }
         ordered_with_borrow(scope, &bound, result_ty, true, |ns| {
             let args = if pair {
-                expand(&ns[1], &bound[1].ty).join(", ")
+                grid_indices(&ns[1], &bound[1].ty).join(", ")
             } else {
                 ns[1..].join(", ")
             };

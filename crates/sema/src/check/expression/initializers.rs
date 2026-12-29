@@ -1,0 +1,289 @@
+//! The declaration supplies a storage type. Keep constructor selection separate
+//! from literal inference, which can run without any expected type.
+use crate::{
+    Diagnostic, Type,
+    check::{self, Checker, Result},
+    infer,
+    program::{Expr, ExprKind as E},
+    scope::Scope,
+    value::{Value, unsupported},
+};
+use std::collections::BTreeSet;
+
+fn tuple_arity(ty: &Type, count: usize) -> Result<()> {
+    if ty.args.len() != count {
+        return Err(Diagnostic::new("タプルの要素数が代入先と一致しません"));
+    }
+    Ok(())
+}
+
+impl Checker<'_> {
+    pub(super) fn initializer(
+        &mut self,
+        scope: &mut Scope,
+        n: &Expr<'_>,
+        hint: Option<&Type>,
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        let ty = hint.ok_or_else(|| unsupported("untyped initializer"))?;
+        let E::DirectInit { braced } = n.kind else {
+            return self.typed_initializer(scope, n, ty, protected);
+        };
+        let args = n.args.as_slice();
+        if args.is_empty() && ty.name != "void" {
+            let cpp = ty.cpp().ok_or_else(|| unsupported("initializer type"))?;
+            return Ok(Value::new(
+                format!("std::type_identity_t<{cpp}>{{}}"),
+                ty.clone(),
+            ));
+        }
+        match ty.name.as_str() {
+            kind if check::map_entries::associative(kind) => {
+                self.direct_associative(scope, n, ty, braced, protected)
+            }
+            "matrix" => self.direct_matrix(scope, n, ty, braced, protected),
+            "union_find" | "weighted_union_find" | "fenwick" | "range_fenwick" => {
+                self.acl_container(scope, n, hint, protected)
+            }
+            "comb" => self.math_call(scope, n, hint, protected),
+            "graph" => self.construct_graph(scope, n, &[], hint, protected),
+            "segment_tree" if args.len() < 3 => self.additive_tree(scope, n, &[], hint, protected),
+            "segment_tree" => self.named_segment_tree(scope, n, &[], hint, protected),
+            "array" => self.direct_array(scope, n, ty, braced, protected),
+            kind if braced
+                && (check::adaptors::handles(kind)
+                    || matches!(kind, "deque" | "list" | "setpq")) =>
+            {
+                self.listed_sequence(scope, n, ty, protected)
+            }
+            "setpq" => self.storage(scope, n, hint, hint, protected),
+            "deque" | "list" => self.linear(scope, n, hint, protected),
+            "pair" | "tuple" if args.len() == 1 => {
+                let arg = &args[0];
+                let value = self.expr(scope, arg, hint, protected)?;
+                value.ty.owned(false).map_err(|e| e.at(arg.site))?;
+                value
+                    .convert(ty, infer::Context::Implicit)
+                    .map_err(|e| e.at(arg.site))
+            }
+            "pair" => self.pair(scope, args, &[], hint, protected),
+            "tuple" => {
+                tuple_arity(ty, args.len())?;
+                let fields = args
+                    .iter()
+                    .zip(&ty.args)
+                    .map(|(arg, t)| self.expr(scope, arg, Some(t), protected))
+                    .collect::<Result<Vec<_>>>()?;
+                Value::tuple(scope, fields, hint)
+            }
+            _ if ty.is_modint() => self.direct_modint(scope, args, ty, protected),
+            _ => self.typed_initializer(scope, n, ty, protected),
+        }
+    }
+
+    fn direct_modint(
+        &mut self,
+        scope: &mut Scope,
+        args: &[Expr<'_>],
+        ty: &Type,
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        let [arg] = args else {
+            return Err(Diagnostic::new(
+                "modint の直接初期化には値を1つ指定してください",
+            ));
+        };
+        let v = self.expr(scope, arg, None, protected)?;
+        if &v.ty == ty {
+            return Ok(v);
+        }
+        if !v.ty.is_integer() {
+            return Err(
+                Diagnostic::new(format!("{} の引数は整数にしてください", ty.name)).at(arg.site),
+            );
+        }
+        let cpp = ty.cpp().ok_or_else(|| unsupported("modint type"))?;
+        Ok(Value::new(format!("{cpp}({})", v.code), ty.clone()))
+    }
+
+    // Default initialization and direct construction share these providers.
+    // Containers with runtime state must run their own setup before the scalar
+    // and aggregate value-initialization fallback.
+    fn typed_initializer(
+        &mut self,
+        scope: &mut Scope,
+        n: &Expr<'_>,
+        ty: &Type,
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        let hint = Some(ty);
+        let name = ty.name.as_str();
+        if matches!(name, "multimap" | "unordered_map" | "unordered_multimap") {
+            return self.map_entries(scope, n, hint, protected);
+        }
+        if matches!(n.kind, E::DefaultInit)
+            && matches!(
+                name,
+                "array"
+                    | "bitset"
+                    | "deque"
+                    | "list"
+                    | "set"
+                    | "multiset"
+                    | "unordered_set"
+                    | "unordered_multiset"
+                    | "vec"
+                    | "dict"
+                    | "string"
+                    | "coordinate_compressor"
+                    | "random_engine"
+                    | "functional_graph_info"
+                    | "functional_graph_orbit"
+                    | "functional_graph_doubling"
+            )
+        {
+            return Ok(Value::new("{}", ty.clone()));
+        }
+        match name {
+            "optional" => return self.optional(scope, n, hint, protected),
+            "lazy_segment_tree" => return self.direct_lazy(scope, n, ty, protected),
+            kind if check::adaptors::handles(kind) => {
+                return self.adaptor(scope, n, hint, protected);
+            }
+            "imos" | "imos2d" => return self.dispatch_imos(scope, n, hint, protected),
+            "sparse_table" | "disjoint_sparse_table" | "sliding_window_aggregation" => {
+                return self.range_tables(scope, n, hint, protected);
+            }
+            _ if check::extra_acl::handles(scope, n, hint) => {
+                return self.extra_acl(scope, n, hint, protected);
+            }
+            "Point" => return self.point(scope, &n.args, ty.clone(), protected),
+            _ => {}
+        }
+        let args = n.args.as_slice();
+        if let E::DefaultInit = n.kind {
+            return self.default_value(scope, n, ty, protected);
+        } else if ty.name == "vec" {
+            if matches!(n.kind, E::DirectInit { braced: true }) {
+                return self.vector_list(scope, args, ty, protected);
+            }
+            return self.vector(scope, args, &[], Some(ty), protected);
+        } else if let Some(record) = ty.name.strip_prefix("record:") {
+            return self.construct_record(scope, n, record, true, protected);
+        } else if ty.is_numeric() || matches!(ty.name.as_str(), "bool" | "char" | "string") {
+            // Scalar conversion is applied once by the declaration. A
+            // failed lookup must retain the operand's own source site.
+            let [argument] = args else {
+                return Err(Diagnostic::new(
+                    "この型の直接初期化には値を1つ指定してください",
+                ));
+            };
+            return self.expr(scope, argument, Some(ty), protected);
+        }
+        Err(unsupported("record initializer"))
+    }
+
+    fn default_value(
+        &mut self,
+        scope: &mut Scope,
+        n: &Expr<'_>,
+        ty: &Type,
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        if ty.name == "void" {
+            return Err(Diagnostic::new("void は値初期化できません"));
+        }
+        match ty.name.as_str() {
+            "aho_corasick" | "dp_options" => {
+                // Aho-Corasick's default constructor is explicit.
+                let cpp = ty.cpp().ok_or_else(|| unsupported("initializer type"))?;
+                return Ok(Value::new(format!("{cpp}{{}}"), ty.clone()));
+            }
+            "matrix" => {
+                return self.matrix_rows(scope, None, ty.args.first().cloned(), false, protected);
+            }
+            "graph" => return self.construct_graph(scope, n, &[], Some(ty), protected),
+            "segment_tree" => {
+                return self.additive_tree(scope, n, &[], Some(ty), protected);
+            }
+            _ => {}
+        }
+        // The checked annotation supplies the storage type. Special
+        // constructors above must retain their own runtime setup.
+        if ty.is_numeric()
+            || ty.is_modint()
+            || ty.name.starts_with("record:")
+            || matches!(
+                ty.name.as_str(),
+                "bool"
+                    | "char"
+                    | "pair"
+                    | "tuple"
+                    | "dfs_result"
+                    | "fenwick"
+                    | "range_fenwick"
+                    | "interval_set"
+                    | "comb"
+                    | "trie"
+                    | "prefix2d"
+                    | "setpq"
+                    | "lowest_common_ancestor"
+                    | "union_find"
+                    | "weighted_union_find"
+            )
+        {
+            return Ok(Value::new("{}", ty.clone()));
+        }
+        Err(unsupported("record initializer"))
+    }
+
+    pub(super) fn collection_literal(
+        &mut self,
+        scope: &mut Scope,
+        n: &Expr<'_>,
+        hint: Option<&Type>,
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        let args = n.args.as_slice();
+        let array = matches!(n.kind, E::Array);
+        let expected = hint.filter(|t| {
+            if array {
+                matches!(t.name.as_str(), "vec" | "array")
+            } else {
+                t.name == "tuple"
+            }
+        });
+        if let Some(t) = expected {
+            if array
+                && t.name == "array"
+                && t.args
+                    .get(1)
+                    .is_none_or(|dim| dim.name != args.len().to_string())
+            {
+                return Err(Diagnostic::new(
+                    "配列リテラルの要素数を固定長配列の長さに揃えてください",
+                ));
+            }
+            if !array {
+                tuple_arity(t, args.len())?;
+            }
+        }
+        let values = args
+            .iter()
+            .enumerate()
+            .map(|(i, arg)| {
+                let elem = expected.and_then(|t| t.args.get(if array { 0 } else { i }));
+                if array && expected.is_some_and(|t| t.name == "vec") {
+                    self.vector_element(scope, arg, elem, protected)
+                } else {
+                    self.expr(scope, arg, elem, protected)
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if array {
+            Value::array(scope, values, expected)
+        } else {
+            Value::tuple(scope, values, expected)
+        }
+    }
+}

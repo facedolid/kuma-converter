@@ -107,6 +107,18 @@ impl Checker<'_> {
         site: Location,
     ) -> Result<Value> {
         let value = self.projection_owner(scope, owner, protected)?;
+        self.member_value(scope, owner, value, name, protected, site)
+    }
+
+    fn member_value(
+        &mut self,
+        scope: &mut Scope,
+        owner: &Expr<'_>,
+        value: Value,
+        name: &str,
+        protected: &BTreeSet<String>,
+        site: Location,
+    ) -> Result<Value> {
         if value.ty.name == "dp_options" {
             let field = format!("({}).{name}", value.code);
             return match name {
@@ -395,6 +407,24 @@ impl Checker<'_> {
                     .map_err(|e| e.at(lhs.site))?;
                 self.record(lhs, &left);
                 (left, false)
+            }
+            (E::Member(name @ ("method" | "work_limit" | "memory_limit_bytes")), [base]) => {
+                let owner = self.projection_owner(scope, base, protected)?;
+                let field =
+                    self.member_value(scope, base, owner.clone(), name, protected, lhs.site)?;
+                self.record(lhs, &field);
+                if owner.ty.name == "dp_options" {
+                    // These projections convert storage to a string or a checked
+                    // integer. Borrow the owner, never the converted read value.
+                    owner.writable_in(scope, protected)?;
+                    let guard = super::dispatch_graph::guarded(protected, &owner);
+                    let right = self.expr(scope, rhs, Some(&field.ty), &guard)?;
+                    return super::sequence_dp::assign_option(
+                        scope, owner, name, op, &field.ty, right,
+                    )
+                    .map_err(|e| e.at(operator));
+                }
+                (field, false)
             }
             (E::Member(_), _) => (self.expr(scope, lhs, None, protected)?, false),
             _ => return Err(unsupported("assignment target")),

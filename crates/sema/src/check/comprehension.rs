@@ -138,9 +138,10 @@ impl Checker<'_> {
             let hashed = matches!(kind, "unordered_map" | "unordered_set");
             super::projections::check_key_work(&self.records, &value.ty)?;
             if hashed {
-                if !super::sets::hashable(&value.ty) {
-                    return Err(Diagnostic::new(format!("{kind} のキー型には数値・文字列・char・bool、または32/64ビット整数のPointを使ってください")).at(collector.body.site));
-                }
+                value
+                    .ty
+                    .check_hash_key(kind)
+                    .map_err(|e| e.at(collector.body.site))?;
             } else if !super::dictionary::supports_key(Some(&self.records), &value.ty) {
                 return Err(Diagnostic::new(format!(
                     "{kind} のキー型には比較できる所有値を使ってください"

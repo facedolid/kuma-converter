@@ -3,7 +3,7 @@ use super::{
     Checker, Result,
     dispatch_views::reduce_axis,
     graph::{cpp, vector},
-    utility::{declared_type, empty_array, point, snapshot},
+    utility::{declared_type, empty_array, grid_indices, point, snapshot},
     vector::element_cast,
     windows,
 };
@@ -84,17 +84,6 @@ fn cell_type(board: &Type) -> Option<Type> {
     }
 }
 
-fn expand(source: &str, ty: &Type) -> [String; 2] {
-    if ty.name == "Point" {
-        [format!("{source}[0]"), format!("{source}[1]")]
-    } else {
-        [
-            format!("std::get<0>({source})"),
-            format!("std::get<1>({source})"),
-        ]
-    }
-}
-
 fn position(scope: &mut Scope, name: &str, values: &[Value]) -> Result<Value> {
     let contains = name == "contains";
     let start = usize::from(contains);
@@ -115,7 +104,7 @@ fn position(scope: &mut Scope, name: &str, values: &[Value]) -> Result<Value> {
     snapshots(scope, values, Type::named("bool"), |ns| {
         let mut args = ns[start..].to_vec();
         if pair {
-            args.splice(0..1, expand(&ns[start], &values[start].ty));
+            args.splice(0..1, grid_indices(&ns[start], &values[start].ty));
         }
         if contains {
             format!("{}.contains({})", ns[0], args.join(", "))

@@ -1,5 +1,9 @@
 //! Checked graph operations which need additional runtime headers.
-use super::{Checker, HeaderFeature, Result, graph, utility::snapshot};
+use super::{
+    Checker, HeaderFeature, Result,
+    graph::{self, cpp, ints, vector, weight as cost},
+    utility::snapshot,
+};
 use crate::{
     Diagnostic, Type, parse_type,
     program::{Expr, ExprKind as E},
@@ -96,23 +100,8 @@ pub(super) fn handles(scope: &Scope, node: &Expr<'_>) -> bool {
     }
 }
 
-fn vector(item: Type) -> Type {
-    Type::new("vec", vec![item])
-}
-
 fn ordinary(ty: &Type) -> bool {
     matches!(ty.name.as_str(), "i32" | "i64")
-}
-
-fn cpp(ty: &Type) -> Result<String> {
-    ty.cpp().ok_or_else(|| unsupported(&ty.to_string()))
-}
-
-fn cost(ty: &Type) -> Type {
-    ty.args
-        .first()
-        .cloned()
-        .unwrap_or_else(|| Type::named("i64"))
 }
 
 pub(super) fn guarded(protected: &BTreeSet<String>, owner: &Value) -> BTreeSet<String> {
@@ -142,7 +131,6 @@ pub(super) fn has_fields(ty: &Type) -> bool {
 
 pub(super) fn field(owner: Value, name: &str) -> Result<Value> {
     let kind = owner.ty.name.as_str();
-    let ints = || vector(Type::named("i32"));
     let distances = || {
         vector(Type::new(
             "pair",

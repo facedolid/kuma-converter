@@ -10,7 +10,7 @@ use kuma_codegen::{
     providers::Providers,
 };
 use kuma_sema::{
-    check::{CheckedStatement, CheckedUnit, HeaderFeature, NativeAccess},
+    check::{CheckedStatement, CheckedUnit, Effects, HeaderFeature, NativeAccess},
     Diagnostic,
 };
 use kuma_syntax::{Node, Projection, ProjectionSpans};
@@ -51,6 +51,16 @@ fn header_feature(feature: &HeaderFeature) -> kuma_codegen::emit::HeaderFeature 
 
 fn unsupported(message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(message.into()).with_code("KUMA_UNSUPPORTED")
+}
+
+// The checked interface exposes codegen failures as file-wide unsupported
+// diagnostics. A semantic error keeps its original location and hint.
+fn codegen_error(error: kuma_core::Diagnostic) -> Diagnostic {
+    unsupported(error.message)
+}
+
+fn span_mismatch() -> Diagnostic {
+    unsupported("C++断片と原文範囲が一致しません")
 }
 
 fn section<'a>(cpp: &'a str, marks: &[CheckedStatement]) -> Result<Section<'a>, Diagnostic> {
@@ -106,17 +116,9 @@ pub fn lower_fixed(
     if view.spans.is_empty() {
         return lower(nodes, filename, source, profile);
     }
-    let spans = view
-        .native_spans(source)
-        .ok_or_else(|| unsupported("C++断片と原文範囲が一致しません"))?;
-    let prepared = prepare(
-        source,
-        view,
-        &spans,
-        providers,
-        LocalHeaders::Frozen(&Default::default()),
-    )
-    .map_err(|e| unsupported(e.message))?;
+    let spans = view.native_spans(source).ok_or_else(span_mismatch)?;
+    // The fixed lane reports a bad native projection before type checking.
+    let prepared = prepare_frozen(source, view, &spans, providers)?;
     let unit = crate::semantic::check_projected(view, nodes, filename, source, profile)?;
     render(
         &unit,
@@ -140,20 +142,13 @@ pub(crate) fn lower_with_providers(
         return Err(unsupported("未処理のC++断片があります"));
     }
     if !view.spans.is_empty() && view.native_spans(source).is_none() {
-        return Err(unsupported("C++断片と原文範囲が一致しません"));
+        return Err(span_mismatch());
     }
     let unit = crate::semantic::check_projected(view, nodes, filename, source, profile)?;
     if let Some(providers) = providers {
-        let spans = crate::blocks::projection_spans(source, view)
-            .ok_or_else(|| unsupported("C++断片と原文範囲が一致しません"))?;
-        let prepared = prepare(
-            source,
-            view,
-            &spans,
-            providers,
-            LocalHeaders::Frozen(&Default::default()),
-        )
-        .map_err(|error| unsupported(error.message))?;
+        let spans = crate::blocks::projection_spans(source, view).ok_or_else(span_mismatch)?;
+        // The provider-aware CLI checks semantics before resolving native operands.
+        let prepared = prepare_frozen(source, view, &spans, providers)?;
         render(
             &unit,
             view,
@@ -184,25 +179,25 @@ pub(crate) fn prepare<'a>(
     .prepare(source, providers, local, kuma_syntax::global_functions)
 }
 
-pub(crate) fn render(
-    unit: &CheckedUnit,
+// The public and private checked paths share this conversion. Their callers
+// choose the order of native preparation and semantic diagnostics.
+fn prepare_frozen<'a>(
+    source: &'a str,
     view: &Projection,
-    filename: &str,
-    source: &str,
-    profile: Profile,
-    native: Option<(&ProjectionSpans<'_>, &PreparedNative<'_>)>,
-) -> Result<Lowered, Diagnostic> {
-    if !unit
-        .includes()
-        .iter()
-        .eq(view.includes.iter().map(|(name, _)| name))
-    {
-        return Err(unsupported("検証済みのヘッダが原文と一致しません"));
-    }
-    if unit.definitions().len() != unit.definition_info().len() {
-        return Err(unsupported("関数本体と行指令情報の個数が一致しません"));
-    }
-    let effects = unit.effects();
+    spans: &'a ProjectionSpans<'a>,
+    providers: &'a Providers,
+) -> Result<PreparedNative<'a>, Diagnostic> {
+    prepare(
+        source,
+        view,
+        spans,
+        providers,
+        LocalHeaders::Frozen(&Default::default()),
+    )
+    .map_err(codegen_error)
+}
+
+fn requirements(effects: &Effects) -> (ProgramRequirements, LibraryRequirements) {
     let requirements = ProgramRequirements {
         uses_math: effects.uses_math,
         uses_acl_floor_sum: effects.uses_acl_floor_sum,
@@ -220,6 +215,24 @@ pub(crate) fn render(
         uses_range: effects.uses_range,
         uses_ordered_subsequences: effects.uses_ordered_subsequences,
     };
+    (requirements, libraries)
+}
+
+fn checked_program<'a>(
+    unit: &'a CheckedUnit,
+    view: &Projection,
+) -> Result<(CheckedProgram<'a>, Vec<String>), Diagnostic> {
+    if !unit
+        .includes()
+        .iter()
+        .eq(view.includes.iter().map(|(name, _)| name))
+    {
+        return Err(unsupported("検証済みのヘッダが原文と一致しません"));
+    }
+    if unit.definitions().len() != unit.definition_info().len() {
+        return Err(unsupported("関数本体と行指令情報の個数が一致しません"));
+    }
+    let effects = unit.effects();
     let definitions = unit
         .definitions()
         .iter()
@@ -267,58 +280,105 @@ pub(crate) fn render(
             .collect::<Vec<_>>();
         records.push(record_definition(&record.name, &fields));
     }
+    Ok((program, records))
+}
+
+// Overload previews can produce several slots for one physical region.
+// Check each slot and its operand order against the original projection.
+fn checked_fragments<'a>(
+    unit: &'a CheckedUnit,
+    spans: Option<&ProjectionSpans<'_>>,
+) -> Result<Vec<CheckedFragment<'a>>, Diagnostic> {
+    let Some(spans) = spans else {
+        if !unit.globals().is_empty() || !unit.fragments().is_empty() {
+            return Err(unsupported("未処理のC++断片があります"));
+        }
+        return Ok(Vec::new());
+    };
+    if unit.globals() != spans.globals {
+        return Err(unsupported("グローバル宣言の範囲が一致しません"));
+    }
+    unit.fragments()
+        .iter()
+        .map(|fragment| {
+            let i = spans
+                .regions
+                .binary_search_by_key(&fragment.source.start, |s| s.start)
+                .map_err(|_| unsupported("C++断片の位置が一致しません"))?;
+            let matches_operands = spans.bindings.get(i).is_some_and(|bindings| {
+                fragment
+                    .bindings
+                    .iter()
+                    .map(|b| b.source)
+                    .eq(bindings.iter().copied())
+            });
+            if fragment.source != spans.regions[i] || !matches_operands {
+                return Err(unsupported("C++断片の参照範囲が一致しません"));
+            }
+            Ok(CheckedFragment {
+                line: fragment.site.line,
+                source: fragment.source,
+                bindings: fragment
+                    .bindings
+                    .iter()
+                    .map(|binding| {
+                        let code = &binding.code;
+                        (
+                            binding.source,
+                            match binding.access {
+                                NativeAccess::Writable => CheckedOperand::Writable(code),
+                                NativeAccess::ReadOnly => CheckedOperand::ReadOnly(code),
+                                NativeAccess::Function => CheckedOperand::Function(code),
+                            },
+                        )
+                    })
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
+// A std call inside an interpolated string is visible to sema. Types and
+// native regions may only be visible in the original source. Never infer
+// this dependency from the runtime's own std:: calls.
+fn qualified_headers(source: &str, unit: &CheckedUnit, output: &mut Lowered) {
+    let (standard, acl) = kuma_syntax::standard::qualified_headers(source);
+    output.gnu_standard = standard;
+    output
+        .qualified_acl
+        .extend(acl.into_iter().map(str::to_owned));
+    for callee in unit
+        .expressions()
+        .iter()
+        .filter_map(|e| e.callee.as_deref())
+    {
+        output.gnu_standard |= callee.starts_with("std::");
+        if let Some(header) = callee
+            .strip_prefix("atcoder::")
+            .and_then(kuma_syntax::acl::header)
+        {
+            output.qualified_acl.insert(header.to_owned());
+        }
+    }
+}
+
+pub(crate) fn render(
+    unit: &CheckedUnit,
+    view: &Projection,
+    filename: &str,
+    source: &str,
+    profile: Profile,
+    native: Option<(&ProjectionSpans<'_>, &PreparedNative<'_>)>,
+) -> Result<Lowered, Diagnostic> {
+    let (program, records) = checked_program(unit, view)?;
+    let effects = unit.effects();
+    let (requirements, libraries) = requirements(effects);
     let headers = effects
         .header_features
         .iter()
         .map(header_feature)
         .collect::<Vec<_>>();
-    // Overload previews can produce several slots for one physical region.
-    // Check each slot and its operand order against the original projection.
-    if let Some((spans, _)) = native {
-        if unit.globals() != spans.globals {
-            return Err(unsupported("グローバル宣言の範囲が一致しません"));
-        }
-        for fragment in unit.fragments() {
-            let i = spans
-                .regions
-                .binary_search_by_key(&fragment.source.start, |s| s.start)
-                .map_err(|_| unsupported("C++断片の位置が一致しません"))?;
-            if fragment.source != spans.regions[i]
-                || !fragment
-                    .bindings
-                    .iter()
-                    .map(|b| b.source)
-                    .eq(spans.bindings[i].iter().copied())
-            {
-                return Err(unsupported("C++断片の参照範囲が一致しません"));
-            }
-        }
-    } else if !unit.globals().is_empty() || !unit.fragments().is_empty() {
-        return Err(unsupported("未処理のC++断片があります"));
-    }
-    let fragments = unit
-        .fragments()
-        .iter()
-        .map(|fragment| CheckedFragment {
-            line: fragment.site.line,
-            source: fragment.source,
-            bindings: fragment
-                .bindings
-                .iter()
-                .map(|binding| {
-                    let code = &binding.code;
-                    (
-                        binding.source,
-                        match binding.access {
-                            NativeAccess::Writable => CheckedOperand::Writable(code),
-                            NativeAccess::ReadOnly => CheckedOperand::ReadOnly(code),
-                            NativeAccess::Function => CheckedOperand::Function(code),
-                        },
-                    )
-                })
-                .collect(),
-        })
-        .collect::<Vec<_>>();
+    let fragments = checked_fragments(unit, native.map(|(spans, _)| spans))?;
     let options = CheckedOptions {
         requirements: Some(&requirements),
         libraries,
@@ -338,26 +398,8 @@ pub(crate) fn render(
     };
     let mut output = program
         .emit_with_headers(filename, profile, source, options, &headers)
-        .map_err(|error| unsupported(error.message))?;
-    // A std call inside an interpolated string is visible to sema. Types and
-    // native regions may only be visible in the original source. Never infer
-    // this dependency from the runtime's own std:: calls.
-    let (standard, acl) = kuma_syntax::standard::qualified_headers(source);
-    output.gnu_standard = standard
-        || unit.expressions().iter().any(|expr| {
-            expr.callee
-                .as_deref()
-                .is_some_and(|name| name.starts_with("std::"))
-        });
-    output
-        .qualified_acl
-        .extend(acl.into_iter().map(str::to_owned));
-    output
-        .qualified_acl
-        .extend(unit.expressions().iter().filter_map(|expr| {
-            let name = expr.callee.as_deref()?.strip_prefix("atcoder::")?;
-            kuma_syntax::acl::header(name).map(str::to_owned)
-        }));
+        .map_err(codegen_error)?;
+    qualified_headers(source, unit, &mut output);
     // A retry may change the checked program. Record actual use on this attempt only.
     Ok(output.with_checked_effects(CheckedEffects {
         full_io: effects.full_io,

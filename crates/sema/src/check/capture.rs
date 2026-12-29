@@ -303,6 +303,7 @@ impl<'a> Walker<'a, '_> {
             }
             S::CountedFor {
                 initializers,
+                condition_declaration,
                 test,
                 updates,
                 body,
@@ -310,7 +311,12 @@ impl<'a> Walker<'a, '_> {
                 for init in initializers {
                     self.statement(init);
                 }
-                self.expr(test);
+                if let Some(decl) = condition_declaration {
+                    self.statement(decl);
+                }
+                if let Some(test) = test {
+                    self.expr(test);
+                }
                 self.block(updates);
                 self.block(body);
             }

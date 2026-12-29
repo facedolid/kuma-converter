@@ -55,6 +55,33 @@ impl Type {
         self.is_integer() || matches!(self.name.as_str(), "f64" | "ld")
     }
 
+    // Type spelling alone does not instantiate a container. Check the keys
+    // when constructing storage, including empty and nested initializers.
+    pub(crate) fn check_hash_containers(&self) -> Result<(), Diagnostic> {
+        if self.name.starts_with("unordered_")
+            && let Some(key) = self.args.first()
+        {
+            key.check_hash_key(&self.name)?;
+        }
+        self.args.iter().try_for_each(Self::check_hash_containers)
+    }
+
+    pub(crate) fn check_hash_key(&self, container: &str) -> Result<(), Diagnostic> {
+        if self.is_numeric()
+            || matches!(self.name.as_str(), "char" | "bool" | "string")
+            || self.name == "Point"
+                && self
+                    .args
+                    .first()
+                    .is_some_and(|t| matches!(t.name.as_str(), "i32" | "i64" | "u32" | "u64"))
+        {
+            return Ok(());
+        }
+        Err(Diagnostic::new(format!(
+            "{container} のキー型には数値・文字列・char・bool、または32/64ビット整数のPointを使ってください"
+        )))
+    }
+
     /// The narrower NUMBER category used for ordinary arithmetic in compiler.py.
     pub fn is_number(&self) -> bool {
         matches!(self.name.as_str(), "i32" | "i64" | "f64")
