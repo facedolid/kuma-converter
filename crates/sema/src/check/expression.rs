@@ -2401,7 +2401,26 @@ impl Checker<'_> {
                 ))
             }
             (E::CompareChain(operators), _) => {
-                self.comparison_chain(scope, operators, args, protected)
+                // Without an initializer, stack<T> s can also be a comparison.
+                // Only offer the declaration hint after name resolution fails.
+                self.comparison_chain(scope, operators, args, protected).map_err(|err| {
+                    if err.code == "KUMA_NAME"
+                        && let [("<", open), (">", _)] = operators.as_slice()
+                        && let [head, element, binding] = args
+                        && err.location == Some(head.site)
+                        && head.site.line == open.line
+                        && head.site.end_column == open.column
+                        && let E::Name(kind @ ("stack" | "queue")) = head.kind
+                        && let E::Name(ty) = element.kind
+                        && let E::Name(var) = binding.kind
+                        && parse_type(&format!("{kind}<{ty}>")).is_ok()
+                    {
+                        return err.with_hint(format!(
+                            "空のコンテナを宣言するには {kind}<{ty}> {var}{{}} のように初期化してください。"
+                        ));
+                    }
+                    err
+                })
             }
             (E::Unsupported(what), _) => Err(unsupported(what)),
             _ => Err(unsupported("expression shape")),

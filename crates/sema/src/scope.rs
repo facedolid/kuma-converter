@@ -256,6 +256,17 @@ impl Scope {
         .then_some(s)
     }
 
+    // X and O are ordinary Kuma identifiers. Never infer a header constant
+    // when a local name or a capture is missing.
+    fn legacy_char_hint(&self, name: &str) -> Option<String> {
+        (self.pure_v2 && matches!(name, "X" | "O")).then(|| {
+            format!(
+                "変数なら先に宣言してください。旧 ac.hpp の定数 {name} を指す場合は '{}' と書けます。",
+                name.to_ascii_lowercase()
+            )
+        })
+    }
+
     pub fn lookup(&self, name: &str) -> Result<&Symbol, Diagnostic> {
         self.find(name).ok_or_else(|| {
             let target = Matches::new(name);
@@ -267,8 +278,10 @@ impl Scope {
                 .max_by(|(a, left), (b, right)| a.total_cmp(b).then(left.cmp(right)));
             let hint = match candidate {
                 Some((_, key)) => format!("{key} の書き間違いではありませんか。"),
-                None => "使う前に名前を宣言してください。アロー関数の捕捉名も定義時に確定します。"
-                    .to_owned(),
+                None => self.legacy_char_hint(name).unwrap_or_else(|| {
+                    "使う前に名前を宣言してください。アロー関数の捕捉名も定義時に確定します。"
+                        .to_owned()
+                }),
             };
             name_error(format!("未宣言の名前です: {name}")).with_hint(hint)
         })
@@ -303,9 +316,11 @@ impl Scope {
         {
             return Ok(None);
         }
-        Err(Diagnostic::new(format!(
+        let mut error = Diagnostic::new(format!(
             "定義位置から参照できない名前です: {name}。後方参照・再帰は未対応です"
-        )))
+        ));
+        error.hint = self.legacy_char_hint(name);
+        Err(error)
     }
 
     pub fn v2_constant(&self, name: &str) -> Option<Constant> {

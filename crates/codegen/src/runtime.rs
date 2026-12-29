@@ -11,7 +11,7 @@ mod refactor;
 mod sequence;
 mod stock;
 
-use crate::declarations::declarations;
+use crate::declarations::{declarations, declarations_matching};
 use crate::lex::{code_mask, non_code};
 use crate::providers::{Headers, ENTRY};
 use crate::select::Names;
@@ -199,7 +199,14 @@ fn checked_helpers(headers: &Headers, needed: &mut Names) -> Result<Option<Strin
     let Some(header) = headers.get(ENTRY) else {
         return Ok(None);
     };
-    let mut units = declarations(header, false)?;
+    // A helper may need other checked helpers, even when the original source
+    // never mentions them. Retain the full set of possible dependencies.
+    let candidates: Names = CHECKED
+        .split_ascii_whitespace()
+        .chain(refactor::DIRECT_CHECKED.split_ascii_whitespace())
+        .map(str::to_owned)
+        .collect();
+    let mut units = declarations_matching(header, false, &|names| !names.is_disjoint(&candidates))?;
     units.retain_mut(refactor::checked_unit);
     loop {
         let before = needed.len();

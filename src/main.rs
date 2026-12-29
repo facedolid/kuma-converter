@@ -156,7 +156,8 @@ fn fixed_input(
     text: &str,
     providers: &Providers,
 ) -> Result<(kuma_syntax::Projection, Vec<kuma_syntax::Node>)> {
-    let reject = || error("固定版ではKuma v2の式、文と明示したC++断片を使ってください");
+    const EXPECTED: &str = "固定版ではKuma v2の式、文と明示したC++断片を使ってください";
+    let reject = || error(EXPECTED);
     if !name.ends_with(".kuma")
         || name.contains(['/', '\\'])
         || name.chars().any(char::is_control)
@@ -170,7 +171,9 @@ fn fixed_input(
     let SourceUnit::Kuma { view, nodes } =
         parse_v2(text, name).map_err(|e| source_error(e.into()))?
     else {
-        return Err(reject());
+        return Err(error(format!(
+            "{EXPECTED}\n  固定版では main を自動生成します。C++の main 定義を外し、Kumaの文は行頭から、C++の文は cpp {{ ... }} の中に書いてください。"
+        )));
     };
     if !view.globals.is_empty() || !view.user_macros.is_empty() || !view.bindings.is_empty() {
         return Err(reject());

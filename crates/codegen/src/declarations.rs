@@ -334,6 +334,16 @@ fn range_wrapper(line: &str) -> Option<&str> {
 }
 
 pub(crate) fn declarations(body: &str, optional_macros: bool) -> Result<Vec<Unit>, String> {
+    declarations_matching(body, optional_macros, &|_| true)
+}
+
+/// Keep checking every declaration boundary. Only copy text and index uses
+/// for names the caller can select, including every overload of those names.
+pub(crate) fn declarations_matching(
+    body: &str,
+    optional_macros: bool,
+    keep: &dyn Fn(&BTreeSet<String>) -> bool,
+) -> Result<Vec<Unit>, String> {
     let mask = code_mask(body);
     let original: Vec<_> = body.lines().collect();
     let lines: Vec<_> = mask.lines().collect();
@@ -379,16 +389,21 @@ pub(crate) fn declarations(body: &str, optional_macros: bool) -> Result<Vec<Unit
             declaration = true;
         }
 
+        let masked = lines[start..i].join("\n");
+        if declaration {
+            names = defined_names(&masked);
+        }
+        // The native print overload may still be indexed as ::print below.
+        let defer = optional_macros && names.contains("print");
+        if !defer && !keep(&names) {
+            continue;
+        }
         let mut text = String::new();
         for src in &original[start..i] {
             if !src.trim().is_empty() && !src.trim_start().starts_with("//") {
                 text.push_str(src);
                 text.push('\n');
             }
-        }
-        let masked = lines[start..i].join("\n");
-        if declaration {
-            names = defined_names(&masked);
         }
         let mut uses = identifiers(&masked);
         if optional_macros && !line.starts_with('#') && uses.contains("print") {
@@ -408,7 +423,9 @@ pub(crate) fn declarations(body: &str, optional_macros: bool) -> Result<Vec<Unit
                 }
             }
         }
-        units.push(Unit { names, uses, text });
+        if !defer || keep(&names) {
+            units.push(Unit { names, uses, text });
+        }
     }
     Ok(units)
 }

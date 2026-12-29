@@ -633,6 +633,11 @@ impl Checker<'_> {
             {
                 (key, key)
             }
+            ("vec" | "deque" | "list", [_]) if name == "insert" => {
+                return Err(unsupported(&format!("{}.{name}", receiver.ty)).with_hint(
+                    "1要素の挿入は a.insert_at(i, 値) と書きます。i は0始まりの添字です。C++のイテレータを使う場合は cpp { ... } の中で同じ列の位置を指定してください。",
+                ));
+            }
             _ => return Err(unsupported(&format!("{}.{name}", receiver.ty))),
         };
         let mut guarded = protected.clone();
