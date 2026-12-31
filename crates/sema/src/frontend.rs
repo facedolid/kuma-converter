@@ -31,27 +31,71 @@ impl From<KumaError> for Diagnostic {
 /// occurrence, never a spelling found somewhere else in the document.
 pub fn check_mobile_source(source: &str) -> Result<(), Box<KumaError>> {
     let sites = std::cell::OnceCell::new();
+    let mut earlier = None;
     kuma_syntax::mobile::check_with_bindings(source, |token| {
-        let resolved = sites.get_or_init(|| {
+        let (resolved, diagnostic) = sites.get_or_init(|| {
             let options = Options {
                 filename: "Play.kuma",
                 compact_names: false,
                 optimize: true,
             };
-            let report = inspect_source(source, options, false).ok().flatten();
-            report
+            let (occurrences, diagnostic) = inspect_source(source, options, false)
+                .ok()
+                .flatten()
+                .map(|r| (r.occurrences, r.error))
+                .unwrap_or_default();
+            let resolved = occurrences
                 .into_iter()
-                .flat_map(|r| r.occurrences)
                 .map(|item| (item.site.line, item.site.column, item.site.end_column))
-                .collect::<std::collections::BTreeSet<_>>()
+                .collect::<std::collections::BTreeSet<_>>();
+            (resolved, diagnostic)
         });
-        resolved.contains(&(
-            token.line,
-            token.column,
-            token.column + token.text.chars().count(),
-        ))
+        let known = |t: &kuma_syntax::Token| {
+            resolved.contains(&(t.line, t.column, t.column + t.text.chars().count()))
+        };
+        let found = known(token);
+        if !found {
+            // Inspection stops at the first invalid write. A later stream use
+            // may lack its site. This only selects the diagnostic on rejection.
+            earlier = diagnostic
+                .as_ref()
+                .and_then(|d| prior_borrow(source, d, token, known));
+        }
+        found
     })
-    .map_err(Box::new)
+    .map_err(|error| Box::new(earlier.unwrap_or(error)))
+}
+
+fn prior_borrow(
+    source: &str,
+    issue: &Diagnostic,
+    missing: &kuma_syntax::Token,
+    known: impl Fn(&kuma_syntax::Token) -> bool,
+) -> Option<KumaError> {
+    let at = issue.location?;
+    if issue.code != "KUMA_BORROW" || (at.line, at.column) >= (missing.line, missing.column) {
+        return None;
+    }
+    // Only prefer an earlier error for a previously observed name. Keep
+    // the Mobile diagnostic for unknown names, calls and inexact spans.
+    let tokens = kuma_syntax::lex(source, true).ok()?;
+    let i = tokens.iter().position(|t| t == missing)?;
+    if tokens.get(i + 1)?.text == "("
+        || !tokens[..i]
+            .iter()
+            .any(|t| t.text == missing.text && known(t))
+    {
+        return None;
+    }
+    let token = tokens
+        .into_iter()
+        .find(|t| (t.line, t.column, t.end_column()) == (at.line, at.column, at.end_column))?;
+    Some(KumaError {
+        code: issue.code,
+        message: issue.message.clone(),
+        hint: issue.hint.clone(),
+        token: Some(token),
+    })
 }
 
 /// Check the unprojected Kuma subset. The adapter validates node shape and
