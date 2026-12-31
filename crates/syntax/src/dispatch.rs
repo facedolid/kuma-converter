@@ -597,17 +597,22 @@ pub fn parse_v2(source: &str, filename: &str) -> Result<SourceUnit, KumaError> {
 /// freeze quoted includes between project() and this step, before syntax
 /// diagnostics. Only explicit standard headers affect the pure grammar.
 pub fn parse_projected(view: &Projection) -> Result<Vec<Node>, KumaError> {
-    projected_parser(view, true)?.program()
+    projected_parser(view)?.program()
 }
 
 /// Keep the compiler, editor prefix parser and Mobile on one token stream.
-/// Only desktop accepts the C++ statements that require the host compiler.
-pub(crate) fn projected_parser(
+pub(crate) fn projected_parser(view: &Projection) -> Result<crate::Parser, KumaError> {
+    inspected_parser(view, |_, _| Ok(()))
+}
+
+/// Admission observes the original input and the exact C++ spans selected by
+/// the shared frontend. It cannot change the tokens fed to the parser.
+pub(crate) fn inspected_parser(
     view: &Projection,
-    desktop: bool,
+    inspect: impl FnOnce(&[Token], &crate::cpp23::Fragments) -> Result<(), KumaError>,
 ) -> Result<crate::Parser, KumaError> {
     let mode = source_mode(&view.kuma, Mode::Auto);
-    let (tokens, ranges) = crate::lexer::lex_ranges(&view.kuma, true, desktop)?;
+    let (tokens, ranges) = crate::lexer::lex_ranges(&view.kuma, true, true)?;
     if mode != Mode::Auto || uses_cpp_line_numbers(&view.kuma) {
         return Err(boundary_error(&tokens));
     }
@@ -616,22 +621,7 @@ pub(crate) fn projected_parser(
         ..ParseOptions::v2()
     };
     if let Some((filtered, fragments)) = crate::cpp23::collect(&view.kuma, &tokens, ranges)? {
-        if !desktop {
-            if let Some(t) = filtered.iter().find(|t| t.kind == "KUMA_MAIN") {
-                return Err(crate::mobile::error(
-                    t.line,
-                    t.column,
-                    "Mobile では main の定義を外してください",
-                ));
-            }
-            if let Some((&(line, column), _)) = fragments.first_key_value() {
-                return Err(crate::mobile::error(
-                    line,
-                    column,
-                    "省略記法は使えません。cpp { ... } で範囲を指定してください",
-                ));
-            }
-        }
+        inspect(&tokens, &fragments)?;
         if cpp_tokens(&filtered, false, true) {
             return Err(boundary_error(&filtered));
         }
@@ -639,6 +629,7 @@ pub(crate) fn projected_parser(
             &view.kuma, options, filtered, fragments,
         ));
     }
+    inspect(&tokens, &Default::default())?;
     if cpp_tokens(&tokens, false, true) {
         return Err(boundary_error(&tokens));
     }

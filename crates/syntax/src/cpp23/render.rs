@@ -1364,6 +1364,7 @@ impl Scan<'_> {
             None
         };
         Ok(Fragment {
+            source_tokens: start..end,
             binding_type,
             allocation: allocation.map(|(_, op)| op),
             scalar_bounds,

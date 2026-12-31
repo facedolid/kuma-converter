@@ -26,6 +26,34 @@ impl From<KumaError> for Diagnostic {
     }
 }
 
+/// Mobile applies a capability check to the same unedited program used by
+/// the converter. A name crossing a C++ boundary needs its own resolved
+/// occurrence, never a spelling found somewhere else in the document.
+pub fn check_mobile_source(source: &str) -> Result<(), Box<KumaError>> {
+    let sites = std::cell::OnceCell::new();
+    kuma_syntax::mobile::check_with_bindings(source, |token| {
+        let resolved = sites.get_or_init(|| {
+            let options = Options {
+                filename: "Play.kuma",
+                compact_names: false,
+                optimize: true,
+            };
+            let report = inspect_source(source, options, false).ok().flatten();
+            report
+                .into_iter()
+                .flat_map(|r| r.occurrences)
+                .map(|item| (item.site.line, item.site.column, item.site.end_column))
+                .collect::<std::collections::BTreeSet<_>>()
+        });
+        resolved.contains(&(
+            token.line,
+            token.column,
+            token.column + token.text.chars().count(),
+        ))
+    })
+    .map_err(Box::new)
+}
+
 /// Check the unprojected Kuma subset. The adapter validates node shape and
 /// preserves spellings until the checker requests them.
 pub fn analyze_nodes(nodes: &[Node], options: Options<'_>) -> Result<CheckedUnit, Diagnostic> {

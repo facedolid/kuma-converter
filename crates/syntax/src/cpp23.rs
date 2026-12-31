@@ -64,6 +64,9 @@ pub struct ScalarBound {
 /// in the AST even when the C++ statement occupies several physical lines.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fragment {
+    // Indices in the original lexer stream, before lowering adds defaults,
+    // separates checked operands, or replaces the fragment by one token.
+    pub(crate) source_tokens: std::ops::Range<usize>,
     form: Form,
     allocation: Option<Allocation>,
     // An embedded declaration can have its own constant-bound assertion.

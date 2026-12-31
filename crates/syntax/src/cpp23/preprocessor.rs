@@ -223,6 +223,7 @@ impl Scan<'_> {
         Ok((
             end,
             Fragment {
+                source_tokens: start..end,
                 form: Form::Definition,
                 allocation: None,
                 scalar_bounds: Default::default(),

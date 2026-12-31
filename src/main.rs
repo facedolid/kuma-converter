@@ -34,74 +34,6 @@ fn reference(repository: &str, revision: &str) -> Result<String> {
     ))
 }
 
-// Desktop only. The Mobile worker still calls render() on a separately
-// checked Kuma program. A C++ file never falls back from a failed Kuma
-// parse, and no runtime, using-directive or generated main is injected.
-fn native_archive(
-    name: &str,
-    text: &str,
-    refs: &References,
-    providers: &Providers,
-) -> Result<String> {
-    if !name.ends_with(".kuma")
-        || name.contains(['/', '\\'])
-        || name.chars().any(char::is_control)
-        || text.contains('\0')
-        || text.len() > LIMIT
-    {
-        return Err(error(
-            "保存した .kuma ファイルとサイズ上限を確認してください",
-        ));
-    }
-    let source = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let edits =
-        kuma_syntax::cpp23::desktop_archive_edits(source).map_err(|e| source_error(e.into()))?;
-    let mut cpp = format!(
-        "// Library: {}\n// Converter: {}\n// AtCoder Library: {}\n{}#line 1\n",
-        refs.headers,
-        refs.converter,
-        refs.acl,
-        original_source_comment(text, name)
-    );
-    let archive = cpp.len();
-    let mut cursor = 0;
-    for (span, edit) in edits {
-        use kuma_syntax::cpp23::ArchiveEdit;
-        cpp.push_str(&source[cursor..span.start]);
-        cursor = span.end;
-        let (key, after) = match edit {
-            ArchiveEdit::Identifier(joined) => {
-                cpp.push_str(&joined);
-                continue;
-            }
-            ArchiveEdit::Acl { key, after } => (key, after),
-        };
-        if !providers.acl().contains_key(&key) {
-            return Err(error(format!("固定ACLにないヘッダです atcoder/{key}")));
-        }
-        let include = format!("#include <atcoder/{key}>\n");
-        let expanded =
-            kuma_codegen::inline::inline(&include, &Default::default(), providers.acl(), "", false)
-                .map_err(error)?;
-        cpp.push_str(&expanded.text);
-        cpp.push_str(&format!("\n#line {after}"));
-        if cpp.len() > LIMIT {
-            return Err(error("原文と出典を含むC++が524288バイトを超えています"));
-        }
-    }
-    cpp.push_str(&source[cursor..]);
-    if cpp.len() > LIMIT {
-        return Err(error("原文と出典を含むC++が524288バイトを超えています"));
-    }
-    // Both archive profiles pass the same installed numeric-marker check.
-    // The source comment retains the spelling of the original directive.
-    let normalized = normalize_directives(&cpp[archive..], false);
-    pair::verify_expansion(&normalized, providers.headers()).map_err(error)?;
-    cpp.truncate(archive);
-    cpp.push_str(&normalized);
-    Ok(cpp)
-}
-
 fn run() -> Result<()> {
     let mut args: Vec<_> = env::args_os().skip(1).collect();
     // Validation only. This command cannot emit, compile or authorize a frame.
@@ -113,7 +45,7 @@ fn run() -> Result<()> {
             .take(kuma_syntax::mobile::MAX_SOURCE as u64 + 1)
             .read_to_string(&mut source)
             .map_err(|e| error(e.to_string()))?;
-        kuma_syntax::mobile::check_source(&source).map_err(|e| error(e.to_string()))?;
+        kuma_sema::frontend::check_mobile_source(&source).map_err(|e| error(e.to_string()))?;
         return std::io::stdout()
             .lock()
             .write_all(b"kuma-mobile-source-v1\n")
@@ -140,11 +72,7 @@ fn run() -> Result<()> {
     };
     let text = fs::read_to_string(source).map_err(|e| error(e.to_string()))?;
     let providers = Providers::load(Path::new(include), Path::new(acl)).map_err(error)?;
-    let cpp = if kuma_syntax::native_unit(&text, name) {
-        native_archive(name, &text, &refs, &providers)?
-    } else {
-        render(name, &text, local, &refs, &providers)?
-    };
+    let cpp = render_fixed(name, &text, local, &refs, &providers)?;
     std::io::stdout()
         .lock()
         .write_all(cpp.as_bytes())
@@ -215,6 +143,88 @@ fn render(
         }
     }
     Err(error("原文と出典を含むC++が524288バイトを超えています"))
+}
+
+// The approved Mobile job and the public converter share the same choice.
+// No fallback to native C++ after a failed Kuma parse. An archive receives
+// no generated main, runtime or implicit namespace.
+fn render_fixed(
+    name: &str,
+    text: &str,
+    local: bool,
+    refs: &References,
+    providers: &Providers,
+) -> Result<String> {
+    if kuma_syntax::native_unit(text, name) {
+        native_archive(name, text, refs, providers)
+    } else {
+        render(name, text, local, refs, providers)
+    }
+}
+
+fn native_archive(
+    name: &str,
+    text: &str,
+    refs: &References,
+    providers: &Providers,
+) -> Result<String> {
+    if !name.ends_with(".kuma")
+        || name.contains(['/', '\\'])
+        || name.chars().any(char::is_control)
+        || text.contains('\0')
+        || text.len() > LIMIT
+    {
+        return Err(error(
+            "保存した .kuma ファイルとサイズ上限を確認してください",
+        ));
+    }
+    let source = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let edits =
+        kuma_syntax::cpp23::desktop_archive_edits(source).map_err(|e| source_error(e.into()))?;
+    let mut cpp = format!(
+        "// Library: {}\n// Converter: {}\n// AtCoder Library: {}\n{}#line 1\n",
+        refs.headers,
+        refs.converter,
+        refs.acl,
+        original_source_comment(text, name)
+    );
+    let archive = cpp.len();
+    let mut cursor = 0;
+    for (span, edit) in edits {
+        use kuma_syntax::cpp23::ArchiveEdit;
+        cpp.push_str(&source[cursor..span.start]);
+        cursor = span.end;
+        let (key, after) = match edit {
+            ArchiveEdit::Identifier(joined) => {
+                cpp.push_str(&joined);
+                continue;
+            }
+            ArchiveEdit::Acl { key, after } => (key, after),
+        };
+        if !providers.acl().contains_key(&key) {
+            return Err(error(format!("固定ACLにないヘッダです atcoder/{key}")));
+        }
+        let include = format!("#include <atcoder/{key}>\n");
+        let expanded =
+            kuma_codegen::inline::inline(&include, &Default::default(), providers.acl(), "", false)
+                .map_err(error)?;
+        cpp.push_str(&expanded.text);
+        cpp.push_str(&format!("\n#line {after}"));
+        if cpp.len() > LIMIT {
+            return Err(error("原文と出典を含むC++が524288バイトを超えています"));
+        }
+    }
+    cpp.push_str(&source[cursor..]);
+    if cpp.len() > LIMIT {
+        return Err(error("原文と出典を含むC++が524288バイトを超えています"));
+    }
+    // Both archive profiles pass the same installed numeric-marker check.
+    // The source comment retains the spelling of the original directive.
+    let normalized = normalize_directives(&cpp[archive..], false);
+    pair::verify_expansion(&normalized, providers.headers()).map_err(error)?;
+    cpp.truncate(archive);
+    cpp.push_str(&normalized);
+    Ok(cpp)
 }
 
 fn source_error(e: kuma_sema::Diagnostic) -> (u8, String) {

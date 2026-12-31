@@ -42,7 +42,7 @@ pub struct EditorPrefix {
 /// An incomplete top-level statement is never appended, even if parts of
 /// its body parsed. The compiler's layout hint does not apply to this path.
 pub fn parse_editor_prefix(view: &Projection) -> Result<EditorPrefix, KumaError> {
-    let mut parser = crate::dispatch::projected_parser(view, true).map_err(|error| {
+    let mut parser = crate::dispatch::projected_parser(view).map_err(|error| {
         if error.code == "KUMA_V2_CPP" {
             KumaError {
                 code: "KUMA_V2_PURE",
