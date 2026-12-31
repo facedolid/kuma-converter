@@ -292,6 +292,12 @@ impl Checker<'_> {
         let mut guard = protected.clone();
         if !length {
             let [item] = source.ty.args.as_slice() else {
+                if matches!(node.kind, E::DirectInit { .. }) && source.ty.loop_element().is_err() {
+                    return Err(Diagnostic::new(
+                        "segment_tree には要素数、初期値の配列、または同じ型の木を指定してください",
+                    )
+                    .at(node.args[0].site));
+                }
                 return Err(unsupported("segment_tree collection"));
             };
             if source.ty.name != "vec" || element.as_ref().is_some_and(|ty| ty != item) {

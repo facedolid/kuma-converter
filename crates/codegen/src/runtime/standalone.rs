@@ -37,7 +37,12 @@ fn requested_helpers(
         .filter(|name| {
             !matches!(
                 *name,
-                "std" | "kuma_rt" | "debug" | "atcoder" | "kuma_gen_checked_iterator"
+                "std"
+                    | "kuma_rt"
+                    | "debug"
+                    | "atcoder"
+                    | "kuma_gen_checked_iterator"
+                    | "kuma_gen_print_arg"
             )
         })
         .map(str::to_owned)

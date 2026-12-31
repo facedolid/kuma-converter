@@ -1,20 +1,48 @@
 //! Source selection and syntax diagnostics at the Kuma v2 converter boundary.
 //! Header loading, native compiler invocation and semantic checks are external.
-use crate::mask::{is_alnum, is_space};
+use crate::mask::is_alnum;
 use crate::native_bodies::has_native_main;
 use crate::{
-    code_mask, lex, parse, project, source_mode, uses_cpp_line_numbers, KumaError, Mode, Node,
-    ParseOptions, Projection, Token,
+    code_mask, project, source_mode, uses_cpp_line_numbers, KumaError, Mode, Node, ParseOptions,
+    Projection, Token,
 };
 use std::path::Path;
 
 fn has_cpp_region(mask: &str) -> bool {
     let mut checked_to = 0;
+    let mut cpp_type = false;
     for (at, _) in mask.match_indices("cpp") {
         if mask[..at].ends_with(|c| c == '_' || is_alnum(c)) {
             continue;
         }
+        // A qualified name, tag or namespace named cpp is not an island.
+        let before = mask[..at].trim_end_matches([' ', '\t']);
+        let previous = before
+            .rsplit(|c: char| c != '_' && !is_alnum(c))
+            .next()
+            .unwrap_or_default();
         let rest = &mask[at + 3..];
+        if rest.starts_with(|c| c == '_' || is_alnum(c)) {
+            continue;
+        }
+        if matches!(previous, "struct" | "class" | "enum" | "union")
+            || previous == "using" && rest.trim_start().starts_with('=')
+        {
+            cpp_type = true;
+            continue;
+        }
+        // A declared type or a list-initialized variable named cpp is not
+        // a language switch. An explicit @ binding still selects Kuma.
+        let named_object = rest.trim_start().starts_with('{')
+            && (before.ends_with('>')
+                || !previous.is_empty()
+                    && !matches!(
+                        previous,
+                        "return" | "co_return" | "co_yield" | "throw" | "case"
+                    ));
+        if before.ends_with("::") || previous == "namespace" || cpp_type || named_object {
+            continue;
+        }
         let stripped = rest.trim_start_matches([' ', '\t']);
         if stripped.starts_with('{')
             || rest.len() != stripped.len()
@@ -45,81 +73,370 @@ fn has_cpp_region(mask: &str) -> bool {
     }
     false
 }
-fn after_space(input: &str) -> Option<&str> {
-    let trimmed = input.trim_start_matches(is_space);
-    (trimmed.len() != input.len()).then_some(trimmed)
-}
-fn main_arguments(input: &str) -> Option<&str> {
-    let s = input.trim_start_matches([' ', '\t']);
-    let after = if let Some(signed) = s.strip_prefix("signed") {
-        let s = after_space(signed)?;
-        if let Some(int) = s.strip_prefix("int") {
-            after_space(int)?
-        } else {
-            s
-        }
-    } else {
-        after_space(s.strip_prefix("int").or_else(|| s.strip_prefix("auto"))?)?
+// Inspect only the declarator immediately preceding a file-scope opening
+// brace. A prototype, a member called main, and a call in a function body
+// are not evidence that the file provides the program entry point.
+fn main_header(
+    decl: &str,
+    aliases: &std::collections::BTreeSet<String>,
+    entries: &std::collections::BTreeSet<&str>,
+) -> bool {
+    if entries.is_empty() && !decl.contains("main") {
+        return false;
+    }
+    let Ok(tokens) = crate::lex_native(decl) else {
+        return false;
     };
-    after
-        .strip_prefix("main")?
-        .trim_start_matches(is_space)
-        .strip_prefix('(')
-}
-
-fn has_main(mask: &str) -> bool {
-    let starts = std::iter::once(0).chain(mask.match_indices('\n').map(|(i, _)| i + 1));
-    let mut checked_to = 0;
-    for start in starts {
-        if start < checked_to {
-            continue;
-        }
-        let Some(args) = main_arguments(&mask[start..]) else {
-            continue;
-        };
-        // The reference allows newlines and unbalanced parentheses here.
-        // Nested prefixes before the next delimiter have the same last ')'
-        // and trailing return type, or have no closing parenthesis at all.
-        let Some(brace) = args.find([';', '{', '}']) else {
+    let words: Vec<_> = tokens
+        .iter()
+        .filter(|t| !matches!(t.kind.as_str(), "NEWLINE" | "EOF"))
+        .map(|t| t.text.as_str())
+        .collect();
+    let Some(index) = words
+        .iter()
+        .position(|&word| word == "main" || entries.contains(word))
+    else {
+        return false;
+    };
+    let mut ty = index;
+    while ty > 0 && words[ty - 1] == "(" {
+        ty -= 1;
+    }
+    // decltype(expr) can denote int. Its type belongs to the compiler.
+    let decltype = ty > 2
+        && words[ty - 1] == ")"
+        && words[..ty]
+            .windows(2)
+            .any(|pair| pair == ["decltype", "("] || pair == ["__typeof__", "("]);
+    let qualified = (ty >= 3 && words[ty - 2] == "::")
+        || (ty >= 2 && matches!(words[ty - 1], ">" | ">>") && words[..ty].contains(&"<"));
+    if ty == 0
+        || !(decltype
+            || qualified
+            || matches!(words[ty - 1], "int" | "signed" | "auto" | "int32_t")
+            || aliases.contains(words[ty - 1]))
+    {
+        return false;
+    }
+    let mut arg = index + 1;
+    for _ in ty..index {
+        if words.get(arg) != Some(&")") {
             return false;
-        };
-        checked_to = mask.len() - args.len() + brace;
-        if args.as_bytes()[brace] != b'{' {
-            continue;
         }
-        let Some((_, suffix)) = args[..brace].rsplit_once(')') else {
-            continue;
-        };
-        let suffix = suffix.trim_matches(is_space);
-        if suffix.is_empty()
-            || suffix
-                .strip_prefix("->")
-                .is_some_and(|s| s.trim_start_matches(is_space) == "int")
-        {
-            return true;
+        arg += 1;
+    }
+    if words.get(arg) != Some(&"(") {
+        return false;
+    }
+    let mut depth = 0;
+    for (i, &word) in words.iter().enumerate().skip(arg) {
+        match word {
+            "(" => depth += 1,
+            ")" => {
+                depth -= 1;
+                if depth == 0 {
+                    return matches!(
+                        words.get(i + 1).copied(),
+                        None | Some("noexcept" | "throw" | "try" | "->" | "[" | "__attribute__")
+                    );
+                }
+            }
+            _ => {}
         }
     }
     false
 }
 
-/// A .cpp input is always native. A C++ main in a .kuma document must not
-/// take precedence over explicit Kuma declarations or C++ islands.
-pub fn native_unit(source: &str, filename: &str) -> bool {
-    if Path::new(filename)
-        .extension()
-        .is_some_and(|ext| ext == "cpp")
-        || source_mode(source, Mode::Auto) == Mode::Cpp
+// Do not preprocess the source. Ignore directive lines in the probe so
+// braces and a main-like token in a macro do not select a native program.
+// The compiler still receives every original byte, including directives.
+fn native_declarations(mask: &str) -> bool {
+    let mut decl = String::new();
+    let mut aliases = std::collections::BTreeSet::new();
+    let mut depth = 0usize;
+    let mut entries = std::collections::BTreeSet::new();
+    let mut conditions = 0usize;
+    let mut group_braces = 0usize;
+    let mut group = 0usize;
+    for line in mask.split_inclusive(['\n', '\r']) {
+        // Recognize only an unconditional, single-token alias used at a
+        // real function definition. A macro body never counts as a definition.
+        if let Some(directive) = line.trim_start().strip_prefix('#') {
+            let mut fields = directive.split_whitespace();
+            match fields.next() {
+                Some("if" | "ifdef" | "ifndef") => conditions += 1,
+                Some("endif") => conditions = conditions.saturating_sub(1),
+                Some(key @ ("define" | "undef")) => {
+                    if let Some(name) = fields.next() {
+                        let ident = name.split('(').next().unwrap_or(name);
+                        entries.remove(ident);
+                        aliases.remove(ident);
+                        if key == "define" && conditions == 0 && !name.contains('(') {
+                            match (fields.next(), fields.next()) {
+                                (Some("main"), None) => {
+                                    entries.insert(name);
+                                }
+                                (Some("int" | "signed"), None) => {
+                                    aliases.insert(name.to_owned());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            decl.push('\n');
+            continue;
+        }
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            // Digraph braces are punctuation too. Braces inside a decltype,
+            // attribute or noexcept operand do not begin a function definition.
+            let c = match (c, chars.peek()) {
+                ('<', Some('%')) => {
+                    chars.next();
+                    '{'
+                }
+                ('%', Some('>')) => {
+                    chars.next();
+                    '}'
+                }
+                _ => c,
+            };
+            if depth == 0 {
+                match c {
+                    '(' | '[' => group += 1,
+                    ')' | ']' => group = group.saturating_sub(1),
+                    '{' if group > 0 => group_braces += 1,
+                    '}' if group > 0 => group_braces = group_braces.saturating_sub(1),
+                    // An incomplete header in an editor must not hide
+                    // the following declaration. Preserve lambda bodies.
+                    ';' if group_braces == 0 => group = 0,
+                    _ => {}
+                }
+                if group > 0 {
+                    decl.push(c);
+                    continue;
+                }
+            }
+            match c {
+                '{' => {
+                    if depth == 0 && main_header(&decl, &aliases, &entries) {
+                        return true;
+                    }
+                    // code_mask removed the string in extern "C" { ... }.
+                    if depth > 0 || decl.trim() != "extern" {
+                        depth += 1;
+                    }
+                    decl.clear();
+                }
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    decl.clear();
+                }
+                _ if depth != 0 => {}
+                ';' => {
+                    // Module interface units do not have a main. Plain
+                    // 'import' alone may precede an implicit main.
+                    let s = decl.trim();
+                    let mut words = s.split_whitespace().peekable();
+                    if words.peek() == Some(&"export") {
+                        words.next();
+                    }
+                    if words.next() == Some("module")
+                        && words.next().is_some_and(|name| {
+                            name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                        })
+                    {
+                        return true;
+                    }
+                    if let Some((before, after)) = s.split_once('=') {
+                        let mut names = before.split_whitespace();
+                        // The compiler checks the alias's actual type. In
+                        // particular, an alias chain need not spell int here.
+                        if names.next() == Some("using")
+                            && names.clone().count() == 1
+                            && !after.trim().is_empty()
+                        {
+                            aliases.insert(names.next().unwrap().to_owned());
+                        }
+                    } else if let Some((ty, name)) = s.rsplit_once(char::is_whitespace) {
+                        if ty.split_whitespace().next() == Some("typedef") {
+                            aliases.insert(name.to_owned());
+                        }
+                    }
+                    decl.clear();
+                }
+                _ => decl.push(c),
+            }
+        }
+    }
+    false
+}
+
+// This is a classification probe only. Never pass the mask to the compiler.
+fn without_directives(mask: String) -> String {
+    if !mask.contains('#') {
+        return mask;
+    }
+    let mut continued = false;
+    let mut result = String::with_capacity(mask.len());
+    for line in mask.lines() {
+        if continued || line.trim_start().starts_with('#') {
+            continued = line.trim_end().ends_with('\\');
+        } else {
+            result.push_str(line);
+        }
+        result.push('\n');
+    }
+    result
+}
+
+/// Same header in the source-selection probe and in the Kuma parser.
+/// A single-line body or a signature with arguments belongs to C++.
+pub(crate) fn mixed_main_open(tokens: &[Token], i: usize) -> Option<usize> {
+    let word = |i: usize| tokens.get(i).map(|t| t.text.as_str()).unwrap_or("");
+    if tokens.get(i)?.column != 1 || word(i) != "int" || word(i + 1) != "main" || word(i + 2) != "("
     {
+        return None;
+    }
+    let close = i + 3 + usize::from(word(i + 3) == "void");
+    if word(close) != ")" {
+        return None;
+    }
+    let mut open = close + 1;
+    while word(open) == "\n" {
+        open += 1;
+    }
+    (word(open) == "{" && word(open + 1) == "\n").then_some(open)
+}
+
+/// Recognize a few unambiguous Kuma statements in an otherwise C++-shaped
+/// entry point. In particular, `print(x);` might call an ordinary C++ function.
+/// Do not decide based on the success or failure of a C++ compilation.
+fn has_kuma_main_body(source: &str) -> bool {
+    if !source.contains('\n') {
+        return false;
+    }
+    let Ok(tokens) = crate::lex_native(source) else {
+        return false;
+    };
+    // A macro may supply a missing delimiter, a body or an entire statement.
+    // Only an unambiguous Kuma range can override a simple define prefix.
+    // Never inspect a disabled preprocessor branch as an active statement.
+    let mut macros = false;
+    for t in &tokens {
+        if t.kind == "CPP_DIRECTIVE" && crate::cpp_include_operand(&t.text).is_none() {
+            if !crate::cpp23::preprocessor::simple_define(&t.text) {
+                return false;
+            }
+            macros = true;
+        }
+    }
+    let Some(open) = tokens
+        .iter()
+        .enumerate()
+        .find_map(|(i, _)| mixed_main_open(&tokens, i))
+    else {
+        return false;
+    };
+    let mut braces = 1usize;
+    let mut group = 0usize;
+    let mut lines = tokens[open + 1..]
+        .split(|t| matches!(t.kind.as_str(), "NEWLINE" | "EOF"))
+        .filter(|l| !l.is_empty())
+        .peekable();
+    while let Some(line) = lines.next() {
+        let head = line[0].text.as_str();
+        let second = line.get(1).map_or("", |t| t.text.as_str());
+        let next = lines.peek().map_or("", |l| l[0].text.as_str());
+        if group == 0
+            && macros
+            && matches!(line, [f, name, sep, ..] if f.text == "for" && name.kind == "IDENT" && sep.text == "in")
+            && line.iter().any(|t| t.text == "..")
+        {
+            return true;
+        }
+        if group == 0 && !macros {
+            // A C++ control header needs parentheses except for constexpr
+            // and consteval. A multiline parenthesized header is still C++.
+            if head == "for" && second != "(" && line.iter().any(|t| t.text == "in")
+                || matches!(head, "if" | "while")
+                    && !matches!(second, "" | "(" | "constexpr" | "consteval" | "!" | "not")
+                    && !line
+                        .iter()
+                        .any(|t| matches!(t.text.as_str(), ";" | "{" | "}"))
+            {
+                return true;
+            }
+            let tail = line.last().unwrap().text.as_str();
+            if matches!(next, "}" | "return")
+                && !matches!(tail, ";" | "{" | "}")
+                && (matches!(head, "print" | "println" | "pr" | "write" | "YN")
+                    || matches!(line, [root,sep,name,op,..] if root.text=="std" && sep.text=="::"
+                      && matches!(name.text.as_str(),"cout"|"cin"|"cerr"|"clog") && matches!(op.text.as_str(),"<<"|">>")))
+            {
+                return true;
+            }
+        }
+        for token in line {
+            match token.text.as_str() {
+                "{" => braces += 1,
+                "}" => {
+                    braces = braces.saturating_sub(1);
+                    if braces == 0 {
+                        return false;
+                    }
+                }
+                "(" | "[" => group += 1,
+                ")" | "]" => group = group.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// A native translation unit has a positive syntax signal, never just a
+/// failed Kuma parse. An explicit Kuma binding or island wins in auto mode.
+pub fn native_unit(source: &str, filename: &str) -> bool {
+    if kuma_core::cpp_source(Path::new(filename)) {
         return true;
     }
-    if !source.contains("main") {
+    match source_mode(source, Mode::Auto) {
+        Mode::Cpp => return true,
+        Mode::Mixed => return false,
+        Mode::Auto => {}
+    }
+    let logical;
+    // Phase 2 in C++23 allows spaces or tabs after the backslash.
+    // Inspect only the logical spelling. The caller retains the original.
+    let source = if source.contains('\\') {
+        logical = crate::logical_cpp_directive(source);
+        logical.as_str()
+    } else {
+        source
+    };
+    if !source.contains("main") && !source.contains("module") {
         return false;
     }
-    let mask = code_mask(source, Default::default()).text;
-    if mask.contains(":=") || has_cpp_region(&mask) {
+    let mask = code_mask(
+        source.trim_start_matches('\u{feff}'),
+        crate::MaskOptions {
+            spliced_comments: true,
+            ..Default::default()
+        },
+    )
+    .text;
+    if !native_declarations(&mask) {
         return false;
     }
-    has_main(&mask)
+    let mask = without_directives(mask);
+    !mask.contains(":=")
+        && !(mask.contains('@') && mask.contains("cpp"))
+        && !has_cpp_region(&mask)
+        && !has_kuma_main_body(source)
 }
 
 fn std_qualifier(tokens: &[Token], mut index: usize) -> bool {
@@ -222,12 +539,13 @@ fn cpp_tokens(tokens: &[Token], mixed: bool, pure_v2: bool) -> bool {
 }
 
 pub fn uses_cpp(source: &str, strict_lex: bool, pure_v2: bool) -> Result<bool, KumaError> {
-    match lex(source, true) {
-        Ok(tokens) => Ok(cpp_tokens(
+    match crate::lexer::lex_ranges(source, true, true) {
+        Ok((tokens, ranges)) => Ok(cpp_tokens(
             &tokens,
             source_mode(source, Mode::Auto) == Mode::Mixed,
             pure_v2,
-        )),
+        ) || pure_v2
+            && !matches!(crate::cpp23::collect(source, &tokens, ranges), Ok(None))),
         Err(e) if strict_lex => Err(e),
         Err(_) => Ok(true),
     }
@@ -249,11 +567,7 @@ fn boundary_error(tokens: &[Token]) -> KumaError {
             })
             && tokens[i + 5..].iter().any(|t| t.text == ":=")
     });
-    let hint = if main {
-        "Kumaでは main を自動生成します。int main() { を main: に替え、対応する } を外して中のKuma文を1段字下げしてください。C++の文は cpp { ... } に書きます。"
-    } else {
-        "型・関数は cpp global { ... }、文は cpp { ... }、式は cpp<T>{...} に書きます。Kumaの実行文は行頭か main: の中に置けます。"
-    };
+    let hint = crate::cpp23::boundary_hint(main);
     KumaError {
         message: "C++の宣言や式は範囲を明示してください".into(),
         token: index.map(|i| tokens[i].clone()),
@@ -283,14 +597,50 @@ pub fn parse_v2(source: &str, filename: &str) -> Result<SourceUnit, KumaError> {
 /// freeze quoted includes between project() and this step, before syntax
 /// diagnostics. Only explicit standard headers affect the pure grammar.
 pub fn parse_projected(view: &Projection) -> Result<Vec<Node>, KumaError> {
+    projected_parser(view, true)?.program()
+}
+
+/// Keep the compiler, editor prefix parser and Mobile on one token stream.
+/// Only desktop accepts the C++ statements that require the host compiler.
+pub(crate) fn projected_parser(
+    view: &Projection,
+    desktop: bool,
+) -> Result<crate::Parser, KumaError> {
     let mode = source_mode(&view.kuma, Mode::Auto);
-    let tokens = lex(&view.kuma, true)?;
-    if mode != Mode::Auto || cpp_tokens(&tokens, false, true) || uses_cpp_line_numbers(&view.kuma) {
+    let (tokens, ranges) = crate::lexer::lex_ranges(&view.kuma, true, desktop)?;
+    if mode != Mode::Auto || uses_cpp_line_numbers(&view.kuma) {
         return Err(boundary_error(&tokens));
     }
     let options = ParseOptions {
-        standard_headers: view.standard_headers(),
+        standard_headers: view.visible_headers(),
         ..ParseOptions::v2()
     };
-    parse(&view.kuma, options)
+    if let Some((filtered, fragments)) = crate::cpp23::collect(&view.kuma, &tokens, ranges)? {
+        if !desktop {
+            if let Some(t) = filtered.iter().find(|t| t.kind == "KUMA_MAIN") {
+                return Err(crate::mobile::error(
+                    t.line,
+                    t.column,
+                    "Mobile では main の定義を外してください",
+                ));
+            }
+            if let Some((&(line, column), _)) = fragments.first_key_value() {
+                return Err(crate::mobile::error(
+                    line,
+                    column,
+                    "省略記法は使えません。cpp { ... } で範囲を指定してください",
+                ));
+            }
+        }
+        if cpp_tokens(&filtered, false, true) {
+            return Err(boundary_error(&filtered));
+        }
+        return Ok(crate::Parser::from_tokens(
+            &view.kuma, options, filtered, fragments,
+        ));
+    }
+    if cpp_tokens(&tokens, false, true) {
+        return Err(boundary_error(&tokens));
+    }
+    crate::Parser::new(&view.kuma, options)
 }

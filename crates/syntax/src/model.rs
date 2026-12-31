@@ -117,6 +117,7 @@ pub enum Value {
     Int(usize),
     Str(String),
     Token(Token),
+    Cpp23(Box<crate::cpp23::Fragment>),
     Node(Box<Node>),
     List(Vec<Value>),
     Tuple(Vec<Value>),

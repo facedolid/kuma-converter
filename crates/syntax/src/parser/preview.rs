@@ -42,27 +42,20 @@ pub struct EditorPrefix {
 /// An incomplete top-level statement is never appended, even if parts of
 /// its body parsed. The compiler's layout hint does not apply to this path.
 pub fn parse_editor_prefix(view: &Projection) -> Result<EditorPrefix, KumaError> {
-    let source = &view.kuma;
-    if source_mode(source, Mode::Auto) != Mode::Auto
-        || crate::uses_cpp(source, true, true)?
-        || crate::uses_cpp_line_numbers(source)
-    {
-        return Err(KumaError {
-            code: "KUMA_V2_PURE",
-            token: None,
-            message:
-                "純Kumaを指定してください。混在指定、C++、前処理指令、行番号マクロは使えません"
-                    .into(),
-            hint: None,
-        });
-    }
-    let mut parser = Parser::new(
-        source,
-        ParseOptions {
-            standard_headers: view.standard_headers(),
-            ..ParseOptions::v2()
-        },
-    )?;
+    let mut parser = crate::dispatch::projected_parser(view, true).map_err(|error| {
+        if error.code == "KUMA_V2_CPP" {
+            KumaError {
+                code: "KUMA_V2_PURE",
+                token: None,
+                message:
+                    "純Kumaを指定してください。混在指定、C++、前処理指令、行番号マクロは使えません"
+                        .into(),
+                hint: None,
+            }
+        } else {
+            error
+        }
+    })?;
     parser.sites = Some(Box::default());
     let mut nodes = vec![];
     let error = loop {

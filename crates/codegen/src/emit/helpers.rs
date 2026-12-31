@@ -73,6 +73,30 @@ auto power_m8(Base base, Exponent exponent) {
 } // namespace kuma_rt
 "#;
 
+// Avoid array-to-pointer decay in C++ arguments to Kuma output. Stock and
+// full I/O both need the same bounded representation, including for char[].
+pub(super) const CPP_PRINT_ARG: &str = r#"
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
+template<class T>
+decltype(auto) kuma_gen_print_arg(T&& value) {
+    using U = std::remove_reference_t<T>;
+    if constexpr (std::is_array_v<U> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<U>>, char>) {
+        std::size_t n = 0;
+        while (n < std::extent_v<U> && value[n]) ++n;
+        return std::string(value, n);
+    } else if constexpr (std::is_array_v<U>) {
+        using E = std::remove_cvref_t<decltype(kuma_gen_print_arg(value[0]))>;
+        std::vector<E> result;
+        result.reserve(std::extent_v<U>);
+        for (auto& element : value) result.emplace_back(kuma_gen_print_arg(element));
+        return result;
+    } else return std::forward<T>(value);
+}
+"#;
+
 pub(super) const CPP_FINALLY: &str = r#"
 #include <cstdio>
 template<class F> struct kuma_gen_finally {

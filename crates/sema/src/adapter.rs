@@ -231,6 +231,12 @@ fn expr_kind(n: &Node) -> Option<E<'_>> {
             }
         }
         ("default_init", []) if plain => E::DefaultInit,
+        ("contextual_println", [_]) if only(n, &["bound", "parenthesized"]) => {
+            E::ContextualPrintln {
+                bound: Box::new(expr(n.extra.get("bound")?.as_node()?)),
+                parenthesized: flag(n, "parenthesized")?,
+            }
+        }
         ("interpolated", _) if only(n, &["texts", "specs"]) => {
             E::Interpolated(crate::literal::Interpolation {
                 texts: n.extra.get("texts")?.as_list()?,
@@ -254,6 +260,15 @@ fn expr_kind(n: &Node) -> Option<E<'_>> {
             name: n.value.as_str()?,
             types: strings(n.extra.get("types")?)?,
         },
+        ("cpp23_integer", _) if plain => {
+            let Field::Cpp23(part) = &n.value else {
+                return None;
+            };
+            if part.form() != kuma_syntax::cpp23::Form::Integer {
+                return None;
+            }
+            E::NativeInteger(part)
+        }
         ("cpp_expr", _) if plain && n.token.text == "cpp" => E::Native(Some(n.value.as_str()?)),
         ("cpp_stmt", _) if plain && n.token.text == "cpp" && n.value == Field::Null => {
             E::Native(None)
@@ -973,6 +988,24 @@ fn label(n: &Node) -> Option<SwitchLabel<'_>> {
 fn statement_kind(n: &Node) -> Option<S<'_>> {
     let plain = n.extra.is_empty();
     Some(match (n.kind.as_str(), n.children.as_slice()) {
+        ("cpp23", _) => {
+            let Field::Cpp23(part) = &n.value else {
+                return None;
+            };
+            let (body, otherwise) = if part.form().is_header() && only(n, &["body", "else"]) {
+                (block(n, "body")?, block(n, "else")?)
+            } else if !part.form().is_header() && plain {
+                (Vec::new(), Vec::new())
+            } else {
+                return None;
+            };
+            S::Cpp23 {
+                part,
+                args: n.children.iter().map(expr).collect(),
+                body,
+                otherwise,
+            }
+        }
         ("record", []) if only(n, &["fields"]) => S::Record {
             name: n.value.as_str()?,
             fields: n
@@ -1125,7 +1158,8 @@ fn statement_kind(n: &Node) -> Option<S<'_>> {
             body: block(n, "body")?,
             otherwise: block(n, "else")?,
         },
-        ("while", [test]) if only(n, &["initializer", "body"]) => S::While {
+        ("while" | "do_while", [test]) if only(n, &["initializer", "body"]) => S::While {
+            post_test: n.kind == "do_while",
             initializer: initializer(n, "initializer")?,
             test: expr(test),
             body: block(n, "body")?,

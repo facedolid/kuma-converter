@@ -85,6 +85,22 @@ impl Checker<'_> {
         {
             return Some(self.write_sequence(scope, n, name, protected));
         }
+        if let Some(("insert", true)) = call {
+            // Iterator-aware operands (including discarded results) are
+            // handled before ordinary value calls. Keep the new brace
+            // syntax out of unrelated key/value and byte-offset overloads.
+            if self.is_iterator_insert(scope, n) {
+                return Some(Err(check::iterator::binding_only("insert")));
+            }
+            if let Some(arg) = n.args.get(2)
+                && matches!(arg.kind, E::DirectInit { braced: true })
+            {
+                return Some(Err(Diagnostic::new(
+                    "insert で値を波括弧に並べるときは、最初に同じ列のイテレータを指定してください",
+                )
+                .at(arg.site)));
+            }
+        }
         if check::map_entries::handles(scope, n) {
             return Some(self.map_entries(scope, n, hint, protected));
         }
@@ -176,6 +192,29 @@ impl Checker<'_> {
         }
         if check::reduce_extra::handles(scope, n) {
             return Some(self.reduce_extra(scope, n, hint, protected));
+        }
+        if let E::Call {
+            name,
+            method: false,
+            ref types,
+        } = n.kind
+            && scope.ac_header
+            && types.is_empty()
+            && scope.find(name).is_none()
+            && !self.functions.contains_key(name)
+            && !self.records.contains(name)
+        {
+            match name {
+                "to_string" => return Some(self.graph_reroot(scope, n, protected)),
+                "sz" => {
+                    return Some((|| {
+                        let values = self.expression_values(scope, &n.args, protected)?;
+                        let len = crate::builtin::reduction(scope, "size", &values)?;
+                        Self::explicit_numeric(scope, "i32", len)
+                    })());
+                }
+                _ => {}
+            }
         }
         if let Some((name, false)) = call
             && let Some(diagnostic) = check::api_diagnostic::legacy(name, n.args.len())

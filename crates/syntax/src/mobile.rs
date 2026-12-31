@@ -2,7 +2,7 @@
 //! narrower than desktop C++. The compiler and runtime still need separate
 //! OS sandboxes. No text accepted here is substituted into a conversion.
 use crate::{
-    acl, code_mask, lex_spanned, native_unit, parse_projected, project, source_mode, standard,
+    acl, code_mask, lex_spanned, native_unit, project, source_mode, standard,
     uses_cpp_line_numbers, KumaError, Mode, Projection, Token,
 };
 use std::collections::BTreeSet;
@@ -34,7 +34,7 @@ pub const EXTRA_RANGES: &[&str] = &[
     "distance", "next", "prev", "rbegin", "rend",
 ];
 
-fn error(line: usize, column: usize, detail: &str) -> KumaError {
+pub(crate) fn error(line: usize, column: usize, detail: &str) -> KumaError {
     KumaError::new(
         format!("MobileのC++では{detail}"),
         Token::new("CPP", "cpp", line, column, 0),
@@ -284,6 +284,6 @@ pub fn check_source(source: &str) -> Result<(), KumaError> {
     if !view.bindings.is_empty() {
         return Err(error(1, 1, "未確定のC++範囲は使えません"));
     }
-    parse_projected(&view)?;
+    crate::dispatch::projected_parser(&view, false)?.program()?;
     Ok(())
 }

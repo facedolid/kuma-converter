@@ -58,6 +58,7 @@ impl Checker<'_> {
                 &format!("::kuma_rt::read<{cpp}>()"),
             )
         } else {
+            self.check_stored_default(&result)?;
             format!("{cpp}{{}}")
         };
         Ok(Value::new(code, result))
@@ -122,6 +123,9 @@ impl Checker<'_> {
                     .map_err(|e| e.at(arg.site))?
                     .code,
             )
+        }
+        if values.len() < count {
+            self.check_stored_default(element)?;
         }
         let cpp = ty.cpp().ok_or_else(|| unsupported("array type"))?;
         Ok(Value::new(

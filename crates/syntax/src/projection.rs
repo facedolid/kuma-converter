@@ -24,6 +24,44 @@ pub struct Projection {
 }
 
 impl Projection {
+    /// Compatibility aliases recognized only with the bundled ac.hpp.
+    pub const AC_TYPE_ALIASES: &'static [(&'static str, &'static str)] = &[
+        ("vi", "vec<i32>"),
+        ("sll", "set<i64>"),
+        ("mll", "map<i64,i64>"),
+        ("msi", "map<str,i32>"),
+        ("pll", "pair<i64,i64>"),
+    ];
+
+    /// Names available to the checked parser and the editor. Only exact
+    /// project headers opt into their legacy vocabulary. Never resolve a path
+    /// or infer names from generated runtime includes.
+    pub fn checked_headers<'a>(literals: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+        let mut headers = BTreeSet::new();
+        for literal in literals {
+            match literal {
+                "\"ac_io.hpp\"" | "<ac_io.hpp>" => {
+                    headers.insert("ac_io.hpp".to_owned());
+                    headers.insert("ac.hpp".to_owned());
+                }
+                "\"ac.hpp\"" => {
+                    headers.insert("ac.hpp".to_owned());
+                }
+                _ => {
+                    if let Some(name) = literal.strip_prefix('<').and_then(|s| s.strip_suffix('>'))
+                    {
+                        headers.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+        headers
+    }
+
+    pub fn visible_headers(&self) -> BTreeSet<String> {
+        Self::checked_headers(self.includes.iter().map(|(literal, _)| literal.as_str()))
+    }
+
     pub fn standard_headers(&self) -> BTreeSet<String> {
         self.includes
             .iter()
@@ -252,6 +290,8 @@ pub fn project(source: &str, editor: bool) -> Result<Projection, KumaError> {
     let mut view = Projection::default();
     let mut cursor = 0;
     let mut preamble = true;
+    let mut direct_prefix = false;
+    let mut filename_marker = None;
     if old_marker {
         cursor = starts.get(1).copied().unwrap_or(chars.len());
         blank[..cursor].fill(true);
@@ -270,6 +310,21 @@ pub fn project(source: &str, editor: bool) -> Result<Projection, KumaError> {
         preamble = preamble && masked[cursor..start].iter().all(|&c| is_space(c));
         if kind == Kind::Directive {
             let directive: String = chars[start..begin].iter().collect();
+            // Never turn an include into an unchecked preprocessor token.
+            // Other directives stay visible to the desktop parser, which
+            // requires a complete, constrained file-scope prefix.
+            if (direct_prefix || preamble && crate::cpp23::preprocessor::starts_prefix(&directive))
+                && view.globals.is_empty()
+                && cpp_include_operand(&directive).is_none()
+            {
+                if directive.contains('"') && crate::cpp23::numeric_line(&directive).is_some() {
+                    filename_marker = Some(token);
+                }
+                direct_prefix = true;
+                preamble = false;
+                cursor = begin;
+                continue;
+            }
             let literal = cpp_include_operand(&directive)
                 .filter(|name| !name.is_empty() && preamble && view.globals.is_empty())
                 .ok_or_else(|| {
@@ -334,6 +389,17 @@ pub fn project(source: &str, editor: bool) -> Result<Projection, KumaError> {
         }
         cursor = end + 1;
         view.spans.push((start, cursor));
+    }
+    // A cpp<T> body will be blanked below. Check the masked original
+    // first: an inserted line marker would otherwise change __FILE__.
+    if let Some(marker) = filename_marker {
+        let code: String = masked.iter().collect();
+        if code
+            .split(|c: char| c != '_' && !c.is_alphanumeric())
+            .any(crate::cpp23::preprocessor::observes_filename)
+        {
+            return Err(error("ファイル名を使う場合は名前付き #line とKumaを混在できません。C++ファイルでビルドしてください", &marker));
+        }
     }
     view.kuma.reserve(source.len());
     for (c, hide) in chars.into_iter().zip(blank) {

@@ -20,6 +20,40 @@ impl Parser {
         if check_indent {
             self.structural_indent(&start)?
         }
+        if start.kind == "KUMA_MAIN" {
+            self.take();
+            let body = self.block(&start)?;
+            if body.is_empty() {
+                return Err(KumaError::new("main の本体を空にできません", start));
+            }
+            return Ok(Node::new("main_entry", start).with("body", body));
+        }
+        if start.kind == "CPP23" {
+            let (anchor, fragment) = self
+                .fragments
+                .get(&(start.line, start.column))
+                .ok_or_else(|| self.err("C++の文と原文の位置が一致しません"))?
+                .clone();
+            self.take();
+            let mut operands = Vec::new();
+            while self.current().kind == "CPP23_OPERAND" {
+                self.take();
+                operands.push(self.expression(0)?);
+            }
+            let mut node = Node::new("cpp23", anchor.clone()).with_children(operands);
+            if fragment.form().is_header() {
+                let body = self.block(&anchor)?;
+                let otherwise = if fragment.form() == crate::cpp23::Form::If {
+                    self.else_body(&anchor)?
+                } else {
+                    Vec::new()
+                };
+                node = node.with("body", body).with("else", otherwise);
+            } else {
+                self.end_statement(end_at)?;
+            }
+            return Ok(node.with_value(Value::Cpp23(fragment)));
+        }
         if self.pure_mode && self.text() == "cpp" && self.next(1) == "{" {
             self.take();
             let statement = self.cpp_region(start, false)?;
@@ -81,6 +115,28 @@ impl Parser {
                 Err(self.err(format!("{} に対応する try がありません", start.text)))
             }
             "switch" if !self.cpp && self.switch_ahead() => self.switch_statement(),
+            "do" if self.pure_v2
+                && self.pure_mode
+                && (self.next(1) == "{"
+                    || self.peek(1).kind == "NEWLINE" && {
+                        let first = self.at(self.skip_lines(self.position + 1));
+                        first.indent > start.indent || first.text == "{"
+                    }) =>
+            {
+                self.take();
+                let body = self.block(&start)?;
+                self.newlines();
+                self.expect("while")?;
+                let (init, condition) = self.control_header("while")?;
+                if init.is_some() {
+                    return Err(self.err("do の末尾の while には条件式を書いてください"));
+                }
+                self.end_statement(end_at)?;
+                Ok(Node::new("do_while", start)
+                    .with_children(vec![condition])
+                    .with("body", body)
+                    .with("initializer", Value::Null))
+            }
             "while" => {
                 self.take();
                 let (initializer, condition) = self.control_header("while")?;
@@ -281,7 +337,7 @@ impl Parser {
         start: Token,
         end_at: &[&str],
     ) -> Result<Node, KumaError> {
-        let left = self.rhs(false)?;
+        let left = self.statement_expression(&start)?;
         if names::ASSIGNMENTS.contains(&self.text()) {
             let op = self.take();
             let accessor = !self.cpp

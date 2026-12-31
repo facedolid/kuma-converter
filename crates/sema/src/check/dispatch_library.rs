@@ -135,6 +135,12 @@ impl Checker<'_> {
         let expected = (explicit.is_some() || empty).then(|| vector(vector(element)));
         let source = self.expr(scope, arg, expected.as_ref(), protected)?;
         let Some(row) = source.ty.args.first().filter(|_| source.ty.name == "vec") else {
+            if !gaussian && source.ty.loop_element().is_err() {
+                return Err(Diagnostic::new(
+                    "matrix には行を並べた配列、同じ型の行列、または行数と列数を指定してください",
+                )
+                .at(arg.site));
+            }
             return Err(unsupported("matrix rows"));
         };
         let Some(item) = row.args.first().filter(|_| row.name == "vec") else {

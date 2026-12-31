@@ -79,7 +79,14 @@ impl Checker<'_> {
             });
         }
         if matches!(a.ty.name.as_str(), "dict" | "unordered_map") {
-            return super::dictionary::index(&self.records, scope, a, index, protected);
+            return super::dictionary::index(
+                &self.records,
+                scope,
+                a,
+                index,
+                protected,
+                access == Projection::Read,
+            );
         }
         let read = if let Some(read) = self.sorted_subscript(scope, owner, &a, subscript, &index) {
             read
@@ -119,6 +126,16 @@ impl Checker<'_> {
         protected: &BTreeSet<String>,
         site: Location,
     ) -> Result<Value> {
+        // A unique-key set insert is checked and already returns the
+        // second member of C++'s pair. Keep both spellings and evaluate
+        // the mutation once. A plain bool never acquires pair members.
+        if name == "second"
+            && value.ty.name == "bool"
+            && matches!(&owner.kind, E::Call { name: "insert", method: true, types } if types.is_empty())
+            && owner.args.len() == 2
+        {
+            return Ok(value);
+        }
         if value.ty.name == "dp_options" {
             let field = format!("({}).{name}", value.code);
             return match name {

@@ -21,6 +21,27 @@ pub fn numeric_cast(
 ) -> Result<(Value, Option<CastFeature>), Diagnostic> {
     use CastFeature::*;
     let target = parse_type(name)?;
+    if name == "char" {
+        if value.ty.name == "char" {
+            return Ok((
+                Value::new(format!("static_cast<char>({})", value.code), target),
+                None,
+            ));
+        }
+        if !value.ty.is_integer() {
+            return Err(Diagnostic::new(
+                "char への変換には整数か文字を渡してください",
+            ));
+        }
+        // std::in_range excludes plain char. Use its corresponding signed
+        // or unsigned integer type, then return an actual char.
+        let byte = "::std::conditional_t<::std::is_signed_v<char>,signed char,unsigned char>";
+        let code = format!(
+            "static_cast<char>(::kuma_rt::checked_integral_cast<{byte}>({}))",
+            value.code
+        );
+        return Ok((Value::new(code, target), Some(IntegralCast)));
+    }
     if !target.is_numeric() {
         return Err(unsupported(name));
     }
@@ -28,6 +49,20 @@ pub fn numeric_cast(
     let cpp = target.cpp().ok_or_else(|| unsupported(name))?;
     let from = value.ty.name.as_str();
     let to = target.name.as_str();
+    if from == "char" && matches!(to, "i32" | "i64") {
+        return Ok((
+            Value::new(format!("static_cast<{cpp}>({})", value.code), target),
+            None,
+        ));
+    }
+    // int(condition) is an explicit conversion, including after a Kuma
+    // chained comparison. No implicit numeric/boolean coercion is enabled.
+    if name == "int" && from == "bool" {
+        return Ok((
+            Value::new(format!("static_cast<int>({})", value.code), target),
+            None,
+        ));
+    }
     if to == "ld" || (to == "i128" && value.ty.is_integer() && from != "u128") {
         return Ok((value.convert(&target, Context::Implicit)?, None));
     }

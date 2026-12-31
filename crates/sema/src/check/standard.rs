@@ -35,6 +35,7 @@ fn endpoint(op: &str) -> bool {
 pub(super) fn search_iterator(name: &str) -> bool {
     let op = name.strip_prefix("ranges::").unwrap_or(name);
     endpoint(op)
+        || matches!(name, "next" | "prev")
         || matches!(
             op,
             "find" | "lower_bound" | "upper_bound" | "min_element" | "max_element"
@@ -106,7 +107,7 @@ fn functor_operand(param: &Type, element: &Type, comparison: bool) -> bool {
     }
 }
 
-fn comparator(arg: &Expr<'_>, element: &Type, fold: bool) -> Result<String> {
+pub(super) fn comparator(arg: &Expr<'_>, element: &Type, fold: bool) -> Result<String> {
     let error = || {
         invalid(if fold {
             "集約には std::plus<>() または std::multiplies<>() を指定してください"
@@ -175,6 +176,9 @@ impl Checker<'_> {
         protected: &BTreeSet<String>,
         position: bool,
     ) -> Result<Value> {
+        if matches!(name, "distance" | "advance" | "next" | "prev") {
+            return self.iterator_navigation(scope, node, name, protected);
+        }
         let range = name.starts_with("ranges::");
         let op = name.strip_prefix("ranges::").unwrap_or(name);
         let legacy = matches!(node.kind, E::Call { .. });
@@ -246,6 +250,14 @@ impl Checker<'_> {
             let (begin, end) = match (left, right) {
                 ("begin", "end") if same => ("begin", "end"),
                 ("cbegin", "cend") if same => ("cbegin", "cend"),
+                // Keep the same owner and mutation checks in both directions.
+                // A reverse iterator result would need a reverse position.
+                ("rbegin", "rend") if same && !legacy && !returns_iterator(name) => {
+                    ("rbegin", "rend")
+                }
+                ("crbegin", "crend") if same && !legacy && !returns_iterator(name) => {
+                    ("crbegin", "crend")
+                }
                 _ => {
                     return Err(Diagnostic::new(
                         "同じ列の begin() と end() を順に指定してください",
@@ -264,7 +276,7 @@ impl Checker<'_> {
             ))
             .at(first.site));
         }
-        let readonly = owner.readonly || begin == "cbegin";
+        let readonly = owner.readonly || matches!(begin, "cbegin" | "crbegin");
         if matches!(
             op,
             "sort"
@@ -275,7 +287,7 @@ impl Checker<'_> {
                 | "iota"
                 | "fill"
         ) {
-            if begin == "cbegin" {
+            if matches!(begin, "cbegin" | "crbegin") {
                 return Err(
                     Diagnostic::new("変更する列には begin() と end() を使ってください")
                         .with_code("KUMA_BORROW")

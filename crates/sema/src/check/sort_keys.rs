@@ -55,6 +55,21 @@ impl Checker<'_> {
         observe: bool,
         invalid: Diagnostic,
     ) -> Result<(String, Type)> {
+        if let [first, second] = params
+            && first == second
+            && matches!(
+                arg.kind,
+                E::StandardTemplate {
+                    name: "less" | "greater",
+                    ..
+                } | E::Standard("less" | "greater")
+            )
+        {
+            return Ok((
+                super::standard::comparator(arg, first, false)?,
+                Type::named("bool"),
+            ));
+        }
         if self.is_local_arrow(scope, arg) {
             self.arrow_callback(scope, arg, params, protected, observe)
         } else {

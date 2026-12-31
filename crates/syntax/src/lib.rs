@@ -15,11 +15,12 @@ mod text;
 pub use text::InterpolationTextError;
 mod lexer;
 mod mask;
-pub use lexer::{lex, lex_spanned};
+pub use lexer::{lex, lex_native, lex_spanned};
 pub use mask::{code_mask, MaskOptions, MaskResult};
 mod directives;
 pub use directives::*;
 pub mod acl;
+pub mod cpp23;
 pub mod mobile;
 mod parser;
 pub mod standard;
@@ -34,7 +35,9 @@ pub use projection::{project, Projection};
 mod projection_spans;
 pub use projection_spans::ProjectionSpans;
 mod formatter;
-pub use formatter::{format_editor, format_pure, format_source, format_with_mode, FormatEdit};
+pub use formatter::{
+    format_editor, format_pure, format_pure_v2, format_source, format_with_mode, FormatEdit,
+};
 mod dispatch;
 pub mod native_bodies;
 pub use dispatch::{native_unit, parse_projected, parse_v2, uses_cpp, SourceUnit};

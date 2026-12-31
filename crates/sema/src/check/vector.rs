@@ -224,7 +224,7 @@ impl Checker<'_> {
         hint: Option<&Type>,
         protected: &BTreeSet<String>,
     ) -> Result<Value> {
-        let rank = if let [_, raw] = types {
+        let rank = if let [spelling, raw] = types {
             let rank = match raw.parse::<usize>() {
                 Ok(n @ 1..=128) => n,
                 Ok(0) => {
@@ -239,6 +239,17 @@ impl Checker<'_> {
                 }
             };
             if args.len() != rank && args.len() != rank + 1 {
+                if let [arg] = args {
+                    let target = parse_type_with_records(
+                        &format!("vec<{spelling},{raw}>"),
+                        self.records.names(),
+                    )?;
+                    let value = self.expr(scope, arg, Some(&target), protected)?;
+                    if value.ty == target {
+                        value.ty.owned(false)?;
+                        return Ok(value);
+                    }
+                }
                 return Err(Diagnostic::new(format!(
                     "vec<T, {rank}> には長さを{rank}個、必要なら最後に初期値を1個指定してください"
                 )));

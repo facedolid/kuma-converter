@@ -295,7 +295,7 @@ impl CheckedProgram<'_> {
     /// Include typed header facts independent of syntax and raw C++.
     /// Empty additional facts give exactly the same result as [Self::emit].
     pub fn emit_with_headers(
-        self,
+        mut self,
         filename: &str,
         profile: Profile,
         source: &str,
@@ -313,6 +313,9 @@ impl CheckedProgram<'_> {
         let file = quote(filename);
         if self.uses_finally {
             e.definitions.push(helpers::CPP_FINALLY.into());
+        }
+        if self.print_kinds.remove("cpp23_argument") {
+            e.definitions.push(helpers::CPP_PRINT_ARG.into());
         }
         e.struct_format = options.struct_format;
         e.trace = options.trace;

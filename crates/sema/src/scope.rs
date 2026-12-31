@@ -35,6 +35,7 @@ pub struct Scope {
     pub(crate) uses_power: bool,
     pub(crate) observing: bool,
     pure_v2: bool,
+    pub(crate) ac_header: bool,
     compact_names: bool,
 }
 
@@ -62,6 +63,7 @@ impl Scope {
             uses_power: false,
             observing: false,
             pure_v2,
+            ac_header: false,
             compact_names,
         }
     }
@@ -195,10 +197,44 @@ impl Scope {
         ty: Type,
         iterator_owner: Option<Box<(Type, usize)>>,
     ) -> Result<&mut Symbol, Diagnostic> {
+        self.bind_symbol(name, ty, iterator_owner, false)
+    }
+
+    pub(crate) fn bind_declared(
+        &mut self,
+        name: &str,
+        ty: Type,
+        spelling: Option<&str>,
+    ) -> Result<&mut Symbol, Diagnostic> {
+        let cpp_name = self.pure_v2
+            && matches!(
+                spelling,
+                Some("int" | "long long" | "char" | "bool" | "double")
+            )
+            && kuma_syntax::cpp23::function_shadow(name);
+        self.bind_symbol(name, ty, None, cpp_name)
+    }
+
+    pub(crate) fn bind_native(&mut self, name: &str, ty: Type) -> Result<&mut Symbol, Diagnostic> {
+        self.bind_symbol(
+            name,
+            ty,
+            None,
+            kuma_syntax::cpp23::native_binding_shadow(name),
+        )
+    }
+
+    fn bind_symbol(
+        &mut self,
+        name: &str,
+        ty: Type,
+        iterator_owner: Option<Box<(Type, usize)>>,
+        allow_shadow: bool,
+    ) -> Result<&mut Symbol, Diagnostic> {
         if name.starts_with("kuma_gen_") {
             return Err(name_error("kuma_gen_ は生成器用の予約接頭辞です"));
         }
-        if RESERVED.binary_search(&name).is_ok() {
+        if !allow_shadow && RESERVED.binary_search(&name).is_ok() {
             return Err(name_error(format!(
                 "{name} は 予約名です。別の変数名を使ってください"
             )));
@@ -241,6 +277,36 @@ impl Scope {
         self.blocks.iter().rev().find_map(|block| block.get(name))
     }
 
+    // Unqualified lookup in a generated declaration can see a local
+    // C++ type called std. Do not change the spelling of a user's tokens.
+    pub(crate) fn standard_root(&self) -> &'static str {
+        if self.find("std").is_some_and(|s| s.code == "std") {
+            "::std"
+        } else {
+            "std"
+        }
+    }
+
+    /// Qualify the head and template arguments of a generated storage
+    /// type-id. Type::cpp uses '<' and ', ' between type arguments. A
+    /// qualified name like ::std::pair must not acquire a second prefix.
+    pub(crate) fn storage_type(&self, ty: &Type) -> Option<String> {
+        let cpp = ty.cpp()?;
+        if self.standard_root() == "std" || !cpp.contains("std::") {
+            return Some(cpp);
+        }
+        let mut result = String::with_capacity(cpp.len());
+        for arg in cpp.split_inclusive(['<', ',']) {
+            let name = arg.trim_start();
+            result.push_str(&arg[..arg.len() - name.len()]);
+            if name.starts_with("std::") {
+                result.push_str("::");
+            }
+            result.push_str(name);
+        }
+        Some(result)
+    }
+
     /// Require one independent owner, including shadowed scopes. Iteration
     /// aliases and borrowed parameters must not authorize sorted lookup.
     pub(crate) fn independent(&self, name: &str) -> Option<&Symbol> {
@@ -256,8 +322,7 @@ impl Scope {
         .then_some(s)
     }
 
-    // X and O are ordinary Kuma identifiers. Never infer a header constant
-    // when a local name or a capture is missing.
+    // Without an explicit ac.hpp these remain ordinary Kuma identifiers.
     fn legacy_char_hint(&self, name: &str) -> Option<String> {
         (self.pure_v2 && matches!(name, "X" | "O")).then(|| {
             format!(
@@ -328,6 +393,8 @@ impl Scope {
             return None;
         }
         let (code, ty, constant) = match name {
+            "X" if self.ac_header => ("'x'", "char", None),
+            "O" if self.ac_header => ("'o'", "char", None),
             "INF" => ("::INF", "i64", Some((1 << 60) - 1)),
             "PI" => ("::PI", "ld", None),
             "EPS" => ("::EPS", "ld", None),

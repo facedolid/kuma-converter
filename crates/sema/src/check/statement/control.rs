@@ -43,6 +43,19 @@ impl Checker<'_> {
             ctx.loop_depth += usize::from(is_loop);
             let (body, flow) = checker.child(scope, body, ctx)?;
             ctx.loop_depth -= usize::from(is_loop);
+            if matches!(
+                n.kind,
+                S::While {
+                    post_test: true,
+                    ..
+                }
+            ) {
+                // A continue must reach the condition even on the first iteration.
+                return Ok((
+                    body.wrap("do ", format!(" while ({});", cond.code)),
+                    Flow::Next,
+                ));
+            }
             if is_loop {
                 let text = if let Some(init) = initial {
                     let mut loop_code = init.wrap(
@@ -129,6 +142,18 @@ impl Checker<'_> {
 }
 
 pub(super) fn jump(ctx: &Context, is_break: bool) -> Result<(Chunk, Flow)> {
+    // This also covers break_if, whose fallthrough still has Flow::Next.
+    // A jump confined to a loop or switch inside the allocation is fine.
+    if let Some((loops, switches)) = ctx.pending_delete
+        && ctx.loop_depth == loops
+        && (!is_break || ctx.switch_depth == switches)
+        && (loops > 0 || is_break && switches > 0)
+    {
+        return Err(
+            Diagnostic::new("この分岐は同じブロックの delete を通りません")
+                .with_code("KUMA_V2_CPP"),
+        );
+    }
     if ctx.loop_depth == 0 && !(is_break && ctx.switch_depth > 0) {
         if ctx.in_finally {
             let jump = if is_break { "break" } else { "continue" };

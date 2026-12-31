@@ -342,7 +342,12 @@ fn checked_fragments<'a>(
 // native regions may only be visible in the original source. Never infer
 // this dependency from the runtime's own std:: calls.
 fn qualified_headers(source: &str, unit: &CheckedUnit, output: &mut Lowered) {
-    let (standard, acl) = kuma_syntax::standard::qualified_headers(source);
+    // Both checked calls and native fragments can trigger the implicit GNU
+    // header. Use the same known alternatives for both on other libraries.
+    let mut observe = |name: &str| {
+        kuma_syntax::standard::portable_headers(name, &mut output.portable_standard);
+    };
+    let (standard, acl) = kuma_syntax::standard::observe_headers(source, &mut observe);
     output.gnu_standard = standard;
     output
         .qualified_acl
@@ -352,13 +357,22 @@ fn qualified_headers(source: &str, unit: &CheckedUnit, output: &mut Lowered) {
         .iter()
         .filter_map(|e| e.callee.as_deref())
     {
-        output.gnu_standard |= callee.starts_with("std::");
+        if let Some(name) = callee.strip_prefix("std::") {
+            output.gnu_standard = true;
+            observe(name.split("::").next().unwrap_or_default());
+        }
         if let Some(header) = callee
             .strip_prefix("atcoder::")
             .and_then(kuma_syntax::acl::header)
         {
             output.qualified_acl.insert(header.to_owned());
         }
+    }
+    // A using-directive can mention std without naming any facility.
+    // Keep the GNU umbrella optional even when the only name is unknown,
+    // so libc++ can diagnose the actual using-declaration.
+    if output.gnu_standard && output.portable_standard.is_empty() {
+        output.portable_standard.insert("cstddef");
     }
 }
 

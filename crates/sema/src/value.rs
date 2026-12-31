@@ -205,9 +205,18 @@ impl Value {
         scope: &Scope,
         protected: &BTreeSet<String>,
     ) -> Result<(), Diagnostic> {
+        self.writable_with_owner(scope, protected, self.iterator_owner.as_deref())
+    }
+
+    pub(crate) fn writable_with_owner(
+        &self,
+        scope: &Scope,
+        protected: &BTreeSet<String>,
+        stable: Option<&(Type, usize)>,
+    ) -> Result<(), Diagnostic> {
         self.writable(protected)?;
         if scope.live_borrows().any(|other| {
-            (self.iterator_owner.is_none() || other.iterator_owner != self.iterator_owner)
+            (stable.is_none() || other.iterator_owner.as_deref() != stable)
                 && !self.origins.is_disjoint(&other.origins)
         }) {
             return Err(borrow_conflict());
@@ -460,6 +469,17 @@ impl Value {
         expected: Option<&Type>,
         readonly: bool,
     ) -> Result<String, Diagnostic> {
+        self.declare_spelled(scope, names, expected, readonly, None)
+    }
+
+    pub(crate) fn declare_spelled(
+        self,
+        scope: &mut Scope,
+        names: &[&str],
+        expected: Option<&Type>,
+        readonly: bool,
+        spelling: Option<&str>,
+    ) -> Result<String, Diagnostic> {
         match self.ty.name.as_str() {
             "recursive_self" | "memoized_self" => {
                 return Err(Diagnostic::new("再帰の自己引数は呼び出しにだけ使えます"));
@@ -509,8 +529,10 @@ impl Value {
             Some(target) => self.convert(target, Context::PureScalarAssignment)?,
             None => self,
         };
-        let concrete = cpp(&value.ty)?;
-        let sym = scope.bind(names[0], value.ty)?;
+        let concrete = scope
+            .storage_type(&value.ty)
+            .ok_or_else(|| unsupported(&value.ty.to_string()))?;
+        let sym = scope.bind_declared(names[0], value.ty, spelling)?;
         sym.readonly = readonly;
         if sym.ty.is_iterator() {
             sym.origins = value.origins;
@@ -698,7 +720,12 @@ impl Value {
         let comparison = matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=");
         let concat =
             op == "+" && a.ty.name == "string" && matches!(b.ty.name.as_str(), "string" | "char");
-        if !(a.ty.is_number() && b.ty.is_number() || concat || a.ty == b.ty && comparison) {
+        // A zero integer constant denotes the null character in either
+        // direction. Do not promote char to a number in other operations.
+        let zero = |v: &Self| v.ty.is_integer() && v.integer == Some(0);
+        let nul = matches!(op, "==" | "!=")
+            && (a.ty.name == "char" && zero(&b) || b.ty.name == "char" && zero(&a));
+        if !(a.ty.is_number() && b.ty.is_number() || concat || nul || a.ty == b.ty && comparison) {
             let error = Diagnostic::new(format!("演算 {op} に {} と {} は使えません", a.ty, b.ty));
             return Err(if left_is_print && a.ty.name == "void" {
                 error.with_hint(

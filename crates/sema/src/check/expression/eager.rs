@@ -14,6 +14,17 @@ use crate::{
 use std::collections::BTreeSet;
 
 impl Checker<'_> {
+    pub(super) fn explicit_numeric(scope: &mut Scope, name: &str, value: Value) -> Result<Value> {
+        let (value, feature) = builtin::numeric_cast(scope, name, value)?;
+        if let Some(feature) = feature {
+            scope.effects.add(match feature {
+                builtin::CastFeature::IntegralCast => "INTEGRAL_CAST",
+                builtin::CastFeature::StockUnsignedCast => "STOCK_UNSIGNED_CAST",
+            });
+        }
+        Ok(value)
+    }
+
     pub(super) fn eager_call(
         &mut self,
         scope: &mut Scope,
@@ -178,18 +189,11 @@ impl Checker<'_> {
                 Value::extrema(scope, op, pair)
             }
             "i32" | "i64" | "i128" | "u32" | "u64" | "u128" | "ld" | "f64" | "double" | "ll"
-            | "longlong" | "int"
+            | "longlong" | "int" | "char"
                 if !method && values.len() == 1 =>
             {
                 let [value] = values.try_into().map_err(|_| unsupported(name))?;
-                let (value, feature) = builtin::numeric_cast(scope, name, value)?;
-                if let Some(feature) = feature {
-                    scope.effects.add(match feature {
-                        builtin::CastFeature::IntegralCast => "INTEGRAL_CAST",
-                        builtin::CastFeature::StockUnsignedCast => "STOCK_UNSIGNED_CAST",
-                    });
-                }
-                Ok(value)
+                Self::explicit_numeric(scope, name, value)
             }
             // Reach this fallback only after checking every argument,
             // so a nested unresolved call retains its own location.

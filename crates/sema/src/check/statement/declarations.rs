@@ -141,7 +141,8 @@ impl Checker<'_> {
         } else {
             None
         };
-        let line = value.declare(scope, names, expected.as_ref(), *readonly)?;
+        let line =
+            value.declare_spelled(scope, names, expected.as_ref(), *readonly, *annotation)?;
         if *readonly
             && let [name] = &names[..]
             && let Some(symbol) = scope.local_mut(name)

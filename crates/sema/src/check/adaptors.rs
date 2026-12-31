@@ -531,22 +531,43 @@ impl Checker<'_> {
         })
     }
 
-    fn adaptor_range(
+    pub(super) fn adaptor_range(
         &mut self,
         scope: &mut Scope,
         arg: &Expr<'_>,
         receiver: &Value,
         protected: &BTreeSet<String>,
     ) -> Result<Value> {
-        let kind = &receiver.ty.name;
-        let element = &receiver.ty.args[0];
-        let source = if !heap(kind) && element.is_integer() && matches!(arg.kind, E::Array) {
-            self.checked_integer_literal(scope, arg, element, protected)?
+        receiver.writable_in(scope, protected)?;
+        let mut guarded = protected.clone();
+        guarded.extend(receiver.origins.iter().cloned());
+        let protected = &guarded;
+        let native_heap = receiver.ty.name == kuma_syntax::cpp23::OPAQUE_TYPE;
+        let kind = if native_heap {
+            "priority_queue"
         } else {
-            let hint = (matches!(arg.kind, E::Array)
-                && (arg.args.is_empty() || !element.is_integer()))
-            .then(|| Type::new("vec", vec![element.clone()]));
-            self.expr(scope, arg, hint.as_ref(), protected)?
+            &receiver.ty.name
+        };
+        let priority = native_heap || heap(kind);
+        let source = if native_heap {
+            let view = self.expr(scope, arg, None, protected)?;
+            if !matches!(
+                view.ty.name.as_str(),
+                "enumerate_view" | "zip_view" | "product_view"
+            ) {
+                return Err(Diagnostic::new("Kumaのビューを指定してください").at(arg.site));
+            }
+            view
+        } else {
+            let element = &receiver.ty.args[0];
+            if !priority && element.is_integer() && matches!(arg.kind, E::Array) {
+                self.checked_integer_literal(scope, arg, element, protected)?
+            } else {
+                let hint = (matches!(arg.kind, E::Array)
+                    && (arg.args.is_empty() || !element.is_integer()))
+                .then(|| Type::new("vec", vec![element.clone()]));
+                self.expr(scope, arg, hint.as_ref(), protected)?
+            }
         };
         if !dictionary::source_type(&source.ty) {
             return Err(Diagnostic::new(format!(
@@ -557,18 +578,19 @@ impl Checker<'_> {
         let recv = scope.fresh(kind);
         let item = scope.fresh("element");
         let incoming = source.ty.loop_element().map_err(|e| e.at(arg.site))?;
+        let element = receiver.ty.args.first().unwrap_or(&incoming);
         let batch_conversion =
             incoming.is_integer() && element.is_integer() && &incoming != element;
-        let cast = element_cast(scope, Value::new(&item, incoming), element)
+        let cast = element_cast(scope, Value::new(&item, incoming.clone()), element)
             .map_err(|e| e.at(arg.site))?
             .code;
         let actual = rows(&source);
-        let body = if !heap(kind) && !batch_conversion {
+        let body = if !priority && !batch_conversion {
             format!("for (const auto& {item} : ({actual})) {recv}.push({cast});")
         } else {
             let batch = scope.fresh("adaptor_batch");
             let copied = scope.fresh("adaptor_element");
-            let (check, append) = if heap(kind) {
+            let (check, append) = if priority {
                 scope.effects.add("HEAP_BATCH");
                 (
                     finite(&self.records, scope, element, &copied),
@@ -585,10 +607,18 @@ impl Checker<'_> {
                 "std::vector<{ty}> {batch}; for (const auto& {item} : ({actual})) {{ {ty} {copied} = {cast}; {check}{batch}.push_back(std::move({copied})); }} {append}"
             )
         };
-        Ok(Value::new(
-            format!("([&]() {{ auto&& {recv} = {}; {body} }}())", receiver.code),
-            Type::named("void"),
-        ))
+        let call = if native_heap {
+            // The real queue (including its comparator) stays in C++.
+            // append_checked_heap accepts only its exact value_type.
+            let params = scope.fresh("heap_types");
+            format!(
+                "([&]<class... {params}>(::std::priority_queue<{params}...>& {recv}) {{ {body} }}({}))",
+                receiver.code
+            )
+        } else {
+            format!("([&]() {{ auto&& {recv} = {}; {body} }}())", receiver.code)
+        };
+        Ok(Value::new(call, Type::named("void")))
     }
 
     pub(super) fn adaptor_method(
@@ -608,7 +638,6 @@ impl Checker<'_> {
             .get(1..)
             .ok_or_else(|| unsupported("adaptor receiver"))?;
         let kind = receiver.ty.name.as_str();
-        let element = &receiver.ty.args[0];
         if name == "clear" {
             return Err(Diagnostic::new("この操作はコンテナに使ってください"));
         }
@@ -618,11 +647,9 @@ impl Checker<'_> {
                     "{kind}.push_range(列) と書いてください"
                 )));
             }
-            receiver.writable_in(scope, protected)?;
-            let mut guarded = protected.clone();
-            guarded.extend(receiver.origins.iter().cloned());
-            return self.adaptor_range(scope, &args[0], receiver, &guarded);
+            return self.adaptor_range(scope, &args[0], receiver, protected);
         }
+        let element = &receiver.ty.args[0];
         if heap(kind) && name == "popv" {
             if !args.is_empty() || named {
                 return Err(Diagnostic::new(format!(

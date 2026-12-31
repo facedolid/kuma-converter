@@ -29,6 +29,8 @@ pub struct Lowered {
     /// Include GNU's aggregate header only for explicit standard C++.
     /// This dependency must not switch the checked runtime to mixed lookup.
     pub gnu_standard: bool,
+    /// Known standard headers for toolchains without the GNU aggregate header.
+    pub portable_standard: std::collections::BTreeSet<&'static str>,
     /// Only pinned ACL families explicitly requested by checked source.
     pub qualified_acl: Names,
     pub roots: Names,
@@ -54,6 +56,23 @@ pub struct Linked {
     pub acl_headers: Names,
     /// True when the standalone provider was selected for this lowering.
     pub standalone: bool,
+}
+
+fn add_standard(preamble: &mut String, portable: &std::collections::BTreeSet<&'static str>) {
+    const BITS: &str = "#include <bits/stdc++.h>\n";
+    if preamble.lines().any(|line| line == BITS.trim_end()) {
+        return;
+    }
+    if portable.is_empty() {
+        preamble.insert_str(0, BITS);
+        return;
+    }
+    let mut includes = format!("#if __has_include(<bits/stdc++.h>)\n{BITS}#else\n");
+    for header in portable {
+        includes.push_str(&format!("#include <{header}>\n"));
+    }
+    includes.push_str("#endif\n");
+    preamble.insert_str(0, &includes);
 }
 
 fn simple_includes(generated: &str, entry: &mut String) {
@@ -345,14 +364,13 @@ impl Lowered {
             }
         }
         let mut preamble = self.preamble;
-        const BITS: &str = "#include <bits/stdc++.h>\n";
-        if self.gnu_standard && !preamble.lines().any(|line| line == BITS.trim_end()) {
-            preamble.insert_str(0, BITS);
+        if self.gnu_standard {
+            add_standard(&mut preamble, &self.portable_standard);
         }
         for header in &self.qualified_acl {
-            if !matches!(header.as_str(), "dsu" | "convolution" | "modint")
-                || !acl.contains_key(header)
-            {
+            let known = matches!(header.as_str(), "dsu" | "convolution" | "modint")
+                || kuma_core::CPP23_ACL.iter().any(|&(_, key)| key == header);
+            if !known || !acl.contains_key(header) {
                 return Err("未確認のACLヘッダです".into());
             }
             if !preamble

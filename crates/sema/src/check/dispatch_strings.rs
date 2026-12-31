@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     Diagnostic, Type,
-    program::Expr,
+    program::{Expr, ExprKind as E},
     scope::Scope,
     value::{Value, snapshots},
 };
@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 pub(super) fn handles(name: &str, method: bool) -> bool {
     matches!(
         (name, method),
-        ("string", false)
+        ("string" | "str", false)
             | (
                 "substr" | "compare" | "pad_start" | "pad_end" | "zfill",
                 true
@@ -228,6 +228,65 @@ impl Checker<'_> {
         })
     }
 
+    // Keep the constant expression intact. The target compiler checks
+    // narrowing against the actual signedness of its plain char type.
+    pub(in crate::check) fn braced_character(value: Value) -> Result<Value> {
+        let code = value
+            .integer
+            .ok_or_else(|| Diagnostic::new("文字コードに整数定数を指定してください"))?;
+        if i8::try_from(code).is_err() && u8::try_from(code).is_err() {
+            return Err(Diagnostic::new("文字コードが1バイトに収まりません"));
+        }
+        Ok(Value::new(
+            format!("char{{{}}}", value.code),
+            Type::named("char"),
+        ))
+    }
+
+    pub(super) fn string_list(
+        &mut self,
+        scope: &mut Scope,
+        node: &Expr<'_>,
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        let string = Type::named("string");
+        let ch = Type::named("char");
+        let single = node.args.len() == 1;
+        let standard = matches!(node.kind, E::StandardInit { .. });
+        let mut values = Vec::new();
+        for arg in &node.args {
+            let v = self.expr(
+                scope,
+                arg,
+                Some(if single { &string } else { &ch }),
+                protected,
+            )?;
+            if single && v.ty == string {
+                if matches!(node.kind, E::DirectInit { .. }) {
+                    return Ok(v);
+                }
+                return Ok(Value::new(format!("std::string({})", v.code), string));
+            }
+            if standard && values.is_empty() && v.ty == string && node.args.len() <= 3 {
+                return self.string_slice_args(scope, node, "string", protected, Some(v));
+            }
+            if standard && v.ty.is_integer() && v.integer.is_some() {
+                // initializer_list<char> wins over the fill constructor.
+                values.push(Self::braced_character(v).map_err(|e| e.at(arg.site))?);
+                continue;
+            }
+            if v.ty != ch {
+                return Err(Diagnostic::new(
+                    "文字列の波括弧には文字列1つか char の列を指定してください。繰り返しには (個数, char) を使います",
+                ).at(arg.site));
+            }
+            values.push(v);
+        }
+        snapshots(scope, &values, string, |args| {
+            format!("std::string{{{}}}", args.join(", "))
+        })
+    }
+
     pub(super) fn string_slice(
         &mut self,
         scope: &mut Scope,
@@ -236,6 +295,7 @@ impl Checker<'_> {
         plain: bool,
         protected: &BTreeSet<String>,
     ) -> Result<Value> {
+        let name = if name == "str" { "string" } else { name };
         let args = &node.args;
         let size = args.len();
         let string = Type::named("string");
@@ -301,6 +361,23 @@ impl Checker<'_> {
                 "文字列の {name} の引数を確認してください"
             )));
         }
+        self.string_slice_args(scope, node, name, protected, None)
+    }
+
+    // A qualified braced initializer has already evaluated the first
+    // argument to distinguish a character list from a substring.
+    fn string_slice_args(
+        &mut self,
+        scope: &mut Scope,
+        node: &Expr<'_>,
+        name: &str,
+        protected: &BTreeSet<String>,
+        mut first: Option<Value>,
+    ) -> Result<Value> {
+        let string = Type::named("string");
+        let args = &node.args;
+        let size = args.len();
+        let compare = name == "compare";
         let split = if !compare {
             size
         } else if size == 2 {
@@ -311,7 +388,10 @@ impl Checker<'_> {
         let mut guarded = protected.clone();
         let mut values = Vec::with_capacity(size);
         for (index, arg) in args.iter().enumerate() {
-            let val = self.expr(scope, arg, None, &guarded)?;
+            let val = match first.take() {
+                Some(value) => value,
+                None => self.expr(scope, arg, None, &guarded)?,
+            };
             if index == 0 && name == "string" && size == 2 && val.ty.is_integer() {
                 let arg = &args[1];
                 let ch = Type::named("char");

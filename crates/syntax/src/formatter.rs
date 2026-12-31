@@ -41,12 +41,15 @@ fn clear_locations(value: &mut Value) {
         Value::List(v) | Value::Tuple(v) => v.iter_mut().for_each(clear_locations),
         Value::Map(v) => v.values_mut().for_each(clear_locations),
         Value::Indices(v) => v.values_mut().for_each(clear_locations),
-        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Str(_) => {}
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Cpp23(_) => {}
     }
 }
 
-fn inspect(source: &str) -> Result<(Parser, Vec<Node>, Vec<Token>), KumaError> {
-    let mut parser = Parser::new(source, ParseOptions::default())?;
+fn inspect(
+    source: &str,
+    options: ParseOptions,
+) -> Result<(Parser, Vec<Node>, Vec<Token>), KumaError> {
+    let mut parser = Parser::new(source, options)?;
     // Snapshot before the parser can split a nested template's closing ">>".
     let tokens = parser.tokens().to_vec();
     let mut tree = parser.program()?;
@@ -334,18 +337,29 @@ pub fn format_with_mode(
     if crate::uses_cpp(source, false, false)? {
         return mixed::format_main(source, unit);
     }
-    pure(source, unit)
+    pure(source, unit, ParseOptions::default())
 }
 
 /// Normalize line endings, trim unprotected trailing spaces, and optionally
 /// convert structural indentation. Accepts "keep", "2", "4", or "tab".
 pub fn format_pure(source: &str, indent: &str) -> Result<String, KumaError> {
-    pure(source, indent_unit(indent)?)
+    pure(source, indent_unit(indent)?, ParseOptions::default())
 }
 
-fn pure(source: &str, unit: &str) -> Result<String, KumaError> {
+/// Use the same grammar for both syntax-equivalence checks in v2 buffers.
+pub fn format_pure_v2(source: &str, indent: &str) -> Result<String, KumaError> {
+    let unit = indent_unit(indent)?;
+    // An implicit C++ statement owns its original token gaps, comments and
+    // literals. Like an explicit island, preserve that buffer byte-for-byte.
+    if crate::cpp23::present(source) {
+        return Ok(source.to_owned());
+    }
+    pure(source, unit, ParseOptions::v2())
+}
+
+fn pure(source: &str, unit: &str, options: ParseOptions) -> Result<String, KumaError> {
     let original = source.replace("\r\n", "\n").replace('\r', "\n");
-    let (parser, tree, tokens) = inspect(&original)?;
+    let (parser, tree, tokens) = inspect(&original, options.clone())?;
     let chars: Vec<_> = original.chars().collect();
     let spans = protected_spans(&chars, &tokens)?;
     let style = if unit.is_empty() {
@@ -355,7 +369,7 @@ fn pure(source: &str, unit: &str) -> Result<String, KumaError> {
     };
     drop(parser);
     let candidate = rewrite(&chars, &spans, style, unit)?;
-    let (_, checked_tree, checked_tokens) = inspect(&candidate).map_err(|failure| {
+    let (_, checked_tree, checked_tokens) = inspect(&candidate, options).map_err(|failure| {
         let location = failure
             .token
             .and_then(|t| code_tokens(&tokens).find(|u| u.line == t.line).cloned());

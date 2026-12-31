@@ -53,6 +53,10 @@ functions! {
         "iota": "a.begin(), a.end(), value" => "void",
     },
     "iterator" => {
+        "distance": "first, last" => "i64",
+        "next": "it, n" => "iterator",
+        "prev": "it, n" => "iterator",
+        "advance": "it, n" => "void",
         "begin": "a" => "iterator",
         "end": "a" => "iterator",
         "cbegin": "a" => "const_iterator",
@@ -145,10 +149,10 @@ pub fn function(name: &str) -> Option<&'static Function> {
 }
 
 pub fn is_header(name: &str) -> bool {
-    matches!(
-        name,
-        "bits/stdc++.h" | "ranges" | "iostream" | "exception" | "stdexcept"
-    ) || TYPES.iter().any(|&(_, header)| name == header)
+    name == "bits/stdc++.h"
+        || kuma_core::CPP23_HEADERS.contains(&name)
+        || crate::cpp23::STD.iter().any(|&(_, header)| name == header)
+        || TYPES.iter().any(|&(_, header)| name == header)
         || FUNCTIONS.iter().any(|entry| entry.header == name)
 }
 
@@ -156,27 +160,103 @@ pub fn is_header(name: &str) -> bool {
 /// grammar. Inspect only the qualified paths left after masking literals and
 /// comments. Never derive an include path from an arbitrary identifier.
 pub fn qualified_headers(source: &str) -> (bool, std::collections::BTreeSet<&'static str>) {
+    observe_headers(source, |_| {})
+}
+
+/// Observe qualified names and the possible standard names of an explicit
+/// using-directive. This selects headers, never visibility or source paths.
+pub fn observe_headers(
+    source: &str,
+    mut std_name: impl FnMut(&str),
+) -> (bool, std::collections::BTreeSet<&'static str>) {
     let mut standard = false;
     let mut acl = std::collections::BTreeSet::new();
-    if !source.contains("::") || !(source.contains("std") || source.contains("atcoder")) {
+    let directive =
+        source.contains("using") && source.contains("namespace") && source.contains("std");
+    if !directive
+        && (!source.contains("::") || !(source.contains("std") || source.contains("atcoder")))
+    {
         return (standard, acl);
     }
     let code = crate::code_mask(source, Default::default()).text;
     let word = |ch: char| ch == '_' || ch.is_alphanumeric();
+    if directive {
+        if let Ok(tokens) = crate::lex_native(&code) {
+            let tokens: Vec<_> = tokens.iter().filter(|t| t.kind != "NEWLINE").collect();
+            if tokens.windows(3).enumerate().any(|(i, t)| {
+                t[0].text == "using"
+                    && t[1].text == "namespace"
+                    && (t[2].text == "std"
+                        || t[2].text == "::" && tokens.get(i + 3).is_some_and(|t| t.text == "std"))
+            }) {
+                standard = true;
+                for token in tokens {
+                    if token.kind == "IDENT"
+                        && !matches!(
+                            token.text.as_str(),
+                            "print" | "println" | "read" | "write" | "input"
+                        )
+                    {
+                        std_name(&token.text);
+                    }
+                }
+            }
+        }
+    }
     for (i, _) in code.match_indices("::") {
         let head = code[..i].trim_end();
-        if let Some(before) = head.strip_suffix("std") {
-            standard |= !before.ends_with(word);
-        } else if let Some(before) = head.strip_suffix("atcoder") {
-            if before.ends_with(word) {
-                continue;
-            }
+        let name = || {
             let tail = code[i + 2..].trim_start();
-            let name = &tail[..tail.find(|ch| !word(ch)).unwrap_or(tail.len())];
-            if let Some(header) = crate::acl::header(name) {
+            &tail[..tail.find(|ch| !word(ch)).unwrap_or(tail.len())]
+        };
+        if head
+            .strip_suffix("std")
+            .is_some_and(|before| !before.ends_with(word))
+        {
+            standard = true;
+            std_name(name());
+        } else if head
+            .strip_suffix("atcoder")
+            .is_some_and(|before| !before.ends_with(word))
+        {
+            let name = name();
+            if let Some(header) =
+                crate::acl::header(name).or_else(|| crate::cpp23::header("atcoder", name))
+            {
                 acl.insert(header);
             }
         }
     }
     (standard, acl)
+}
+
+/// Known libc++ alternatives for automatically included libstdc++ facilities.
+/// Only constants can become paths, never the observed identifier itself.
+pub fn portable_headers(name: &str, headers: &mut std::collections::BTreeSet<&'static str>) {
+    let header = match name {
+        "ranges" => {
+            headers.extend(["algorithm", "numeric", "ranges"]);
+            return;
+        }
+        "integral" | "same_as" | "floating_point" | "convertible_to" => "concepts",
+        "coroutine_handle" | "suspend_always" | "suspend_never" => "coroutine",
+        "strong_ordering" | "weak_ordering" | "partial_ordering" => "compare",
+        "setprecision" | "setw" | "setfill" | "quoted" => "iomanip",
+        "fixed" | "hex" | "dec" | "boolalpha" | "noboolalpha" => "ios",
+        "exception" | "bad_exception" => "exception",
+        "bad_alloc" | "bad_array_new_length" => "new",
+        "logic_error" | "runtime_error" | "out_of_range" | "invalid_argument" | "domain_error"
+        | "length_error" | "range_error" | "overflow_error" | "underflow_error" => "stdexcept",
+        "type_info" | "bad_cast" | "bad_typeid" => "typeinfo",
+        name => {
+            let Some(header) = type_header(name)
+                .or_else(|| function(name).map(|f| f.header))
+                .or_else(|| crate::cpp23::header("std", name))
+            else {
+                return;
+            };
+            header
+        }
+    };
+    headers.insert(header);
 }

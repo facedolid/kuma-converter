@@ -81,25 +81,14 @@ impl Checker<'_> {
         hint: Option<&Type>,
         protected: &BTreeSet<String>,
     ) -> Result<Value> {
-        if matches!(node.kind, E::DefaultInit | E::DirectInit { .. }) {
+        if matches!(node.kind, E::DefaultInit) {
             let ty = hint
                 .filter(|ty| family(&ty.name))
                 .ok_or_else(|| unsupported("imos initializer"))?;
             scope.effects.annotation(ty);
-            return match (&node.kind, node.args.as_slice()) {
-                (E::DefaultInit, []) => Ok(Value::new("{}", ty.clone())),
-                (E::DirectInit { .. }, []) => {
-                    let cpp = ty.cpp().ok_or_else(|| unsupported(&ty.name))?;
-                    Ok(Value::new(
-                        format!("std::type_identity_t<{cpp}>{{}}"),
-                        ty.clone(),
-                    ))
-                }
-                (E::DirectInit { .. }, [arg]) => self.expr(scope, arg, Some(ty), protected),
-                _ => Err(Diagnostic::new(
-                    "この型の直接初期化には値を1つ指定してください",
-                )),
-            };
+            // The zero-size constructor is explicit.
+            let cpp = ty.cpp().ok_or_else(|| unsupported(&ty.name))?;
+            return Ok(Value::new(format!("{cpp}{{}}"), ty.clone()));
         }
         let (name, method, types, keyword) = match &node.kind {
             E::Call {

@@ -228,6 +228,9 @@ impl<'a> NativeBodies<'a> {
             return true;
         };
         matches!(before.text.as_str(), "return" | "co_return")
+            || matches!(before.text.as_str(), "print" | "println")
+                && before.line == self.tokens[i].line
+                && before.column + before.text.len() < self.tokens[i].column
             || !(matches!(
                 before.kind.as_str(),
                 "IDENT" | "NUMBER" | "STRING" | "CPP_LITERAL"

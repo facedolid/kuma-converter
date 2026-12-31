@@ -68,7 +68,13 @@ pub enum ExprKind<'a> {
         braced: bool,
     },
     DefaultInit,
+    /// A println statement that can instead reference a local value.
+    ContextualPrintln {
+        bound: Box<Expr<'a>>,
+        parenthesized: bool,
+    },
     Native(Option<&'a str>),
+    NativeInteger(&'a kuma_syntax::cpp23::Fragment),
     /// Original argument spellings, in source order, for the LOCAL diagnostic.
     Trace(Vec<&'a str>),
     ExceptionValue(&'a str),
@@ -248,10 +254,12 @@ impl<'a> Expr<'a> {
                 | ExprKind::Index
                 | ExprKind::Slice(_)
                 | ExprKind::Native(_)
+                | ExprKind::NativeInteger(_)
                 | ExprKind::Trace(_)
                 | ExprKind::Invoke { .. }
                 | ExprKind::DirectInit { .. }
                 | ExprKind::DefaultInit
+                | ExprKind::ContextualPrintln { .. }
                 | ExprKind::Acl { .. }
                 | ExprKind::AclVectorList
                 | ExprKind::StandardInit { .. }
@@ -291,6 +299,12 @@ pub struct Handler<'a> {
 
 #[derive(Debug)]
 pub enum StatementKind<'a> {
+    Cpp23 {
+        part: &'a kuma_syntax::cpp23::Fragment,
+        args: Vec<Expr<'a>>,
+        body: Vec<Statement<'a>>,
+        otherwise: Vec<Statement<'a>>,
+    },
     Record {
         name: &'a str,
         fields: Vec<(Location, &'a str, Vec<&'a str>)>,
@@ -350,6 +364,7 @@ pub enum StatementKind<'a> {
         otherwise: Vec<Statement<'a>>,
     },
     While {
+        post_test: bool,
         initializer: Option<Box<Statement<'a>>>,
         test: Expr<'a>,
         body: Vec<Statement<'a>>,

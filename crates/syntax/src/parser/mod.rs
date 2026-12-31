@@ -98,8 +98,22 @@ fn direct_scalar(name: &str) -> bool {
 pub(crate) fn is_bare_call(name: &str) -> bool {
     names::BARE.contains(&name)
 }
+// Normalize a complete, already delimited C++ storage type with exactly
+// the same rules as a checked v2 declaration. No expression is reparsed.
+pub(crate) fn storage_annotation(tokens: &[Token]) -> Option<String> {
+    let mut input = tokens.to_vec();
+    input.push(Token::new("EOF", "", 1, 1, 0));
+    let mut parser = Parser::from_tokens("", ParseOptions::v2(), input, Default::default());
+    let ty = parser.type_name().ok()?;
+    (parser.current().kind == "EOF").then_some(ty)
+}
 pub(crate) fn is_std_type(name: &str) -> bool {
     types::std_type_header(name).is_some()
+}
+pub(crate) fn is_std_exception(name: &str) -> bool {
+    names::EXCEPTIONS
+        .iter()
+        .any(|s| s.strip_prefix("std::") == Some(name))
 }
 pub(crate) fn std_header(name: &str) -> Option<&'static str> {
     crate::standard::function(name).map(|entry| entry.header)
@@ -119,6 +133,7 @@ type Mark = (usize, usize, usize);
 
 pub struct Parser {
     tokens: Vec<Token>,
+    fragments: crate::cpp23::Fragments,
     position: usize,
     lines: Vec<String>,
     group_depth: usize,
@@ -168,6 +183,20 @@ pub struct Parser {
 impl Parser {
     pub fn new(source: &str, options: ParseOptions) -> Result<Self, KumaError> {
         let tokens = lex(source, options.cpp)?;
+        Ok(Self::from_tokens(
+            source,
+            options,
+            tokens,
+            Default::default(),
+        ))
+    }
+
+    pub(crate) fn from_tokens(
+        source: &str,
+        options: ParseOptions,
+        tokens: Vec<Token>,
+        fragments: crate::cpp23::Fragments,
+    ) -> Self {
         let mode = source_mode(source, options.mode);
         let pure_mode = !options.cpp && mode == Mode::Auto;
         let marker = !options.cpp && mode == Mode::Mixed && source.starts_with("// kuma: mixed\n");
@@ -181,8 +210,9 @@ impl Parser {
             user_types.extend(names::USER_TYPES.iter().map(|&s| s.to_owned()));
         }
         user_types.extend(options.extra_types);
-        Ok(Self {
+        Self {
             tokens,
+            fragments,
             position: 0,
             lines: source
                 .replace("\r\n", "\n")
@@ -233,7 +263,7 @@ impl Parser {
             write_literal: None,
             sites: None,
             receiver_probe: false,
-        })
+        }
     }
     /// Prepare a legacy C++ parser. Call program() to read the complete file.
     /// For native expressions and declaration trials, use the same cursor. Include function-like macros supplied by the caller
@@ -370,7 +400,9 @@ impl Parser {
         self.restore_type_trial(pos, depth, n)
     }
     fn known_type(&self, name: &str) -> bool {
-        names::TYPES.contains(&name) || self.user_types.contains(name)
+        names::TYPES.contains(&name)
+            || self.user_types.contains(name)
+            || self.pure_mode && self.pure_v2 && matches!(name, "unsigned" | "signed")
     }
     fn matching_paren(&self) -> Option<usize> {
         self.closing_paren(self.position)
@@ -392,8 +424,10 @@ impl Parser {
         None
     }
     fn at_end(&self) -> bool {
-        matches!(self.current().kind.as_str(), "NEWLINE" | "EOF")
-            || matches!(self.text(), ";" | "}")
+        Self::ends_statement(self.current())
+    }
+    fn ends_statement(token: &Token) -> bool {
+        matches!(token.kind.as_str(), "NEWLINE" | "EOF") || matches!(token.text.as_str(), ";" | "}")
     }
     fn nested<T: Send>(
         &mut self,

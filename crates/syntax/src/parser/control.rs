@@ -34,6 +34,15 @@ impl Parser {
         let start = self.expect("if")?;
         let (initializer, condition) = self.control_header("if")?;
         let body = self.block(&start)?;
+        let otherwise = self.else_body(&start)?;
+        Ok(Node::new("if", start)
+            .with_children(vec![condition])
+            .with("body", body)
+            .with("else", otherwise)
+            .with("initializer", initializer))
+    }
+
+    pub(super) fn else_body(&mut self, start: &Token) -> Result<Vec<Node>, KumaError> {
         let after_body = self.position;
         self.newlines();
         let otherwise = if self.text() == "else" && self.current().indent >= start.indent {
@@ -47,6 +56,13 @@ impl Parser {
             self.take();
             if self.text() == "if" {
                 vec![self.nested(Self::if_statement)?]
+            } else if self.current().kind == "CPP23"
+                && self
+                    .fragments
+                    .get(&(self.current().line, self.current().column))
+                    .is_some_and(|(_, part)| part.form() == crate::cpp23::Form::If)
+            {
+                vec![self.statement(false, &[])?]
             } else {
                 self.block(&alternative)?
             }
@@ -54,11 +70,7 @@ impl Parser {
             self.position = after_body;
             Vec::new()
         };
-        Ok(Node::new("if", start)
-            .with_children(vec![condition])
-            .with("body", body)
-            .with("else", otherwise)
-            .with("initializer", initializer))
+        Ok(otherwise)
     }
 
     pub(super) fn control_header(
@@ -138,6 +150,7 @@ impl Parser {
             self.restore(mark);
         }
         let readonly = self.accept("const");
+        let standard = self.standard_type_head(0);
         let trial = self.type_name().and_then(|ty| {
             self.soft_newlines();
             let name = self.identifier()?;
@@ -151,7 +164,7 @@ impl Parser {
                 return Ok(None);
             }
         };
-        let value = self.typed_initial_value(&ty)?;
+        let value = self.typed_initial_value(&ty, standard)?;
         let init = Node::new("declare", start)
             .with_value(vec![name.text.clone()])
             .with_children(vec![value])

@@ -94,6 +94,14 @@ impl Checker<'_> {
                 self.validate_arrow(scope, n)?;
                 Ok(Value::new("", Type::named("function")))
             }
+            (E::NativeInteger(part), args) => {
+                let ctx = check::Context {
+                    protected: protected.clone(),
+                    ..Default::default()
+                };
+                let code = self.cpp23(scope, part, args, &ctx, false)?;
+                Ok(Value::new(code, Type::named("i64")))
+            }
             (E::Native(annotation), _) => self.native(scope, n, *annotation, protected),
             (E::Standard(name), _) if check::standard::search_iterator(name) => {
                 self.iterator(scope, n, name, protected)

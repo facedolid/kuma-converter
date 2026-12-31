@@ -15,6 +15,18 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
+fn with_buckets(scope: &mut Scope, ty: &Type, n: Value) -> Result<Value> {
+    let storage = cpp(ty)?;
+    scope.effects.add("STOCK_VECTOR_INDEX");
+    Ok(Value::new(
+        format!(
+            "{storage}(::kuma_rt::checked_vector_index({}, {storage}{{}}.max_bucket_count(), true, \"bucket count out of range\"))",
+            n.code
+        ),
+        ty.clone(),
+    ))
+}
+
 fn is_map(name: &str) -> bool {
     matches!(name, "multimap" | "unordered_map" | "unordered_multimap")
 }
@@ -140,6 +152,17 @@ impl Checker<'_> {
                 source.ty.owned(false).map_err(|e| e.at(arg.site))?;
                 return Ok(source);
             }
+            if kind.starts_with("unordered_") && source.ty.is_integer() {
+                return with_buckets(scope, ty, source);
+            }
+            // The single-sequence shorthand belongs to Kuma declarations.
+            // A qualified constructor expression needs a copy or a range.
+            if matches!(node.kind, E::StandardInit { .. }) {
+                return Err(
+                    Diagnostic::new(format!("{kind} のコピー元は同じ型にしてください"))
+                        .at(arg.site),
+                );
+            }
             let call = Expr {
                 site: node.site,
                 kind: E::Call {
@@ -229,6 +252,13 @@ impl Checker<'_> {
                 if copy == Some(&row.ty) {
                     row.ty.owned(false).map_err(|e| e.at(item.site))?;
                     return Ok(row);
+                }
+                if copy.is_some()
+                    && kind.starts_with("unordered_")
+                    && row.ty.is_integer()
+                    && row.integer.is_some_and(|n| n >= 0)
+                {
+                    return with_buckets(scope, ty, row);
                 }
                 if !matches!(row.ty.name.as_str(), "pair" | "tuple") || row.ty.args.len() != 2 {
                     return Err(invalid());

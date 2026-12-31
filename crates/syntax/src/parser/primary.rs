@@ -27,6 +27,27 @@ impl Parser {
                 return Ok(node);
             }
         }
+        if self.current().kind == "CPP23_INTEGER" {
+            let start = self.take();
+            let (anchor, part) = self
+                .fragments
+                .get(&(start.line, start.column))
+                .filter(|(_, p)| p.form() == crate::cpp23::Form::Integer)
+                .ok_or_else(|| self.err("C++の整数式と原文の位置が一致しません"))?
+                .clone();
+            let mut operands = Vec::new();
+            while self.current().kind == "CPP23_OPERAND" {
+                self.take();
+                operands.push(self.expression(0)?);
+            }
+            if self.current().kind != "CPP23_END" {
+                return Err(self.err("C++の整数式が閉じていません"));
+            }
+            self.take();
+            return Ok(Node::new("cpp23_integer", anchor)
+                .with_children(operands)
+                .with_value(Value::Cpp23(part)));
+        }
         if self.write_literal == Some(self.position) {
             let t = self.take();
             return self.parse_interpolation(t);
@@ -51,6 +72,17 @@ impl Parser {
         }
         if self.pure_v2 && self.text() == "std" && self.standard_type_head(0) {
             return self.standard_init();
+        }
+        if self.pure_mode
+            && self.pure_v2
+            && self.standard_headers.contains("ac.hpp")
+            && matches!(self.text(), "greater" | "less")
+            && !self.user_types.contains(self.text())
+            && self.next(1) == "<"
+            && self.next(2) == ">"
+            && matches!(self.next(3), "{" | "(")
+        {
+            return self.standard_call();
         }
         let token = self.take();
         if matches!(token.kind.as_str(), "NUMBER" | "STRING" | "CHAR")
@@ -213,10 +245,10 @@ impl Parser {
         } else {
             self.type_name()?
         };
-        let braced = self.text() == "{";
-        let (args, kwargs) = self.arguments(Arguments {
+        let mut braced = self.text() == "{";
+        let (mut args, kwargs) = self.arguments(Arguments {
             opening: braced.then_some("{"),
-            brace_elements: braced.then_some("direct_init"),
+            brace_elements: (braced || self.pure_v2).then_some("direct_init"),
             ..Default::default()
         })?;
         if !kwargs.is_empty() {
@@ -224,6 +256,16 @@ impl Parser {
                 KumaError::new("標準型の初期値には位置引数を指定してください", name)
                     .with_code("KUMA_V2_CPP"),
             );
+        }
+        // The single list initializes the container itself. For queue and
+        // stack the list instead constructs their underlying deque.
+        if !braced
+            && args.len() == 1
+            && args[0].kind == "direct_init"
+            && !matches!(name.text.as_str(), "queue" | "stack")
+        {
+            args = args.remove(0).children;
+            braced = true;
         }
         Ok(Node::new("std_init", name)
             .with_value(spelling)

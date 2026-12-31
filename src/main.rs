@@ -34,6 +34,74 @@ fn reference(repository: &str, revision: &str) -> Result<String> {
     ))
 }
 
+// Desktop only. The Mobile worker still calls render() on a separately
+// checked Kuma program. A C++ file never falls back from a failed Kuma
+// parse, and no runtime, using-directive or generated main is injected.
+fn native_archive(
+    name: &str,
+    text: &str,
+    refs: &References,
+    providers: &Providers,
+) -> Result<String> {
+    if !name.ends_with(".kuma")
+        || name.contains(['/', '\\'])
+        || name.chars().any(char::is_control)
+        || text.contains('\0')
+        || text.len() > LIMIT
+    {
+        return Err(error(
+            "保存した .kuma ファイルとサイズ上限を確認してください",
+        ));
+    }
+    let source = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let edits =
+        kuma_syntax::cpp23::desktop_archive_edits(source).map_err(|e| source_error(e.into()))?;
+    let mut cpp = format!(
+        "// Library: {}\n// Converter: {}\n// AtCoder Library: {}\n{}#line 1\n",
+        refs.headers,
+        refs.converter,
+        refs.acl,
+        original_source_comment(text, name)
+    );
+    let archive = cpp.len();
+    let mut cursor = 0;
+    for (span, edit) in edits {
+        use kuma_syntax::cpp23::ArchiveEdit;
+        cpp.push_str(&source[cursor..span.start]);
+        cursor = span.end;
+        let (key, after) = match edit {
+            ArchiveEdit::Identifier(joined) => {
+                cpp.push_str(&joined);
+                continue;
+            }
+            ArchiveEdit::Acl { key, after } => (key, after),
+        };
+        if !providers.acl().contains_key(&key) {
+            return Err(error(format!("固定ACLにないヘッダです atcoder/{key}")));
+        }
+        let include = format!("#include <atcoder/{key}>\n");
+        let expanded =
+            kuma_codegen::inline::inline(&include, &Default::default(), providers.acl(), "", false)
+                .map_err(error)?;
+        cpp.push_str(&expanded.text);
+        cpp.push_str(&format!("\n#line {after}"));
+        if cpp.len() > LIMIT {
+            return Err(error("原文と出典を含むC++が524288バイトを超えています"));
+        }
+    }
+    cpp.push_str(&source[cursor..]);
+    if cpp.len() > LIMIT {
+        return Err(error("原文と出典を含むC++が524288バイトを超えています"));
+    }
+    // Both archive profiles pass the same installed numeric-marker check.
+    // The source comment retains the spelling of the original directive.
+    let normalized = normalize_directives(&cpp[archive..], false);
+    pair::verify_expansion(&normalized, providers.headers()).map_err(error)?;
+    cpp.truncate(archive);
+    cpp.push_str(&normalized);
+    Ok(cpp)
+}
+
 fn run() -> Result<()> {
     let mut args: Vec<_> = env::args_os().skip(1).collect();
     // Validation only. This command cannot emit, compile or authorize a frame.
@@ -72,7 +140,11 @@ fn run() -> Result<()> {
     };
     let text = fs::read_to_string(source).map_err(|e| error(e.to_string()))?;
     let providers = Providers::load(Path::new(include), Path::new(acl)).map_err(error)?;
-    let cpp = render(name, &text, local, &refs, &providers)?;
+    let cpp = if kuma_syntax::native_unit(&text, name) {
+        native_archive(name, &text, &refs, &providers)?
+    } else {
+        render(name, &text, local, &refs, &providers)?
+    };
     std::io::stdout()
         .lock()
         .write_all(cpp.as_bytes())
@@ -127,10 +199,16 @@ fn render(
         if raw.is_empty() {
             return Err(error("固定版の生成結果が空です"));
         }
-        let normalized = normalize_directives(&raw);
-        kuma_syntax::lex(&normalized, true).map_err(|e| error(e.message))?;
+        let normalized = normalize_directives(&raw, false);
+        kuma_syntax::lex_native(&normalized).map_err(|e| error(e.message))?;
         pair::verify_expansion(&normalized, providers.headers()).map_err(error)?;
-        let body = if local { raw } else { normalized };
+        // The installed frame reader permits only entry.kuma as a
+        // local name. Retain its diagnostics, not generated filenames.
+        let body = if local {
+            normalize_directives(&raw, true)
+        } else {
+            normalized
+        };
         if cpp.len() + body.len() <= LIMIT {
             cpp.push_str(&body);
             return Ok(cpp);
@@ -175,13 +253,32 @@ fn fixed_input(
             "{EXPECTED}\n  固定版では main を自動生成します。C++の main 定義を外し、Kumaの文は行頭から、C++の文は cpp {{ ... }} の中に書いてください。"
         )));
     };
-    if !view.globals.is_empty() || !view.user_macros.is_empty() || !view.bindings.is_empty() {
+    // A standard library module must be built with the caller's compiler
+    // flags. Neither a paired single-file archive nor Mobile loads a BMI.
+    if nodes
+        .iter()
+        .any(|n| n.kind == "cpp23" && n.token.text == "import")
+    {
+        return Err(error(
+            "モジュールを使う場合は対応するC++環境でインターフェースを先にビルドしてください",
+        ));
+    }
+    if !view.user_macros.is_empty() || !view.bindings.is_empty() {
         return Err(reject());
+    }
+    for (line, body) in &view.globals {
+        kuma_syntax::cpp23::check_fixed_global(body).map_err(|mut e| {
+            if let Some(t) = &mut e.token {
+                t.line += line - 1;
+            }
+            source_error(e.into())
+        })?;
     }
     for (literal, site) in &view.includes {
         let angle = literal.strip_prefix('<').and_then(|s| s.strip_suffix('>'));
         let quoted = literal.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
         let permitted = angle.is_some_and(kuma_syntax::standard::is_header)
+            || quoted.is_some_and(|h| kuma_core::CPP23_HEADERS.contains(&h))
             || angle
                 .and_then(|s| s.strip_prefix("atcoder/"))
                 .is_some_and(|s| providers.acl().contains_key(s))
@@ -200,8 +297,7 @@ fn fixed_input(
 }
 
 // Never edit comments, strings or continuations.
-fn normalize_directives(raw: &str) -> String {
-    const SUFFIX: &str = " \"entry.kuma\"";
+fn normalize_directives(raw: &str, keep_entry: bool) -> String {
     let mask = kuma_syntax::code_mask(raw, Default::default()).text;
     let mut out = String::with_capacity(raw.len());
     let mut continued = false;
@@ -220,14 +316,15 @@ fn normalize_directives(raw: &str) -> String {
         let directive = line.trim_start_matches([' ', '\t']);
         let active =
             directive.starts_with('#') && masked.trim_start_matches([' ', '\t']).starts_with('#');
-        if !continued
-            && active
-            && directive
-                .strip_prefix("#line ")
-                .and_then(|s| s.strip_suffix(SUFFIX))
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        if let Some(number) =
+            kuma_syntax::cpp23::numeric_line(directive).filter(|_| !continued && active)
         {
-            out.push_str(&line[..line.len() - SUFFIX.len()]);
+            out.push_str(&line[..line.len() - directive.len()]);
+            out.push_str("#line ");
+            out.push_str(number);
+            if keep_entry && directive.ends_with(" \"entry.kuma\"") {
+                out.push_str(" \"entry.kuma\"");
+            }
             out.push_str(&chunk[line.len()..]);
         } else {
             out.push_str(chunk);

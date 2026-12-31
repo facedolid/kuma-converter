@@ -241,7 +241,7 @@ pub fn inspect_source(
         options,
         &lines,
         &tokens,
-        view.standard_headers(),
+        view.visible_headers(),
         !view.spans.is_empty(),
     )
     .ok_or_else(|| {

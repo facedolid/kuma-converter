@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) mod editor;
 pub use editor::{Inspection, Occurrence, inspect};
+mod cpp23;
 mod effects;
 pub use effects::{Effects, HeaderFeature};
 pub(crate) mod geometry;
@@ -315,6 +316,8 @@ struct Context {
     loop_depth: usize,
     switch_depth: usize,
     in_finally: bool,
+    /// Loop and switch depths of the innermost outstanding allocation.
+    pending_delete: Option<(usize, usize)>,
     protected: BTreeSet<String>,
 }
 
@@ -485,10 +488,8 @@ fn lower_unit<'a>(
     checker.graph_fold = site;
     checker.share_projection = share_projection;
     checker.native = regions;
-    checker.standard_headers = includes
-        .iter()
-        .filter_map(|item| Some(item.strip_prefix('<')?.strip_suffix('>')?.to_owned()))
-        .collect();
+    checker.standard_headers =
+        kuma_syntax::Projection::checked_headers(includes.iter().map(String::as_str));
     if options.optimize && !options.compact_names {
         checker.facts.mode = mode;
     }
@@ -579,6 +580,7 @@ fn run<'a>(
     scope: &mut Scope,
     nodes: &'a [Statement<'a>],
 ) -> Result<(Chunk, Vec<String>)> {
+    scope.ac_header = checker.standard_headers.contains("ac.hpp");
     checker.closures.sources = capture::sources(nodes);
     let mut entries = nodes.iter().filter(|s| matches!(s.kind, S::Main(_)));
     if entries.next().is_some() {
@@ -593,6 +595,7 @@ fn run<'a>(
                     );
                 }
                 S::Function { .. } | S::Main(_) | S::Record { .. } => {}
+                S::Cpp23 { part, .. } if part.form() == kuma_syntax::cpp23::Form::Definition => {}
                 S::Unsupported(what) => return Err(unsupported(what).at(n.site)),
                 _ => {
                     return Err(Diagnostic::new(
@@ -644,7 +647,18 @@ fn run<'a>(
     for &(name, _) in &order {
         checker.resolve(scope, name)?;
     }
-    let mut prototypes = Vec::new();
+    let mut prototypes = nodes
+        .iter()
+        .filter_map(|stmt| {
+            if let S::Cpp23 { part, .. } = &stmt.kind
+                && part.form() == kuma_syntax::cpp23::Form::Definition
+            {
+                Some(cpp23::definition(part))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
     for &(name, _) in &order {
         let f = &checker.functions[name];
         let ty = f

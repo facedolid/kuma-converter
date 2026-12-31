@@ -209,6 +209,9 @@ impl Checker<'_> {
             values.push(value);
         }
         if direct {
+            for field in &self.records.get(name)?.fields[values.len()..] {
+                self.check_stored_default(&field.ty)?;
+            }
             let fields = values
                 .iter()
                 .map(|v| v.code.as_str())

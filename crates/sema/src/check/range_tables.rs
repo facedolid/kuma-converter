@@ -1568,7 +1568,8 @@ fn io_expr(node: &Expr<'_>) -> bool {
 }
 fn direct_io(stmt: &Statement<'_>) -> bool {
     match &stmt.kind {
-        S::Write(_)
+        S::Cpp23 { .. }
+        | S::Write(_)
         | S::Return {
             direct_input: true, ..
         } => true,
@@ -1594,6 +1595,7 @@ fn direct_io(stmt: &Statement<'_>) -> bool {
             initializer,
             test,
             body,
+            ..
         } => {
             initializer.as_deref().is_some_and(direct_io)
                 || io_expr(test)

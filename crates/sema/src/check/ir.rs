@@ -131,6 +131,12 @@ impl Chunk {
     pub fn mark(&mut self, site: Location, kind: &StatementKind<'_>, effects: Effects) {
         use StatementKind as S;
         let kind = match kind {
+            // These fragments live in prototypes, outside implicit main.
+            // Their source anchors must not point to an empty statement.
+            S::Cpp23 { part, .. } if part.form() == kuma_syntax::cpp23::Form::Definition => {
+                "cpp23_definition"
+            }
+            S::Cpp23 { .. } => "cpp23",
             S::Function { .. } => "function",
             S::Record { .. } => "record",
             S::Main(_) => "main_entry",
@@ -152,6 +158,9 @@ impl Chunk {
             S::EntryReturn(_) => "entry_return",
             S::Return { .. } => "return",
             S::If { .. } => "if",
+            S::While {
+                post_test: true, ..
+            } => "do_while",
             S::While { .. } => "while",
             S::CountedFor { .. } => "counted_for",
             S::For { .. } | S::ReferenceFor { .. } => "for",
@@ -174,7 +183,8 @@ impl Chunk {
                 source: None,
                 source_extent: None,
                 generated: Span::new(0, self.code.len()),
-                directive_at: (!matches!(kind, "function" | "record")).then_some(self.directive),
+                directive_at: (!matches!(kind, "function" | "record" | "cpp23_definition"))
+                    .then_some(self.directive),
                 depth: 0,
                 kind,
                 effects,

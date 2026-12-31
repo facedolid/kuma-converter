@@ -120,6 +120,7 @@ impl Checker<'_> {
         let count = self.expr(scope, arg, None, protected)?;
         let validate = validator(scope, &self.records, key, simple);
         let value = input::read_set(
+            scope,
             self.options.filename,
             node.site,
             &ty,
@@ -371,6 +372,7 @@ impl Checker<'_> {
         }
         let ty = Type::new(kind, elements);
         input::read_set(
+            scope,
             self.options.filename,
             node.site,
             &ty,

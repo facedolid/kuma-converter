@@ -18,6 +18,56 @@ fn tuple_arity(ty: &Type, count: usize) -> Result<()> {
 }
 
 impl Checker<'_> {
+    // Aggregates construct their stored members, unlike empty dynamic
+    // containers and disengaged optionals. Some checked providers (e.g.
+    // scc_graph(0)) need arguments even to create an empty storage object.
+    pub(in crate::check) fn check_stored_default(&self, ty: &Type) -> Result<()> {
+        let mut pending = vec![ty];
+        let mut seen = BTreeSet::new();
+        while let Some(item) = pending.pop() {
+            if let Some(name) = item.name.strip_prefix("record:") {
+                if seen.insert(name) {
+                    pending.extend(self.records.get(name)?.fields.iter().map(|f| &f.ty));
+                }
+                continue;
+            }
+            match item.name.as_str() {
+                "pair" | "tuple" => pending.extend(&item.args),
+                "array" if item.args[1].name != "0" => pending.push(&item.args[0]),
+                "rolling_hash"
+                | "k_smallest_sum"
+                | "heavy_light"
+                | "range_min_static"
+                | "wavelet_matrix"
+                | "weighted_wavelet_matrix"
+                | "subset_sum_counter"
+                | "sparse_table"
+                | "sliding_window_aggregation"
+                | "scc_graph"
+                | "two_sat"
+                | "max_flow"
+                | "min_cost_flow"
+                | "range_add_range_sum"
+                | "range_add_range_min"
+                | "range_add_range_max"
+                | "range_assign_range_min"
+                | "range_assign_range_sum"
+                | "connected_components_result"
+                | "strongly_connected_components_result"
+                | "grid_bfs_result"
+                | "shortest_path_result"
+                | "bellman_ford_result"
+                | "floyd_warshall_result" => {
+                    return Err(Diagnostic::new(format!(
+                        "{item} の要素には初期値が必要です"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn initializer(
         &mut self,
         scope: &mut Scope,
@@ -27,17 +77,28 @@ impl Checker<'_> {
     ) -> Result<Value> {
         let ty = hint.ok_or_else(|| unsupported("untyped initializer"))?;
         let E::DirectInit { braced } = n.kind else {
+            if matches!(ty.name.as_str(), "pair" | "tuple" | "array")
+                || ty.name.starts_with("record:")
+            {
+                self.check_stored_default(ty)?;
+            }
             return self.typed_initializer(scope, n, ty, protected);
         };
         let args = n.args.as_slice();
         if args.is_empty() && ty.name != "void" {
+            self.check_stored_default(ty)?;
             let cpp = ty.cpp().ok_or_else(|| unsupported("initializer type"))?;
             return Ok(Value::new(
                 format!("std::type_identity_t<{cpp}>{{}}"),
                 ty.clone(),
             ));
         }
+        if let Some(value) = self.iterator_constructor(scope, n, ty, protected)? {
+            return Ok(value);
+        }
         match ty.name.as_str() {
+            "string" if braced => self.string_list(scope, n, protected),
+            "string" if args.len() > 1 => self.string_slice(scope, n, "string", true, protected),
             kind if check::map_entries::associative(kind) => {
                 self.direct_associative(scope, n, ty, braced, protected)
             }
@@ -150,7 +211,9 @@ impl Checker<'_> {
             kind if check::adaptors::handles(kind) => {
                 return self.adaptor(scope, n, hint, protected);
             }
-            "imos" | "imos2d" => return self.dispatch_imos(scope, n, hint, protected),
+            "imos" | "imos2d" if matches!(n.kind, E::DefaultInit) => {
+                return self.dispatch_imos(scope, n, hint, protected);
+            }
             "sparse_table" | "disjoint_sparse_table" | "sliding_window_aggregation" => {
                 return self.range_tables(scope, n, hint, protected);
             }
@@ -178,9 +241,114 @@ impl Checker<'_> {
                     "この型の直接初期化には値を1つ指定してください",
                 ));
             };
-            return self.expr(scope, argument, Some(ty), protected);
+            let value = self.expr(scope, argument, Some(ty), protected)?;
+            let paren = matches!(n.kind, E::DirectInit { braced: false });
+            // Only explicit direct initialization can request a numeric
+            // conversion. Do not relax assignment or list narrowing.
+            if name == "char" && value.ty.is_integer() && !paren {
+                return Self::braced_character(value).map_err(|e| e.at(argument.site));
+            }
+            if name == "char" && value.ty.is_integer()
+                || matches!(name, "i32" | "i64")
+                    && (value.ty.name == "char"
+                        || paren && matches!(value.ty.name.as_str(), "f64" | "ld"))
+            {
+                return Self::explicit_numeric(scope, name, value);
+            }
+            return Ok(value);
         }
-        Err(unsupported("record initializer"))
+        self.direct_constructor(scope, n, ty, protected)
+    }
+
+    // Some storage types have a checked factory but no special list syntax.
+    // Resolve operands once so a copy can win before the size/sequence
+    // overload. Do not resolve a constructor as a user function of that name.
+    fn direct_constructor(
+        &mut self,
+        scope: &mut Scope,
+        n: &Expr<'_>,
+        ty: &Type,
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        let name = ty.name.as_str();
+        let mut args = Vec::new();
+        for arg in &n.args {
+            let target = match (&arg.kind, name) {
+                (
+                    E::Array,
+                    "coordinate_compressor"
+                    | "range_min_static"
+                    | "wavelet_matrix"
+                    | "weighted_wavelet_matrix",
+                ) => Some(Type::new("vec", ty.args.clone())),
+                (E::Array, "prefix2d") => {
+                    Some(Type::new("vec", vec![Type::new("vec", ty.args.clone())]))
+                }
+                (E::Array, "rolling_hash") => Some(Type::new("vec", vec![Type::named("char")])),
+                // Graph and range constructors already know how to supply
+                // their own element type to an empty sequence literal.
+                (E::Array, _) if arg.args.is_empty() => {
+                    args.push(Expr {
+                        site: arg.site,
+                        kind: E::Array,
+                        args: vec![],
+                    });
+                    continue;
+                }
+                _ => None,
+            };
+            let value = self.expr(scope, arg, target.as_ref(), protected)?;
+            if n.args.len() == 1 && &value.ty == ty {
+                value.ty.owned(false)?;
+                return Ok(value);
+            }
+            args.push(check::reference::resolved(arg.site, value));
+        }
+        let constructor = name
+            .strip_prefix("geo:")
+            .filter(|&shape| shape != "Affine2")
+            .and_then(check::geometry::shape)
+            .map_or(name, |(api, _)| api);
+        let call = Expr {
+            site: n.site,
+            kind: E::Call {
+                name: constructor,
+                method: false,
+                types: vec![],
+            },
+            args,
+        };
+        let hint = Some(ty);
+        match name {
+            _ if constructor != name => self.math_geometry(scope, &call, protected),
+            "bitset" => self.bitset_constructor(scope, &call, &[&ty.args[0].name], protected),
+            "imos" | "imos2d" => self.dispatch_imos(scope, &call, hint, protected),
+            "random_engine" => self.random_ops(scope, &call, protected),
+            "aho_corasick" => self.automaton(scope, &call, protected),
+            "heavy_light" => self.graph_hld(scope, &call, protected),
+            "lowest_common_ancestor" | "functional_graph_info" => {
+                self.dispatch_graph(scope, &call, hint, protected)
+            }
+            "functional_graph_orbit" | "functional_graph_doubling" => {
+                self.graph_functional(scope, &call, protected)
+            }
+            "rolling_hash" => self.sequence_text(scope, &call, hint, protected),
+            "prefix2d" => self.prefix_lower(scope, &call, name, protected),
+            "coordinate_compressor" => self.compressor(scope, &call, hint, protected),
+            "range_min_static" => self.range_tables(scope, &call, hint, protected),
+            "k_smallest_sum" | "wavelet_matrix" | "weighted_wavelet_matrix" => {
+                self.sequence_index(scope, &call, hint, protected)
+            }
+            "subset_sum_counter" | "dp_options" => self.sequence_dp(scope, &call, hint, protected),
+            "range_add_range_sum"
+            | "range_add_range_min"
+            | "range_add_range_max"
+            | "range_assign_range_min"
+            | "range_assign_range_sum" => self.extra_acl(scope, &call, hint, protected),
+            _ => Err(Diagnostic::new(format!(
+                "{ty} の直接初期化には同じ型の値を1つ指定してください"
+            ))),
+        }
     }
 
     fn default_value(
@@ -234,7 +402,7 @@ impl Checker<'_> {
         {
             return Ok(Value::new("{}", ty.clone()));
         }
-        Err(unsupported("record initializer"))
+        Err(Diagnostic::new(format!("{ty} には初期値が必要です")))
     }
 
     pub(super) fn collection_literal(

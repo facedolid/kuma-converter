@@ -103,6 +103,14 @@ impl Resolver<'_> {
                 self.out.roots.insert(name.into());
                 writeln!(self.out.preamble, "#include \"{name}\"").unwrap();
             }
+        } else if quoted && kuma_core::CPP23_HEADERS.contains(&name) {
+            // Never read or silently bypass a source-relative namesake.
+            if self.local.get(&relative, true, 0, self.origin)?.is_some() {
+                return Err(format!(
+                    "同名のヘッダがあります。標準ヘッダは <{name}> で指定してください"
+                ));
+            }
+            writeln!(self.out.preamble, "#include <{name}>").unwrap();
         } else if quoted {
             let file = relative.rsplit('/').next().unwrap();
             let missing = || format!("手元のヘッダを確認してください {relative}");

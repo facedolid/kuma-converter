@@ -1,6 +1,61 @@
 //! Shared data for one immutable source snapshot. No I/O, parsing or rendering.
 #![forbid(unsafe_code)]
 
+/// Names and closed header keys shared by the desktop syntax and linker.
+/// The checked Kuma and Mobile ACL interfaces have their own, smaller surface.
+#[rustfmt::skip]
+pub const CPP23_ACL: &[(&str, &str)] = &[
+    ("fenwick_tree","fenwicktree"), ("segtree","segtree"), ("lazy_segtree","lazysegtree"),
+    ("mf_graph","maxflow"), ("mcf_graph","mincostflow"), ("scc_graph","scc"),
+    ("two_sat","twosat"), ("pow_mod","math"), ("inv_mod","math"), ("crt","math"),
+    ("floor_sum","math"), ("suffix_array","string"), ("lcp_array","string"),
+    ("z_algorithm","string"),
+];
+
+/// Extensionless library headers for the desktop converter. File-stream
+/// and filesystem headers remain out of the archive. A quoted fallback
+/// may only select one of these exact keys, never a path or a local file.
+/// Availability (notably <print> and <stacktrace>) depends on the toolchain.
+#[rustfmt::skip]
+pub const CPP23_HEADERS: &[&str] = &[
+    "algorithm","any","array","atomic","barrier","bit","bitset","cassert","cctype",
+    "cerrno","cfenv","cfloat","charconv","chrono","cinttypes","climits","clocale",
+    "cmath","codecvt","compare","complex","concepts","condition_variable","coroutine",
+    "csetjmp","csignal","cstdarg","cstddef","cstdint","cstdio","cstdlib","cstring",
+    "ctime","cuchar","cwchar","cwctype","deque","exception","execution","expected",
+    "flat_map","flat_set","format","forward_list","functional",
+    "future","generator","initializer_list","iomanip","ios","iosfwd","iostream",
+    "istream","iterator","latch","limits","list","locale","map","mdspan","memory",
+    "memory_resource","mutex","new","numbers","numeric","optional","ostream","print",
+    "queue","random","ranges","ratio","regex","scoped_allocator","semaphore","set",
+    "shared_mutex","source_location","span","spanstream","sstream","stack","stacktrace",
+    "stdexcept","stdfloat","stop_token","streambuf","string","string_view","strstream",
+    "syncstream","system_error","thread","tuple","type_traits","typeindex","typeinfo",
+    "unordered_map","unordered_set","utility","valarray","variant","vector","version",
+];
+
+/// A complete C++ file keeps its original bytes. Only the desktop driver
+/// accepts these extensions; fixed submissions and Mobile require .kuma.
+pub fn cpp_source(path: &std::path::Path) -> bool {
+    matches!(
+        path.extension().and_then(|s| s.to_str()),
+        Some(
+            "cpp"
+                | "cc"
+                | "cp"
+                | "cxx"
+                | "c++"
+                | "C"
+                | "CPP"
+                | "cppm"
+                | "ccm"
+                | "cxxm"
+                | "c++m"
+                | "ixx"
+        )
+    )
+}
+
 mod position;
 pub use position::{
     DiagnosticRanges, LineIndex, Position, Span, Utf16Position, Utf16Range, Version1Range,

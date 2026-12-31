@@ -52,7 +52,11 @@ pub fn close_completion_probe(
     probe: &str,
     finish_control_headers: bool,
 ) -> Result<String, KumaError> {
-    let tokens = lex(probe, true)?;
+    let tokens = if probe.is_ascii() {
+        lex(probe, true)?
+    } else {
+        crate::lex_native(probe)?
+    };
     let mut stack: Vec<Frame> = Vec::new();
     let mut previous = "";
     let mut switch_body = false;

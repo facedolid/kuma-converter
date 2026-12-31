@@ -147,6 +147,19 @@ impl Parser {
         Ok(ty)
     }
 
+    pub(super) fn ac_type(&self, name: &str) -> Option<&'static str> {
+        if !self.pure_mode
+            || !self.pure_v2
+            || !self.standard_headers.contains("ac.hpp")
+            || self.user_types.contains(name)
+        {
+            return None;
+        }
+        crate::Projection::AC_TYPE_ALIASES
+            .iter()
+            .find_map(|&(alias, ty)| (name == alias).then_some(ty))
+    }
+
     fn read_type_name(&mut self) -> Result<String, KumaError> {
         self.soft_newlines();
         let standard = self.standard_type_head(0);
@@ -185,11 +198,36 @@ impl Parser {
         }
         let name = self.identifier()?;
         let ty = name.text.as_str();
+        if !standard {
+            if let Some(alias) = self.ac_type(ty) {
+                return Ok(alias.into());
+            }
+        }
+        if self.pure_mode && self.pure_v2 && !standard && matches!(ty, "unsigned" | "signed") {
+            let wide = self.accept("long");
+            if wide {
+                self.require("long", "64bit 整数には long long を使ってください")?;
+            }
+            self.accept("int");
+            return Ok(match (ty, wide) {
+                ("unsigned", false) => "u32",
+                ("unsigned", true) => "u64",
+                (_, false) => "i32",
+                (_, true) => "i64",
+            }
+            .into());
+        }
         if ty == "long" {
+            if self.pure_mode && self.pure_v2 && self.accept("double") {
+                return Ok("ld".into());
+            }
             self.require(
                 "long",
                 "64bit 整数には long long または ll を使ってください",
             )?;
+            if self.pure_mode && self.pure_v2 {
+                self.accept("int");
+            }
             return Ok("long long".into());
         }
         if !self.cpp && ty == "lazy_segment_tree" && self.accept("<") {

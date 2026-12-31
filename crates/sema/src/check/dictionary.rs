@@ -634,8 +634,8 @@ impl Checker<'_> {
                 (key, key)
             }
             ("vec" | "deque" | "list", [_]) if name == "insert" => {
-                return Err(unsupported(&format!("{}.{name}", receiver.ty)).with_hint(
-                    "1要素の挿入は a.insert_at(i, 値) と書きます。i は0始まりの添字です。C++のイテレータを使う場合は cpp { ... } の中で同じ列の位置を指定してください。",
+                return Err(Diagnostic::new("insert の位置には順方向イテレータを指定してください").with_hint(
+                    "添字を使うときは a.insert_at(i, 値)、同じ列のイテレータを使うときは a.insert(a.begin(), 値) のように書いてください。",
                 ));
             }
             _ => return Err(unsupported(&format!("{}.{name}", receiver.ty))),
@@ -892,13 +892,21 @@ pub(super) fn index(
     receiver: Value,
     key: Value,
     protected: &BTreeSet<String>,
+    read: bool,
 ) -> Result<IndexRead> {
     let ("dict" | "unordered_map", [target, element]) =
         (receiver.ty.name.as_str(), receiver.ty.args.as_slice())
     else {
         return Err(unsupported("dictionary index"));
     };
-    receiver.writable_in(scope, protected)?;
+    // std::map::operator[] can insert on a read. Insertion preserves
+    // existing positions into this same map. Keep traversals, hash-table
+    // rehashing, replacements and projections of a different depth guarded.
+    if read && receiver.ty.name == "dict" && receiver.iterator_owner.is_none() {
+        receiver.writable_with_owner(scope, protected, Some(&receiver.iterator_origin()))?;
+    } else {
+        receiver.writable_in(scope, protected)?;
+    }
     let key = key.convert(target, Context::Implicit)?;
     let owner = scope.fresh("tmp");
     let needle = scope.fresh("tmp");

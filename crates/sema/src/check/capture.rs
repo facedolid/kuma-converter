@@ -69,7 +69,8 @@ impl<'a> Walker<'a, '_> {
         // Record constructors and fixed builtins do not capture a name.
         // Other builtin names may denote a visible local function instead.
         if callee {
-            let shadowable = SHADOWABLE.binary_search(&name).is_ok();
+            let shadowable = SHADOWABLE.binary_search(&name).is_ok()
+                || scope.ac_header && matches!(name, "sz" | "to_string");
             if FIXED.binary_search(&name).is_ok() || (self.records.contains(&name) && !shadowable) {
                 return;
             }
@@ -231,6 +232,27 @@ impl<'a> Walker<'a, '_> {
     fn statement(&mut self, node: &'a Statement<'a>) {
         let mark = self.locals.len();
         match &node.kind {
+            S::Cpp23 {
+                part,
+                args,
+                body,
+                otherwise,
+            } => {
+                for value in args {
+                    self.expr(value);
+                }
+                for t in part.references().iter().filter_map(|(_, t)| t.as_ref()) {
+                    self.use_name(&t.text, Location::token(t.line, t.column, &t.text), false);
+                }
+                self.locals
+                    .extend(part.declarations().iter().map(|t| t.text.as_str()));
+                if part.form().is_header() {
+                    self.block(body);
+                    self.block(otherwise);
+                    self.locals.truncate(mark);
+                }
+                return;
+            }
             S::DeclareGroup(items) | S::ControlInitializers(items) => {
                 // The next initializer can refer to any earlier declarator.
                 for item in items {
@@ -291,6 +313,7 @@ impl<'a> Walker<'a, '_> {
                 initializer,
                 test,
                 body,
+                ..
             } => {
                 if let Some(init) = initializer {
                     self.statement(init);

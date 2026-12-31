@@ -221,7 +221,12 @@ impl Checker<'_> {
             let hint = literal.then(|| Type::new("vec", vec![element.clone()]));
             self.expr(scope, operand, hint.as_ref(), &guarded)?
         };
-        if !dictionary::source_type(&source.ty) {
+        // Opaque named C++ ranges are read directly, with the element type
+        // checked by the compiler. Preserve the transactional edit below.
+        let native_chars = name == "replace_with_range"
+            && matches!(operand.kind, E::Name(_))
+            && source.ty.name == kuma_syntax::cpp23::OPAQUE_TYPE;
+        if !native_chars && !dictionary::source_type(&source.ty) {
             return Err(
                 Diagnostic::new(format!("{name} には走査できる列を渡してください"))
                     .at(operand.site),
@@ -230,10 +235,12 @@ impl Checker<'_> {
         let item = scope.fresh("element");
         let batch = scope.fresh("sequence_batch");
         let recv = scope.fresh("sequence");
-        let value = Value::new(
-            &item,
-            source.ty.loop_element().map_err(|e| e.at(operand.site))?,
-        );
+        let item_type = if native_chars {
+            Type::named("char")
+        } else {
+            source.ty.loop_element().map_err(|e| e.at(operand.site))?
+        };
+        let value = Value::new(&item, item_type);
         let cast = element_cast(scope, value, &element).map_err(|e| e.at(operand.site))?;
         // Snapshot every converted row before mutation. The input may be the
         // destination itself or a view into the destination's storage.
@@ -292,7 +299,23 @@ impl Checker<'_> {
             )
             .unwrap();
         }
-        write!(body,"{} {batch}; for (const auto& {item} : {rows}) {{ if ({batch}.size() == {limit}) {too_long} {batch}.push_back({}); }} {commit}",cpp(&receiver.ty)?,cast.code).unwrap();
+        write!(
+            body,
+            "{} {batch}; for (const auto& {item} : {rows}) {{ ",
+            cpp(&receiver.ty)?
+        )
+        .unwrap();
+        if native_chars {
+            // Built-in arrays may contain a terminator. Require an explicit
+            // view length rather than guessing how many bytes to copy.
+            write!(body, "static_assert(!::std::is_array_v<::std::remove_cvref_t<decltype({rows})>> && ::std::is_same_v<::std::remove_cvref_t<decltype({item})>, char>, \"Kuma: expected a char range, e.g. std::string_view(data, size)\"); ").unwrap();
+        }
+        write!(
+            body,
+            "if ({batch}.size() == {limit}) {too_long} {batch}.push_back({}); }} {commit}",
+            cast.code
+        )
+        .unwrap();
         Ok(Value::new(
             format!("([&]() {{ {body} }}())"),
             Type::named("void"),

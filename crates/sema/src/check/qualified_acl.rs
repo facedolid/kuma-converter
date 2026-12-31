@@ -107,8 +107,9 @@ impl Checker<'_> {
             [arg] => arg,
             _ => return Err(invalid(format!("{ty} の初期値は1つ指定してください"))),
         };
-        if ty.name == "atcoder::dsu" {
-            let count = self.acl_index(scope, arg, protected)?;
+        let v = self.expr(scope, arg, None, protected)?;
+        if ty.name == "atcoder::dsu" && v.ty != ty {
+            let count = Self::checked_acl_index(v, arg)?;
             return snapshots(scope, &[count], ty, |args| {
                 let n = &args[0];
                 format!(
@@ -116,7 +117,6 @@ impl Checker<'_> {
                 )
             });
         }
-        let v = self.expr(scope, arg, None, protected)?;
         if !v.ty.is_integer() && v.ty != ty {
             return Err(invalid(format!("{ty} の初期値は整数か同じ型にしてください")).at(arg.site));
         }
@@ -130,6 +130,10 @@ impl Checker<'_> {
         protected: &BTreeSet<String>,
     ) -> Result<Value> {
         let value = self.expr(scope, arg, None, protected)?;
+        Self::checked_acl_index(value, arg)
+    }
+
+    fn checked_acl_index(value: Value, arg: &Expr<'_>) -> Result<Value> {
         if !signed_or_unsigned(&value.ty)
             || value
                 .integer

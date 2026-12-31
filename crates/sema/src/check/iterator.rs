@@ -1,11 +1,11 @@
 //! Explicit iterators are non-escaping checked positions. Only iterator-aware
 //! operands may yield one. A dereference reads a value and releases the borrow.
-use super::{Checker, Result, standard};
+use super::{Checker, Result, map_entries, standard};
 use crate::{
     Diagnostic, Type,
     program::{Expr, ExprKind as E},
     scope::Scope,
-    value::{Value, ordered, ordered_with_borrow, unsupported},
+    value::{Value, ordered, ordered_with_borrow, snapshots, unsupported},
 };
 use std::collections::BTreeSet;
 
@@ -49,6 +49,19 @@ fn container(ty: &Type) -> Option<&Type> {
     }
 }
 
+fn matching_positions<'a>(first: &'a Value, last: &Value, operation: &str) -> Result<&'a Type> {
+    if last.ty != first.ty
+        || !first.origins.is_empty()
+            && !last.origins.is_empty()
+            && first.origins.is_disjoint(&last.origins)
+    {
+        return Err(borrow(format!(
+            "{operation}の両端は同じ列の同じ型のイテレータにしてください"
+        )));
+    }
+    container(&first.ty).ok_or_else(|| borrow(format!("{operation}にはイテレータが必要です")))
+}
+
 fn random_access(owner: &Type) -> bool {
     matches!(
         owner.name.as_str(),
@@ -82,7 +95,7 @@ fn reverse(ty: &Type) -> bool {
     )
 }
 
-fn binding_only(name: &str) -> Diagnostic {
+pub(super) fn binding_only(name: &str) -> Diagnostic {
     borrow(format!(
         "{name}() はローカル変数への束縛・比較・逆参照に使ってください"
     ))
@@ -137,6 +150,343 @@ impl Checker<'_> {
         Ok(format!("({}).assign_position({});", left.code, right.code))
     }
 
+    // Preserve the integer-position string overload and key-based insert.
+    pub(super) fn is_iterator_insert(&self, scope: &Scope, node: &Expr<'_>) -> bool {
+        matches!((&node.kind, node.args.as_slice()),
+            (E::Call { name: "insert", method: true, types }, [_, pos, ..])
+                if types.is_empty() && self.position_expression(scope, pos))
+    }
+
+    fn iterator_insert(
+        &mut self,
+        scope: &mut Scope,
+        node: &Expr<'_>,
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        let [source, pos, args @ ..] = node.args.as_slice() else {
+            return Err(unsupported("insert"));
+        };
+        let receiver = self.iterator_source(scope, source, protected)?;
+        if !matches!(
+            receiver.ty.name.as_str(),
+            "vec" | "deque" | "list" | "string"
+        ) {
+            return Err(unsupported(&format!("{}.insert", receiver.ty)));
+        }
+        receiver.writable_in(scope, protected)?;
+        let mut guarded = protected.clone();
+        guarded.extend(receiver.origins.iter().cloned());
+        let position = self.iterator_operand(scope, pos, &guarded)?;
+        if container(&position.ty) != Some(&receiver.ty)
+            || reverse(&position.ty)
+            || receiver.origins.is_disjoint(&position.origins)
+        {
+            return Err(
+                borrow("insert の位置には同じ列の順方向イテレータを指定してください").at(pos.site),
+            );
+        }
+        let element = receiver.ty.loop_element()?;
+        // Hold the owner once. Materialize even a proxy (e.g. vector<bool>)
+        // before insertion can invalidate the original element.
+        let owner = scope.fresh("tmp");
+        let ty = iterator_type(&receiver.ty, false, false);
+        let call = match args {
+            [list] if matches!(list.kind, E::DirectInit { braced: true }) => {
+                let items = self.insert_list(scope, list, &element, &guarded)?;
+                scope.effects.add("ITERATOR_INSERT_LIST");
+                snapshots(scope, &[position], ty, |ns| {
+                    format!("{}.insert_list({owner}, {items})", ns[0])
+                })
+            }
+            [first, last] if self.position_expression(scope, first) => {
+                let first = self.iterator_operand(scope, first, &guarded)?;
+                guarded.extend(first.origins.iter().cloned());
+                let last = self.iterator_operand(scope, last, &guarded)?;
+                let source = matching_positions(&first, &last, "挿入範囲")?;
+                if source.loop_element()? != element {
+                    return Err(Diagnostic::new(format!(
+                        "挿入範囲の要素型を {element} に揃えてください"
+                    )));
+                }
+                scope.effects.add("ITERATOR_INSERT_RANGE");
+                snapshots(scope, &[position, first, last], ty, |ns| {
+                    format!("{}.insert_from({owner}, {}, {})", ns[0], ns[1], ns[2])
+                })
+            }
+            [item] | [_, item] => {
+                let mut operands = vec![position];
+                if let [count, _] = args {
+                    let n = self.expr(scope, count, None, &guarded)?;
+                    if !n.ty.is_integer() {
+                        return Err(
+                            Diagnostic::new("insert の個数は整数にしてください").at(count.site)
+                        );
+                    }
+                    operands.push(n);
+                    scope.effects.add("STOCK_VECTOR_INDEX");
+                }
+                let value = self.expr(scope, item, Some(&element), &guarded)?;
+                operands.push(
+                    super::vector::element_cast(scope, value, &element)
+                        .map_err(|e| e.at(item.site))?,
+                );
+                snapshots(scope, &operands, ty, |ns| {
+                    let values = if let [_, n, item] = ns {
+                        format!(
+                            "::kuma_rt::checked_vector_index({n}, {owner}.max_size() - {owner}.size(), true, \"insert: count out of range\"), {item}"
+                        )
+                    } else {
+                        format!("std::move({})", ns[1])
+                    };
+                    format!("{}.insert_into({owner}, {values})", ns[0])
+                })
+            }
+            _ => {
+                return Err(Diagnostic::new(
+                    "insert の位置の後に値、個数と値、または範囲の両端を指定してください",
+                ));
+            }
+        }?;
+        scope.effects.add("ITERATOR_INSERT");
+        Ok(Value {
+            iterator_owner: Some(receiver.iterator_origin()),
+            origins: receiver.origins,
+            ..Value::new(
+                format!(
+                    "([&]() {{ auto&& {owner} = {}; return {}; }}())",
+                    receiver.code, call.code
+                ),
+                call.ty,
+            )
+        })
+    }
+
+    // A list may initialize a single aggregate or several elements. Keep
+    // nested braces for the target overloads, including an empty list.
+    fn insert_list(
+        &mut self,
+        scope: &mut Scope,
+        list: &Expr<'_>,
+        element: &Type,
+        protected: &BTreeSet<String>,
+    ) -> Result<String> {
+        let scalar = element.is_numeric() || matches!(element.name.as_str(), "char" | "bool");
+        let mut entries = Vec::new();
+        for arg in &list.args {
+            if !scalar && matches!(arg.kind, E::DirectInit { braced: true }) {
+                entries.push(self.insert_list(scope, arg, element, protected)?);
+                continue;
+            }
+            let v = self.vector_element(scope, arg, Some(element), protected)?;
+            v.ty.owned(false).map_err(|e| e.at(arg.site))?;
+            let v = if element.name == "char" && v.ty.is_integer() {
+                Self::braced_character(v).map_err(|e| e.at(arg.site))?
+            } else if scalar {
+                v.convert(element, crate::infer::Context::Implicit)
+                    .map_err(|e| e.at(arg.site))?
+            } else {
+                v
+            };
+            entries.push(v.code);
+        }
+        Ok(format!("{{{}}}", entries.join(", ")))
+    }
+
+    // A pair of positions may initialize a container. Determine the shape
+    // before resolving either argument so a scalar count or fill is never
+    // re-evaluated, e.g. v(a.end() - a.begin(), 0).
+    fn position_expression(&self, scope: &Scope, node: &Expr<'_>) -> bool {
+        let arg = |n| self.position_expression(scope, n);
+        match (&node.kind, node.args.as_slice()) {
+            (E::Name(name), _) => scope.find(name).is_some_and(|s| s.ty.is_iterator()),
+            (
+                E::Call {
+                    name: "idx_iter",
+                    method: false,
+                    ..
+                },
+                _,
+            ) => scope.find("idx_iter").is_none() && !self.functions.contains_key("idx_iter"),
+            (
+                E::Call {
+                    name, method: true, ..
+                },
+                _,
+            ) => endpoint(name) || *name == "base" || self.is_iterator_insert(scope, node),
+            (E::Standard(name), _) => standard::returns_iterator(name),
+            (E::ScalarUpdate { .. }, [x]) => arg(x),
+            (E::Binary("+"), [x, y]) => arg(x) || arg(y),
+            (E::Binary("-"), [x, y]) => arg(x) && !arg(y),
+            _ => false,
+        }
+    }
+
+    pub(super) fn iterator_constructor(
+        &mut self,
+        scope: &mut Scope,
+        node: &Expr<'_>,
+        ty: &Type,
+        protected: &BTreeSet<String>,
+    ) -> Result<Option<Value>> {
+        let [a, b] = node.args.as_slice() else {
+            return Ok(None);
+        };
+        let adaptor = matches!(ty.name.as_str(), "queue" | "stack");
+        if !(matches!(ty.name.as_str(), "string" | "vec" | "deque" | "list")
+            || map_entries::associative(&ty.name)
+            || adaptor)
+            || !self.position_expression(scope, a)
+            || !self.position_expression(scope, b)
+        {
+            return Ok(None);
+        }
+        let first = self.iterator_operand(scope, a, protected)?;
+        let mut guarded = protected.clone();
+        guarded.extend(first.origins.iter().cloned());
+        let last = self.iterator_operand(scope, b, &guarded)?;
+        let source_item = matching_positions(&first, &last, "範囲の初期化")?.loop_element()?;
+        // Adaptors take an input range in C++23 but do not themselves
+        // expose begin/end. Do not make them iterable for this constructor.
+        let target_item = if adaptor {
+            ty.args
+                .first()
+                .cloned()
+                .ok_or_else(|| unsupported("adaptor element"))?
+        } else {
+            ty.loop_element()?
+        };
+        let scalar = |t: &Type| t.is_numeric() || matches!(t.name.as_str(), "char" | "bool");
+        if source_item.name == "string" && scalar(&target_item)
+            || target_item.name == "string" && scalar(&source_item)
+            || target_item.name == "pair" && (scalar(&source_item) || source_item.name == "string")
+        {
+            return Err(Diagnostic::new(format!(
+                "範囲の要素 {source_item} から {target_item} を構築できません"
+            ))
+            .at(a.site));
+        }
+        let target = cpp(ty)?;
+        scope.effects.add("ITERATOR_COLLECT");
+        crate::value::snapshots(scope, &[first, last], ty.clone(), |n| {
+            format!("{}.template copy_until<{target}>({})", n[0], n[1])
+        })
+        .map(Some)
+    }
+
+    /// Keep checked positions local. Do not pass the implementation's
+    /// iterator object to an unchecked standard library algorithm.
+    pub(super) fn iterator_navigation(
+        &mut self,
+        scope: &mut Scope,
+        node: &Expr<'_>,
+        name: &str,
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        let (arg, delta) = match node.args.as_slice() {
+            [arg] if matches!(name, "next" | "prev") => (arg, None),
+            [arg, delta] => (arg, Some(delta)),
+            _ => {
+                return Err(borrow(format!(
+                    "std::{name} の引数の個数を確認してください"
+                )));
+            }
+        };
+        let first = self.iterator_operand(scope, arg, protected)?;
+        let owner = container(&first.ty)
+            .ok_or_else(|| borrow(format!("std::{name} にはイテレータが必要です")))?;
+        let mut guarded = protected.clone();
+        guarded.extend(first.origins.iter().cloned());
+        if let ("distance", Some(last)) = (name, delta) {
+            let last = self.iterator_operand(scope, last, &guarded)?;
+            matching_positions(&first, &last, "std::distance")?;
+            if random_access(owner) {
+                scope.effects.add("ITERATOR_DISTANCE");
+                return ordered(scope, &[first, last], Type::named("i64"), |n| {
+                    format!("{}.distance_from({})", n[1], n[0])
+                });
+            }
+            // Comparing checks the owner. A last position which is not
+            // reachable is diagnosed by advance() when it would pass end().
+            return crate::value::snapshots(scope, &[first, last], Type::named("i64"), |n| {
+                format!(
+                    "([&]() {{ long long count = 0; while ({} != {}) {{ {}.advance(); ++count; }} return count; }}())",
+                    n[0], n[1], n[0]
+                )
+            });
+        }
+        if name == "advance" && (!matches!(arg.kind, E::Name(_)) || first.readonly) {
+            return Err(borrow(
+                "std::advance には変更できるイテレータ変数を指定してください",
+            ));
+        }
+        let offset = match delta {
+            None => Value::new("1LL", Type::named("i64")),
+            Some(n) => self.expr(scope, n, None, &guarded)?,
+        };
+        if !offset.ty.is_integer() {
+            return Err(borrow("イテレータの移動量には整数を指定してください"));
+        }
+        let backwards = name == "prev";
+        let result = if random_access(owner) {
+            shift(
+                scope,
+                if backwards { "-" } else { "+" },
+                [first.clone(), offset],
+                0,
+                true,
+            )?
+        } else {
+            let forward_only = owner.name.starts_with("unordered_");
+            if backwards && forward_only {
+                return Err(borrow(
+                    "std::prev には双方向に走査できる列を指定してください",
+                ));
+            }
+            // Preserve signed minima: walk the counter towards zero without
+            // negating it. All steps check the corresponding endpoint.
+            let forward = "advance()";
+            let reverse = "retreat()";
+            let (plus, minus) = if backwards {
+                (reverse, forward)
+            } else {
+                (forward, reverse)
+            };
+            if !forward_only {
+                scope.effects.add("ITERATOR_RETREAT");
+            }
+            let mut value = crate::value::snapshots(
+                scope,
+                &[first.clone(), offset],
+                first.ty.clone(),
+                |n| {
+                    let (it, d) = (&n[0], &n[1]);
+                    let negative = if forward_only {
+                        format!(
+                            "if ({d} < 0) throw ::std::out_of_range(\"iterator: forward only\");"
+                        )
+                    } else {
+                        format!("while ({d} < 0) {{ {it}.{minus}; ++{d}; }}")
+                    };
+                    format!(
+                        "([&]() {{ {negative} while ({d} > 0) {{ {it}.{plus}; --{d}; }} return {it}; }}())"
+                    )
+                },
+            )?;
+            value.origins.clone_from(&first.origins);
+            value.iterator_owner.clone_from(&first.iterator_owner);
+            value
+        };
+        if name == "advance" {
+            scope.effects.add("ITERATOR_ASSIGN");
+            Ok(Value::new(
+                format!("({}).assign_position({})", first.code, result.code),
+                Type::named("void"),
+            ))
+        } else {
+            Ok(result)
+        }
+    }
+
     /// The only contexts accepting iterator-valued expressions are local
     /// inference, iterator operations, and adjacent comparisons.
     pub(super) fn iterator_operand(
@@ -149,6 +499,9 @@ impl Checker<'_> {
             E::Name(name) if scope.find(name).is_some_and(|s| container(&s.ty).is_some()) => {
                 scope.record_use(name, node.site);
                 position(scope, name)
+            }
+            E::Call { .. } if self.is_iterator_insert(scope, node) => {
+                self.iterator_insert(scope, node, protected)
             }
             E::ScalarUpdate { .. } => self.scalar_update(scope, node, protected, true),
             E::Standard(name) if standard::returns_iterator(name) => {

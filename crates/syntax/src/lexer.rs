@@ -99,7 +99,13 @@ pub(crate) fn character_repr(c: char) -> String {
 /// Return all tokens including NEWLINE and EOF. Tabs count as one character
 /// here. The parser checks structural indentation separately from alignment.
 pub fn lex(source: &str, cpp: bool) -> Result<Vec<Token>, KumaError> {
-    tokenize(source, cpp, |_, _| {})
+    tokenize(source, cpp, Identifiers::Ascii, |_, _| {})
+}
+
+/// Explicit native C++ text. The C++ compiler checks XID and NFC. The
+/// ordinary Kuma lexer and the Mobile subset still require ASCII names.
+pub fn lex_native(source: &str) -> Result<Vec<Token>, KumaError> {
+    tokenize(source, true, Identifiers::Native, |_, _| {})
 }
 
 /// Keep half-open byte ranges in the unmodified source. Token spellings use
@@ -109,6 +115,44 @@ pub fn lex_spanned(
     source: &str,
     cpp: bool,
 ) -> Result<Vec<(Token, std::ops::Range<usize>)>, KumaError> {
+    let (tokens, spans) = lex_ranges(source, cpp, false)?;
+    Ok(tokens.into_iter().zip(spans).collect())
+}
+
+pub(crate) fn lex_ranges(
+    source: &str,
+    cpp: bool,
+    native: bool,
+) -> Result<(Vec<Token>, Vec<std::ops::Range<usize>>), KumaError> {
+    let identifiers = if native {
+        Identifiers::Native
+    } else {
+        Identifiers::Ascii
+    };
+    ranges(source, cpp, identifiers)
+}
+
+// The standalone C++ archive validates the spelling after phase 2, but
+// slices the unmodified physical source when inlining an ACL header.
+// Kuma's line-oriented parser and its ordinary token API stay unchanged.
+pub(crate) fn archive_ranges(
+    source: &str,
+) -> Result<(Vec<Token>, Vec<std::ops::Range<usize>>), KumaError> {
+    ranges(source, true, Identifiers::Archive)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Identifiers {
+    Ascii,
+    Native,
+    Archive,
+}
+
+fn ranges(
+    source: &str,
+    cpp: bool,
+    identifiers: Identifiers,
+) -> Result<(Vec<Token>, Vec<std::ops::Range<usize>>), KumaError> {
     let mut crlf = source.match_indices("\r\n").peekable();
     let mut extra = 0;
     let mut original = |offset: usize| {
@@ -122,18 +166,20 @@ pub fn lex_spanned(
         offset + extra
     };
     let mut spans = Vec::new();
-    let tokens = tokenize(source, cpp, |start, end| {
+    let tokens = tokenize(source, cpp, identifiers, |start, end| {
         spans.push(original(start)..original(end))
     })?;
     debug_assert_eq!(tokens.len(), spans.len());
-    Ok(tokens.into_iter().zip(spans).collect())
+    Ok((tokens, spans))
 }
 
 fn tokenize(
     source: &str,
     cpp: bool,
+    identifiers: Identifiers,
     mut span: impl FnMut(usize, usize),
 ) -> Result<Vec<Token>, KumaError> {
+    let native = identifiers != Identifiers::Ascii;
     let normalized;
     let mut rest = if source.contains('\r') {
         normalized = source.replace("\r\n", "\n").replace('\r', "\n");
@@ -233,11 +279,18 @@ fn tokenize(
             let len = quoted_len(rest)
                 .map_err(|(end, message)| KumaError::new(message, token("STRING", &rest[..end])))?;
             (if first == b'"' { "STRING" } else { "CHAR" }, len)
-        } else if first.is_ascii_alphabetic() || first == b'_' {
-            let len = rest
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                .count();
+        } else if first.is_ascii_alphabetic()
+            || first == b'_'
+            || native && !first.is_ascii() && rest.starts_with(char::is_alphabetic)
+        {
+            let len = if native {
+                rest.find(|c: char| c != '_' && !c.is_alphanumeric())
+                    .unwrap_or(rest.len())
+            } else {
+                rest.bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    .count()
+            };
             ("IDENT", len)
         } else {
             let number = number_len(rest);
@@ -254,10 +307,32 @@ fn tokenize(
             }
         };
 
+        let mut len = len;
+        if identifiers == Identifiers::Archive && kind == "IDENT" {
+            // Only splice inside an identifier. Do not cross an operator,
+            // start a literal or change how directives/comments are lexed.
+            while let Some(tail) = rest[len..].strip_prefix('\\') {
+                let Some(next) = tail.trim_start_matches([' ', '\t']).strip_prefix('\n') else {
+                    break;
+                };
+                let part = next
+                    .find(|c: char| c != '_' && !c.is_alphanumeric())
+                    .unwrap_or(next.len());
+                if part == 0 || next[part..].starts_with(['"', '\'']) {
+                    break;
+                }
+                len = rest.len() - next.len() + part;
+            }
+        }
         let text = &rest[..len];
         span(size - rest.len(), size - rest.len() + len);
-        tokens.push(token(kind, text));
-        if matches!(kind, "CPP_LITERAL" | "CPP_DIRECTIVE") {
+        let spliced = kind == "IDENT" && text.contains('\n');
+        if spliced {
+            tokens.push(token(kind, &crate::logical_cpp_directive(text)));
+        } else {
+            tokens.push(token(kind, text));
+        }
+        if spliced || matches!(kind, "CPP_LITERAL" | "CPP_DIRECTIVE") {
             for c in text.chars() {
                 if c == '\n' {
                     line += 1;
@@ -266,7 +341,7 @@ fn tokenize(
                     column += 1;
                 }
             }
-        } else if matches!(kind, "STRING" | "CHAR") {
+        } else if matches!(kind, "STRING" | "CHAR") || !text.is_ascii() {
             column += text.chars().count();
         } else {
             column += len;

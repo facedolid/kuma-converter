@@ -19,13 +19,18 @@ fn power(op: &str) -> Option<u8> {
 }
 
 impl Parser {
-    fn grouped_print_argument(&self, start: &Token) -> bool {
-        let t = self.current();
-        if self.cpp || start.text != "print" || t.line != start.line || Self::joined(start, t) {
+    fn grouped_print_argument(&self, start: &Token, offset: usize) -> bool {
+        let t = self.peek(offset);
+        if self.cpp
+            || !(start.text == "print" || self.pure_v2 && self.pure_mode && start.text == "println")
+            || start.text == "println" && self.bare_functions.contains(&start.text)
+            || t.line != start.line
+            || Self::joined(start, t)
+        {
             return false;
         }
         let mut stack = vec![];
-        for i in self.position..self.tokens.len() {
+        for i in self.position + offset..self.tokens.len() {
             let t = self.at(i);
             match t.text.as_str() {
                 "(" => stack.push(")"),
@@ -37,7 +42,26 @@ impl Parser {
                     }
                     if stack.is_empty() {
                         let j = self.skip_lines(i + 1);
-                        return matches!(self.at(i + 1).text.as_str(), "[" | "++" | "--")
+                        let following = self.at(i + 1).text.as_str();
+                        // Keep comparisons and short-circuit operators on the
+                        // call result. println() returns a boolean.
+                        return matches!(following, "[" | "++" | "--")
+                            || self.pure_mode
+                                && self.pure_v2
+                                && matches!(
+                                    following,
+                                    "," | "+"
+                                        | "-"
+                                        | "*"
+                                        | "/"
+                                        | "%"
+                                        | "**"
+                                        | "<<"
+                                        | ">>"
+                                        | "&"
+                                        | "|"
+                                        | "^"
+                                )
                             || self.at(j).text == "." && self.at(j + 1).kind == "IDENT";
                     }
                 }
@@ -105,13 +129,79 @@ impl Parser {
         {
             return self.expression(0);
         }
-        self.take();
+        self.bare_call(declarator)
+    }
+    pub(super) fn statement_expression(&mut self, start: &Token) -> Result<Node, KumaError> {
+        // Unlike print, println can be a local name. Preserve an ambiguous
+        // value expression until scope resolution, including a lone name.
+        let next = self.peek(1);
+        if self.pure_mode
+            && self.pure_v2
+            && start.text == "YN"
+            && self.standard_headers.contains("ac.hpp")
+            && (matches!(next.kind.as_str(), "IDENT" | "NUMBER" | "STRING" | "CHAR")
+                || matches!(next.text.as_str(), "!" | "~"))
+        {
+            return self.bare_call(false);
+        }
+        if !self.pure_mode || !self.pure_v2 || start.text != "println" || self.preserve_println {
+            return self.rhs(false);
+        }
+        let parenthesized = next.text == "(";
+        let bound = match next.text.as_str() {
+            _ if Self::ends_statement(next) => Some(Node::spelled("name", start.clone())),
+            _ if Self::joined(start, next) => return self.rhs(false),
+            "(" if !self.grouped_print_argument(start, 1) => return self.rhs(false),
+            "(" | "[" | "+" | "-" | "*" => {
+                let mark = self.mark();
+                // This alternative requires a visible local. Nested arrow
+                // bodies inherit it, so don't fork again inside this trial.
+                self.preserve_println = true;
+                let parsed = self.expression(0);
+                self.preserve_println = false;
+                let value = match parsed {
+                    Ok(lhs)
+                        if names::ASSIGNMENTS.contains(&self.text())
+                            || !parenthesized && lhs.kind == "scalar_update" =>
+                    {
+                        return Ok(lhs)
+                    }
+                    // A slice of println is not a list argument.
+                    Ok(lhs)
+                        if std::iter::successors(Some(&lhs), |n| n.children.first())
+                            .any(|n| n.kind == "slice" && n.token == *self.at(mark.0 + 1)) =>
+                    {
+                        return Ok(lhs)
+                    }
+                    Ok(value) if self.at_end() => Some(value),
+                    _ => None,
+                };
+                self.restore(mark);
+                value
+            }
+            "++" | "--" if !Self::ends_statement(self.peek(2)) => None,
+            "{" | "!" | "~" | "::" => None,
+            _ if matches!(next.kind.as_str(), "IDENT" | "NUMBER" | "STRING" | "CHAR") => None,
+            _ => return self.rhs(false),
+        };
+        let call = self.bare_call(false)?;
+        Ok(if let Some(value) = bound {
+            Node::new("contextual_println", start.clone())
+                .with_children(vec![call])
+                .with("bound", value)
+                .with("parenthesized", parenthesized)
+        } else {
+            call
+        })
+    }
+    fn bare_call(&mut self, declarator: bool) -> Result<Node, KumaError> {
+        let start = self.take();
         let types = if start.text == "input" && self.accept("<") {
             self.type_arguments_after_open()?
         } else {
             vec![]
         };
-        if self.text() == "(" && !self.grouped_print_argument(&start) {
+        if self.text() == "(" && !self.grouped_print_argument(&start, 0) {
             if types.is_empty() {
                 if let Some(spread) = self.named_call_spread(&start)? {
                     return self.expression_tail(spread, 0);
@@ -128,7 +218,10 @@ impl Parser {
             return Err(self.err("input を計算に使う場合は input()、個数を指定する場合は input(...) と書いてください"));
         }
         let mut args = vec![];
-        if !self.at_end() && !self.next_initializer(declarator) {
+        if !self.at_end()
+            && !self.next_initializer(declarator)
+            && !(declarator && self.pure_v2 && start.text == "input" && self.text() == ",")
+        {
             loop {
                 if self.current().kind == "IDENT" && self.next(1) == "=" {
                     return Err(self.err("オプション付きの呼び出しには () が必要です"));
@@ -398,7 +491,8 @@ impl Parser {
         let opts = Arguments {
             adaptor_push: !self.cpp
                 && matches!(name.text.as_str(), "push" | "push_back" | "push_front"),
-            fill_index: (self.pure_mode && matches!(name.text.as_str(), "resize" | "assign"))
+            fill_index: (self.pure_mode && matches!(name.text.as_str(), "resize" | "assign")
+                || !self.cpp && self.pure_v2 && name.text == "insert")
                 .then_some(1),
             ..Default::default()
         };

@@ -49,9 +49,65 @@ public:
     bool operator==(const kuma_gen_checked_iterator<Container, Other, Reverse>& other) const {
         if (owner != other.owner) throw std::invalid_argument("iterator: different owners");
         return position == other.position;
-    }
-};"#,
+    }"#,
     ),
+    // Check reachability before calling a constructor or a modifier.
+    (
+        "ITERATOR_RANGE",
+        r#"    void require_range(const kuma_gen_checked_iterator& last) const {
+        if (owner != last.owner)
+            throw std::invalid_argument("iterator range: different owners");
+        if (position == last.position) return;
+        if constexpr (std::random_access_iterator<Position>) {
+            if (last.position < position)
+                throw std::out_of_range("iterator range: reversed endpoints");
+        } else {
+            auto probe = *this;
+            while (probe != last) probe.advance();
+        }
+    }"#,
+    ),
+    (
+        "ITERATOR_COLLECT",
+        r#"    template<class Sequence>
+    Sequence copy_until(const kuma_gen_checked_iterator& last) const {
+        require_range(last);
+        if (position == last.position) return Sequence{};
+        return Sequence(position, last.position);
+    }"#,
+    ),
+    // Distinct subobjects (e.g. rows[i] and rows[j]) can share a
+    // static borrow origin. Check identity before using the position.
+    (
+        "ITERATOR_INSERT",
+        r#"    template<class... Args>
+    kuma_gen_checked_iterator<Container, false, false> insert_into(Container& target, Args&&... args) const requires (!Reverse) {
+        if (owner != &target) throw std::invalid_argument("insert: different owners");
+        return {&target, target.insert(position, std::forward<Args>(args)...)};
+    }"#,
+    ),
+    (
+        "ITERATOR_INSERT_LIST",
+        r#"    auto insert_list(Container& target, typename Container::value_type value) const requires (!Reverse) {
+        return insert_into(target, std::move(value));
+    }
+    auto insert_list(Container& target, std::initializer_list<typename Container::value_type> items) const requires (!Reverse) {
+        return insert_into(target, items);
+    }"#,
+    ),
+    (
+        "ITERATOR_INSERT_RANGE",
+        r#"    template<class Source, bool Const, bool Back>
+    auto insert_from(Container& target, const kuma_gen_checked_iterator<Source, Const, Back>& first,
+                      const kuma_gen_checked_iterator<Source, Const, Back>& last) const requires (!Reverse) {
+        first.require_range(last);
+        if constexpr (std::is_same_v<Source, Container>) {
+            if (first.owner == &target) throw std::invalid_argument("insert: source is destination");
+        }
+        return insert_into(target, first.position, last.position);
+    }"#,
+    ),
+    ("CHECKED_ITERATOR", "};"),
     (
         "ITERATOR_RETREAT",
         r#"template<class Container, bool ReadOnly, bool Reverse>
@@ -165,6 +221,9 @@ pub(super) fn methods(features: &Names) -> String {
         .filter_map(|&(name, cpp)| {
             (name == "CHECKED_ITERATOR"
                 || features.contains(name)
+                || (name == "ITERATOR_RANGE"
+                    && (features.contains("ITERATOR_COLLECT")
+                        || features.contains("ITERATOR_INSERT_RANGE")))
                 || (name == "ITERATOR_DISTANCE" && features.contains("ITERATOR_ORDER")))
             .then_some(cpp)
         })

@@ -46,12 +46,16 @@ pub(crate) fn readable_with_records(
 }
 
 pub(crate) fn guard(filename: &str, site: Location, expr: &str) -> String {
+    guarded("std", filename, site, expr)
+}
+
+fn guarded(root: &str, filename: &str, site: Location, expr: &str) -> String {
     let location = quote(&format!(
         "{filename}:{}:{}: input: ",
         site.line, site.column
     ));
     format!(
-        "([&]() {{ try {{ return {expr}; }} catch (const std::exception& kuma_gen_error) {{ throw std::runtime_error({location} + std::string(kuma_gen_error.what())); }} }}())"
+        "([&]() {{ try {{ return {expr}; }} catch (const {root}::exception& kuma_gen_error) {{ throw {root}::runtime_error({location} + {root}::string(kuma_gen_error.what())); }} }}())"
     )
 }
 
@@ -105,7 +109,7 @@ pub fn input_call(
     {
         let validator =
             crate::check::input_set_validator(scope, ty, dims.len()).map_err(|e| e.at(site))?;
-        return read_set(filename, site, ty, &dims[0], site, validator);
+        return read_set(scope, filename, site, ty, &dims[0], site, validator);
     }
     let base = base_type(explicit, dims.len(), expected, unknown_record).map_err(|e| e.at(site))?;
     input_with_base(scope, filename, site, base, dims)
@@ -121,8 +125,8 @@ pub(crate) fn input_with_base(
     if dims.iter().any(|d| !d.ty.is_integer()) {
         return Err(Diagnostic::new(BAD_DIM).at(site));
     }
-    let cpp = base
-        .cpp()
+    let cpp = scope
+        .storage_type(&base)
         .ok_or_else(|| unsupported(&base.to_string()).at(site))?;
     let result = dims.iter().fold(base, |ty, _| Type::new("vec", vec![ty]));
     let function = ["read", "read_vec", "read_mat"][dims.len()];
@@ -135,13 +139,14 @@ pub(crate) fn input_with_base(
         format!("kuma_rt::{function}<{cpp}>({sizes})")
     })
     .map_err(|e| e.at(site))?;
-    value.code = guard(filename, site, &value.code);
+    value.code = guarded(scope.standard_root(), filename, site, &value.code);
     Ok(value)
 }
 
 /// Input failures point at the call. Only the count type error points at
 /// the dimension, whose expression has already been evaluated exactly once.
 pub(crate) fn read_set(
+    scope: &Scope,
     filename: &str,
     site: Location,
     ty: &Type,
@@ -154,14 +159,17 @@ pub(crate) fn read_set(
             Diagnostic::new("input<set<T>> の要素数には整数を指定してください").at(count_site),
         );
     }
-    let cpp = ty
-        .cpp()
+    let cpp = scope
+        .storage_type(ty)
         .ok_or_else(|| unsupported(&ty.to_string()).at(site))?;
     let code = format!(
         "::kuma_rt::read_counted_associative<{cpp}>(::kuma_rt::checked_input_dimension({}){validator})",
         count.code
     );
-    Ok(Value::new(guard(filename, site, &code), ty.clone()))
+    Ok(Value::new(
+        guarded(scope.standard_root(), filename, site, &code),
+        ty.clone(),
+    ))
 }
 
 /// Lower a multiple-name declaration. Add the declaration's location to errors
@@ -254,10 +262,12 @@ pub(crate) fn lower_split(
             input_with_base(scope, filename, site, base, dims)?.declare(scope, names, None, false)
         }
         (SplitShape::Columns(explicit), [count]) => {
+            let root = scope.standard_root();
             let mut elements = Vec::with_capacity(names.len());
             for ty in explicit {
                 elements.push(
-                    ty.cpp()
+                    scope
+                        .storage_type(ty)
                         .ok_or_else(|| unsupported(&ty.to_string()).at(site))?,
                 );
             }
@@ -277,13 +287,13 @@ pub(crate) fn lower_split(
                     .bind(name, Type::new("vec", vec![ty.clone()]))?
                     .code
                     .clone();
-                let vector = format!("std::vector<{elem}>");
+                let vector = format!("{root}::vector<{elem}>");
                 write!(stmt, "{vector} {bound}; ").unwrap();
                 bindings.push(bound);
                 vectors.push(vector);
             }
             let mut body = format!(
-                "[&]() -> std::tuple<{}> {{ const int kuma_gen_limit = kuma_rt::checked_input_dimension({n}); ",
+                "[&]() -> {root}::tuple<{}> {{ const int kuma_gen_limit = kuma_rt::checked_input_dimension({n}); ",
                 vectors.join(", ")
             );
             let mut columns = Vec::new();
@@ -298,15 +308,15 @@ pub(crate) fn lower_split(
             }
             let moves = columns
                 .iter()
-                .map(|col| format!("std::move({col})"))
+                .map(|col| format!("{root}::move({col})"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            write!(body, "}} return std::make_tuple({moves}); }}()").unwrap();
+            write!(body, "}} return {root}::make_tuple({moves}); }}()").unwrap();
             write!(
                 stmt,
-                "std::tie({}) = {};",
+                "{root}::tie({}) = {};",
                 bindings.join(", "),
-                guard(filename, site, &body)
+                guarded(root, filename, site, &body)
             )
             .unwrap();
             Ok(stmt)

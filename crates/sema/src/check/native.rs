@@ -200,6 +200,33 @@ pub(super) fn transferable(ty: &Type) -> bool {
 }
 
 impl Checker<'_> {
+    pub(super) fn native_callback(
+        &mut self,
+        scope: &mut Scope,
+        name: &str,
+        site: Location,
+    ) -> Result<&str> {
+        if !self.functions.contains_key(name) {
+            return Err(unsupported("C++ callback"));
+        }
+        self.resolve(scope, name)?;
+        let sig = &self.functions[name].signature;
+        if sig.code.is_empty()
+            || !sig
+                .result
+                .as_ref()
+                .is_some_and(|ty| ty.name == "void" || transferable(ty))
+            || !sig.params.iter().all(|p| transferable(&p.ty))
+        {
+            return Err(Diagnostic::new(
+                "C++へ渡す関数は標準型の引数と戻り値を持つ fn で定義してください",
+            )
+            .with_code("KUMA_V2_CPP")
+            .at(site));
+        }
+        Ok(&sig.code)
+    }
+
     pub(super) fn native(
         &mut self,
         scope: &mut Scope,
@@ -225,24 +252,7 @@ impl Checker<'_> {
             };
             let value = self.expr(scope, child, None, protected)?;
             let access = if value.ty.name == "function" {
-                if !self.functions.contains_key(name) {
-                    return Err(unsupported("C++ callback"));
-                }
-                self.resolve(scope, name)?;
-                let sig = &self.functions[name].signature;
-                if sig.code.is_empty()
-                    || !sig
-                        .result
-                        .as_ref()
-                        .is_some_and(|ty| ty.name == "void" || transferable(ty))
-                    || !sig.params.iter().all(|p| transferable(&p.ty))
-                {
-                    return Err(Diagnostic::new(
-                        "C++へ渡す関数は標準型の引数と戻り値を持つ fn で定義してください",
-                    )
-                    .with_code("KUMA_V2_CPP")
-                    .at(child.site));
-                }
+                self.native_callback(scope, name, child.site)?;
                 NativeAccess::Function
             } else if !transferable(&value.ty) || !value.lvalue {
                 return Err(

@@ -5,11 +5,65 @@ use crate::{
     Diagnostic, Type, parse_type,
     program::{Expr, ExprKind as E},
     scope::Scope,
-    value::{Value, unsupported},
+    value::{Value, snapshots, unsupported},
 };
 use std::collections::BTreeSet;
 
 impl Checker<'_> {
+    // The const char* overload takes an explicit extent. Passing a
+    // std::string selects position, optional count, and optional 0/1 chars.
+    pub(super) fn standard_bitset_text(
+        &mut self,
+        scope: &mut Scope,
+        node: &Expr<'_>,
+        ty: &Type,
+        protected: &BTreeSet<String>,
+    ) -> Result<Value> {
+        let literal = matches!(node.args[0].kind, E::Literal { ty: "string", .. });
+        let alphabet = if literal { 2 } else { 3 };
+        if node.args.len() > alphabet + 2 {
+            return Err(Diagnostic::new(
+                "std::bitset の文字列に続く引数が多すぎます",
+            ));
+        }
+        let mut args = Vec::new();
+        for (i, arg) in node.args.iter().enumerate() {
+            let v = self.expr(scope, arg, None, protected)?;
+            let valid = if i == 0 {
+                v.ty.name == "string"
+            } else if i < alphabet {
+                v.ty.is_integer()
+            } else {
+                v.ty.name == "char"
+            };
+            if !valid {
+                return Err(Diagnostic::new("std::bitset には文字列、位置や長さを表す整数、必要なら0と1を表す文字を指定してください").at(arg.site));
+            }
+            args.push(v);
+        }
+        let cpp = ty.cpp().ok_or_else(|| unsupported("bitset width"))?;
+        scope.effects.add("STOCK_VECTOR_INDEX");
+        snapshots(scope, &args, ty.clone(), |names| {
+            let text = &names[0];
+            let mut call = names.to_vec();
+            let check = |n: &str, limit: &str| {
+                format!(
+                    "::kuma_rt::checked_vector_index({n}, {limit}, true, \"std::bitset: invalid string position or count\")"
+                )
+            };
+            if literal {
+                call[0] = format!("{text}.data()");
+                call[1] = check(&names[1], &format!("{text}.size() + 1"));
+            } else {
+                call[1] = check(&names[1], &format!("{text}.size()"));
+                if names.len() > 2 {
+                    call[2] = check(&names[2], "::std::numeric_limits<::std::size_t>::max()");
+                }
+            }
+            format!("{cpp}({})", call.join(", "))
+        })
+    }
+
     pub(super) fn bitset_constructor(
         &mut self,
         scope: &mut Scope,
@@ -29,7 +83,9 @@ impl Checker<'_> {
             return Ok(Value::new(format!("{cpp}()"), ty));
         };
         let value = self.expr(scope, arg, None, protected)?;
-        let code = if value.ty.name == "string" {
+        let code = if value.ty == ty && matches!(node.kind, E::StandardInit { .. }) {
+            format!("{cpp}({})", value.code)
+        } else if value.ty.name == "string" {
             format!(
                 "([](const std::string& s) {{ if (s.size() > {width}ULL || s.find_first_not_of(\"01\") != std::string::npos) \
                  throw std::invalid_argument(\"bitset: invalid binary string or width\"); return {cpp}(s); }}({}))",
