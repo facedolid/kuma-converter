@@ -486,6 +486,10 @@ impl Emitter<'_> {
                     write!(text, " (::{name})").unwrap()
                 }
                 CheckedOperand::ReadOnly(code) if checked_value(code) => {
+                    // Do not combine a range or conditional ':' with '::'.
+                    if text.ends_with(':') {
+                        text.push(' ');
+                    }
                     write!(text, "::std::as_const({code})").unwrap();
                 }
                 CheckedOperand::Writable(code) if checked_value(code) => text.push_str(code),

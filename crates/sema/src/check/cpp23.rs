@@ -186,6 +186,11 @@ impl Checker<'_> {
                 cursor = bound.after.unwrap_or(part.code().len());
                 runtime_array |= bound.after.is_none();
             } else if value.readonly && !part.bare_name(token) {
+                // A compact range or conditional ends in a single ':'.
+                // Keep it separate from the leading global qualifier.
+                if body.ends_with(':') {
+                    body.push(' ');
+                }
                 write!(body, "::std::as_const({})", value.code).unwrap();
             } else {
                 if !value.readonly {

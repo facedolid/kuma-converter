@@ -1093,7 +1093,6 @@ impl Scan<'_> {
     fn native_declarator(&self, start: usize, end: usize) -> bool {
         let t = &self.tokens[start..end];
         let head = self.word(start);
-        let second = self.word(start + 1);
         let mut base = start + usize::from(head == "const");
         base += usize::from(self.word(base) == "::");
         let ty = self.word(base);
@@ -1158,7 +1157,10 @@ impl Scan<'_> {
                 && (matches!(
                     self.word(declarator),
                     "*" | "**" | "const" | "volatile" | "::"
-                ) || self.tokens[base + 4..end].windows(3).any(|w| {
+                ) || matches!(self.word(base + 2), "pair" | "tuple")
+                    && declarator > base + 4
+                    && contains(&self.tokens[base + 4..declarator], "const")
+                    || self.tokens[base + 4..end].windows(3).any(|w| {
                     w[0].text == "std"
                         && w[1].text == "::"
                         && matches!(
@@ -1171,8 +1173,10 @@ impl Scan<'_> {
                 return true;
             }
         }
-        if head == "std"
-            && second == "::"
+        // A leading const qualifies the deduced object, not the element types.
+        let start = start + usize::from(head == "const");
+        if self.word(start) == "std"
+            && self.word(start + 1) == "::"
             && self.word(start + 2) != "string"
             && crate::standard::type_header(self.word(start + 2)).is_some()
             && self
